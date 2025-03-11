@@ -5,6 +5,11 @@ NC='\033[0m' # No Color
 set -Eeo pipefail
 set -x
 
+export MY_LLVM_BIN="/home/jin/disk/llvm/llvm-17/release/INSTALL/bin"
+export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
+
+export PATH="$MY_LLVM_BIN:$AFLPP_PATH:$PATH"
+
 function blue_echo() {
     echo -e "${BLUE}$1.${NC}"
 }
@@ -91,7 +96,8 @@ function build_bc() {
     build_lib
     cd $WORK
     extract-bc -b $LIB_STORE_DIR/$STALIB_NAME
-    opt --dot-callgraph $LIB_STORE_DIR/${STALIB_NAME}.bc
+    opt -passes=dot-callgraph $LIB_STORE_DIR/${STALIB_NAME}.bc
+    # opt --dot-callgraph $LIB_STORE_DIR/${STALIB_NAME}.bc
     mv $LIB_STORE_DIR/${STALIB_NAME}.bc.callgraph.dot callgraph.dot
     sed -i '/^[[:space:]]*label="Call graph:/d' callgraph.dot
     unset CC
@@ -116,10 +122,28 @@ function copy_lib() {
 function copy_share_lib() {
     cd $LIB_STORE_DIR
     NEW_DYNLIB_NAME=${DYNLIB_NAME%.so}_${1}.so
+    # get real path to deal with the case that the library is a symbolic link
+    REAL_DYNLIB_NAME=$(readlink -f ${DYNLIB_NAME})
+
     cp ${DYNLIB_NAME} ${NEW_DYNLIB_NAME}
+    # if the library has branch info, copy it as well
+    if [ -f ${DYNLIB_NAME}.staticinfo.json ]; then
+        echo "copy branch info"
+        cp ${DYNLIB_NAME}.staticinfo.json ${NEW_DYNLIB_NAME}.staticinfo.json
+    elif [ -f ${REAL_DYNLIB_NAME}.staticinfo.json ]; then
+        echo "copy branch info"
+        cp ${REAL_DYNLIB_NAME}.staticinfo.json ${NEW_DYNLIB_NAME}.staticinfo.json
+    fi
+
+
     patchelf --set-soname ${NEW_DYNLIB_NAME} ${NEW_DYNLIB_NAME}
     mkdir -p ${LIB_BUILD}/lib
     cp ${NEW_DYNLIB_NAME} ${LIB_BUILD}/lib/${NEW_DYNLIB_NAME}
+    # if the library has branch info, copy it as well
+    if [ -f ${NEW_DYNLIB_NAME}.staticinfo.json ]; then
+        echo "copy branch info"
+        cp ${NEW_DYNLIB_NAME}.staticinfo.json ${LIB_BUILD}/lib/${NEW_DYNLIB_NAME}.staticinfo.json
+    fi
 }
 
 function build_san() {
@@ -162,6 +186,56 @@ function build_cov() {
     OUT=$OLD_OUT
 }
 
+function build_custom_fuzzer() {
+    blue_echo "build with custom fuzzer"
+    san_env
+    libfuzzer_env
+
+    export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so"
+    export AR="llvm-ar"
+    export RANLIB="llvm-ranlib"
+
+    export CFLAGS="${CFLAGS:-} $COVERAGE_FLAGS $CUSTOM_FLAGS"
+    export CXXFLAGS="${CXXFLAGS:-} $COVERAGE_FLAGS $CUSTOM_FLAGS"
+
+    export ENABLE_MY_INSTRUMENTATION="true"
+    export ENABLE_DEBUG_INFO="true"
+
+    blue_echo $(which ld.lld)
+    blue_echo $(which llvm-ar)
+
+    build_lib
+    OLD_OUT=$OUT
+    OUT=$OUT/custom_fuzzer
+    mkdir -p $OUT
+    build_oss_fuzz
+    OUT=$OLD_OUT
+    copy_lib custom
+
+    unset ENABLE_BRANCH_INSTRUMENTATION
+    unset ENABLE_DEBUG_INFO
+    unset ENABLE_FUNCTION_INSTRUMENTATION
+    unset AR
+    unset RANLIB
+}
+
+function build_aflpp_fuzzer() {
+    blue_echo "build with afl++"
+
+    san_env
+    libfuzzer_env
+    build_lib
+
+    export CC=afl-clang-fast
+    export CXX=afl-clang-fast++
+    OLD_OUT=$OUT
+    OUT=$OUT/aflpp_fuzzer
+    mkdir -p $OUT
+    build_oss_fuzz
+    OUT=$OLD_OUT
+    copy_lib aflpp
+}
+
 function write_magicbytes_to_dict() {
     magic="fmagic=\"\xCA\xFE\xBA\""
     echo $magic >> ${LIB_BUILD}/fuzzer.dict
@@ -189,13 +263,14 @@ function load_flags() {
 function build_all() {
     init && \
     download && \
-    #build_san && \
+    # build_san && \
     build_fuzzer && \
     build_debug_fuzzer &&\
+    build_custom_fuzzer &&\
     build_corpus && \
     build_dict && \
     build_cov && \
     copy_include && \
     build_bc && \
-    write_magicbytes_to_dict 
+    write_magicbytes_to_dict
 }
