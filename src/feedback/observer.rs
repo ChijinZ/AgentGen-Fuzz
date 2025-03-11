@@ -4,10 +4,14 @@ use std::{
 };
 
 use crate::{
-    analysis::{adg::ADG, cfg::CFGBuilder}, config::CONFIG_INSTANCE, deopt::utils::read_sort_dir, program::{
+    analysis::{adg::ADG, cfg::CFGBuilder},
+    config::CONFIG_INSTANCE,
+    deopt::utils::read_sort_dir,
+    program::{
         gadget::{get_func_gadgets, FuncGadget},
         Program,
-    }, Deopt
+    },
+    Deopt,
 };
 use eyre::Result;
 
@@ -78,7 +82,7 @@ impl Observer {
 
     pub fn save_coalesced_adg(&self) -> Result<()> {
         let mut adg_path = PathBuf::from(&self.deopt.get_library_adg_dir()?);
-        adg_path.push("coalesced");
+        adg_path.pusvh("coalesced");
         self.adg.dump_to_file(&adg_path, true)?;
         adg_path.set_extension("json");
         self.adg.save_to_file(&adg_path)?;
@@ -94,8 +98,11 @@ impl Observer {
     pub fn has_unique_branch(&mut self, coverage: &CodeCoverage) -> HashMap<String, Vec<Branch>> {
         let mut config = CONFIG_INSTANCE.get().unwrap().write().unwrap();
         config.exponent_branch = false;
+        drop(config);
         let unique_branche_states = self.branches.has_new(coverage);
+        let mut config = CONFIG_INSTANCE.get().unwrap().write().unwrap();
         config.exponent_branch = true;
+        drop(config);
         let mut unique_branches: HashMap<String, Vec<Branch>> = HashMap::new();
         for (func, branch_states) in unique_branche_states {
             let branches: Vec<Branch> = branch_states
