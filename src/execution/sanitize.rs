@@ -26,11 +26,16 @@ impl Executor {
     /// check whether the c program is syntactically and semantically correct.
     fn is_program_syntax_correct(&self, program_path: &Path) -> Result<Option<ProgramError>> {
         let time_logger = TimeUsage::new(get_file_dirname(program_path));
+        let mut binary_out = PathBuf::from(program_path);
+        binary_out.set_extension("out");
+
         let output: std::process::Output = Command::new("clang++")
             .stdout(Stdio::null())
             .arg("-fsyntax-only")
             .arg(&self.header_cmd)
             .arg(program_path.as_os_str())
+            .arg("-o")
+            .arg(binary_out.as_os_str())
             .output()
             .expect("failed to execute the syntax check process");
         time_logger.log("syntax")?;
