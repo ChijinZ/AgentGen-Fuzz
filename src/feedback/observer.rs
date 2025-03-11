@@ -4,14 +4,10 @@ use std::{
 };
 
 use crate::{
-    analysis::{adg::ADG, cfg::CFGBuilder},
-    config::CONFIG_INSTANCE,
-    deopt::utils::read_sort_dir,
-    program::{
+    analysis::{adg::ADG, cfg::CFGBuilder}, config::CONFIG_INSTANCE, deopt::utils::read_sort_dir, program::{
         gadget::{get_func_gadgets, FuncGadget},
         Program,
-    },
-    Deopt,
+    }, Deopt
 };
 use eyre::Result;
 
@@ -82,7 +78,7 @@ impl Observer {
 
     pub fn save_coalesced_adg(&self) -> Result<()> {
         let mut adg_path = PathBuf::from(&self.deopt.get_library_adg_dir()?);
-        adg_path.pusvh("coalesced");
+        adg_path.push("coalesced");
         self.adg.dump_to_file(&adg_path, true)?;
         adg_path.set_extension("json");
         self.adg.save_to_file(&adg_path)?;
