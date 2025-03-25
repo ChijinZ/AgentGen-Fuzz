@@ -9,6 +9,7 @@ pub mod minimize;
 pub mod mutation;
 pub mod program;
 pub mod request;
+pub mod dynamic_analysis_helper;
 use async_openai::error::OpenAIError;
 use config::get_library_name;
 use deopt::Deopt;
