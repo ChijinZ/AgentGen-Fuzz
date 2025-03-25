@@ -28,7 +28,7 @@ pub fn find_bottleneck_functions(
 
     let uncovered_functions: Vec<FuzzIntrospectorFunction> =
         inspector.get_uncovered_function_info();
-    let static_info_lock = instrumentor.static_info.lock().unwrap();
+    let static_info_lock = instrumentor.static_info.lock().unwrap(); // lock it
     let all_instrumented_functions: &[InstrumentedFunction] = &static_info_lock.funcs.as_slice();
     let mut function_index_map: HashMap<usize, usize> = HashMap::new();
     for (oss_func_index, oss_function) in uncovered_functions.iter().enumerate() {
@@ -42,6 +42,9 @@ pub fn find_bottleneck_functions(
         }
         info!("cannot find function: {:?}", oss_function);
     }
+    drop(static_info_lock); // unlock it
+
+    unimplemented!();
 
     return result;
 }
@@ -654,7 +657,7 @@ impl JumpSetMappingToDriver {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ConditionalJump {
     pub jump_direction: usize,
     pub jump_id: usize,
@@ -663,6 +666,7 @@ pub struct ConditionalJump {
 
 type ConditionalJumpPath = Vec<ConditionalJump>;
 
+// caller -> {callee -> paths}
 type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, Vec<ConditionalJumpPath>>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -703,6 +707,7 @@ impl StaticInfoFromInstrumentation {
         let mut old_new_func_id_map: HashMap<usize, usize> = HashMap::new();
         let mut old_new_jump_id_map: HashMap<usize, usize> = HashMap::new();
 
+        // record its new function id in the updated "self"
         let mut functions_in_other_but_not_in_current_self: HashSet<usize> = HashSet::new();
 
         // first, we need to match the functions
@@ -722,14 +727,109 @@ impl StaticInfoFromInstrumentation {
                 new_func.func_index = new_func_id;
                 self.funcs.push(new_func);
                 old_new_func_id_map.insert(old_func_id, new_func_id);
-                functions_in_other_but_not_in_current_self.insert(old_func_id);
+                functions_in_other_but_not_in_current_self.insert(new_func_id);
             }
         }
 
         // second, we need to match the jumps.
         // we can only match the jumps by their functions. The basic idea is that
         // the jumps in the same function should be the same and in the same order.
-        unimplemented!();
+        let mut old_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (old_jump_id, old_jump) in other.jumps.iter().enumerate() {
+            let old_func_id = old_jump.func_index;
+            old_func_to_jumps_map
+                .entry(old_func_id)
+                .or_insert_with(Vec::new)
+                .push(old_jump_id);
+        }
+        let mut new_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (new_jump_id, new_jump) in self.jumps.iter().enumerate() {
+            let new_func_id = new_jump.func_index;
+            new_func_to_jumps_map
+                .entry(new_func_id)
+                .or_insert_with(Vec::new)
+                .push(new_jump_id);
+        }
+
+        for (old_func_id, old_jump_ids) in old_func_to_jumps_map.iter() {
+            let new_func_id = *old_new_func_id_map.get(old_func_id).unwrap();
+
+            let empty_vec: Vec<usize> = Vec::new();
+            let new_jump_ids = new_func_to_jumps_map
+                .get(&new_func_id)
+                .unwrap_or(&empty_vec);
+
+            if functions_in_other_but_not_in_current_self.contains(&new_func_id) {
+                // we need to add the jumps into the current "self"
+                assert!(
+                    new_jump_ids.is_empty(),
+                    "new jump ids should be empty. ids: {:?}",
+                    new_jump_ids
+                );
+                for old_jump_id in old_jump_ids {
+                    let new_jump_id = self.jumps.len();
+                    let mut new_jump = other.jumps[*old_jump_id].clone();
+                    new_jump.jump_id = new_jump_id;
+                    new_jump.func_index = new_func_id;
+                    self.jumps.push(new_jump);
+                    old_new_jump_id_map.insert(*old_jump_id, new_jump_id);
+                }
+            } else {
+                // we just need to match the jumps by their order
+                assert_eq!(
+                    old_jump_ids.len(),
+                    new_jump_ids.len(),
+                    "old: {:?}, new: {:?}",
+                    old_jump_ids,
+                    new_jump_ids
+                );
+                for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
+                    old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
+                }
+            }
+        }
+
+        // Third, we need to update the call graph.
+        // Basically, we only need to append the paths to the current self's call graph.
+        // Be careful that the function id and jump id in the paths should be updated.
+        for (old_caller_id, old_callee_map) in other.call_graph.iter() {
+            let new_caller_id: usize = *old_new_func_id_map.get(old_caller_id).unwrap();
+            let new_callee_map: &mut HashMap<usize, Vec<Vec<ConditionalJump>>> = self
+                .call_graph
+                .entry(new_caller_id)
+                .or_insert(HashMap::new());
+
+            for (old_callee_id, old_paths) in old_callee_map.iter() {
+                let new_callee_id = *old_new_func_id_map.get(old_callee_id).unwrap();
+                let new_paths: Vec<ConditionalJumpPath> = old_paths
+                    .iter()
+                    .map(|old_path| {
+                        old_path
+                            .iter()
+                            .map(|old_jump| {
+                                let new_jump_id: usize =
+                                    *old_new_jump_id_map.get(&old_jump.jump_id).unwrap();
+                                let new_jump: ConditionalJump = ConditionalJump {
+                                    jump_direction: old_jump.jump_direction,
+                                    jump_id: new_jump_id,
+                                    jump_type: old_jump.jump_type.clone(),
+                                };
+                                new_jump
+                            })
+                            .collect()
+                    })
+                    .collect();
+                new_callee_map.insert(new_callee_id, new_paths);
+            }
+        }
+
+        // finally, we update the APIs
+        for api_id in other.apis.iter() {
+            let new_api_id = *old_new_func_id_map.get(api_id).unwrap();
+            if !self.apis.contains(&new_api_id) {
+                self.apis.push(new_api_id);
+            }
+        }
 
         return (old_new_func_id_map, old_new_jump_id_map);
     }
@@ -772,6 +872,9 @@ pub struct InstrumentedFunction {
 #[derive(Clone, Eq, PartialEq)]
 pub struct BottleneckFunction {
     pub function: InstrumentedFunction,
+    pub most_relevant_driver_id: usize,
+    pub most_relevant_caller_id: usize,
+    pub most_relevant_path: ConditionalJumpPath,
     pub score: u64,
 }
 

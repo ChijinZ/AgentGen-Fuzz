@@ -140,10 +140,10 @@ fn main() -> Result<()> {
     // In this way, for each driver, we can collect the dynamic information
     instrumention_monitor.run_drivers_and_collect_dynamic_info(&usable_drivers, &executor, &deopt);
 
-    let mut find_something_new: bool = true;
+    let mut find_something_new: bool = false;
 
     // find the uncovered *bottleneck functions* that can largely increase
-    // coverage while possibly covered by existing APIs
+    // coverage while likely covered by existing APIs
     let mut bottleneck_queue: BinaryHeap<BottleneckFunction> =
         find_bottleneck_functions(&introspector, &instrumention_monitor);
 
@@ -151,11 +151,11 @@ fn main() -> Result<()> {
         !bottleneck_queue.is_empty(),
         "no bottleneck functions found"
     );
-    
-    // WIP: the main loop of the refiner
+
     loop {
         if find_something_new {
             // rethink the bottleneck functions
+            info!("find something new, rethink the bottleneck functions");
             bottleneck_queue = find_bottleneck_functions(&introspector, &instrumention_monitor);
         }
 
@@ -163,41 +163,67 @@ fn main() -> Result<()> {
             break;
         }
 
-        let max_exploit_each_round: u64 = 2;
-        let max_relevant_apis: u64 = 5;
+        info!("bottleneck queue size: {}", bottleneck_queue.len());
 
-        let mut candidates = vec![];
+        let max_exploit_each_round: u64 = 2;
+        let max_relevant_apis: u64 = config::CONFIG_INSTANCE.get().unwrap().read().unwrap().cores
+            as u64
+            / max_exploit_each_round;
+
+        let mut tasks: Vec<(BottleneckFunction, &FuncGadget)> = vec![];
         for _ in 0..max_exploit_each_round {
             if let Some(bottleneck) = bottleneck_queue.pop() {
-                candidates.push(bottleneck);
+                // find the most relevant API to the bottleneck function
+                let apis =
+                    find_the_most_reachable_apis(&bottleneck, &observer, &deopt, max_relevant_apis);
+                for api in apis {
+                    tasks.push((bottleneck.clone(), api));
+                }
             }
         }
-        // a task list for multi-core processing
-        // let mut tasks = vec![];
-        for candidate in candidates {
-            // find the most relevant API to the bottleneck function
-            let apis =
-                find_the_most_reachable_apis(&candidate, &observer, &deopt, max_relevant_apis);
 
+        // try bottlenecks in parallel
+        let new_programs: Vec<Option<Program>> = tasks.into_par_iter().map(|(bottleneck, api )| {
             let start_time = std::time::Instant::now();
-            let program =
-                synthesize_one_success_program_for_bottleneck(apis, &candidate, &observer, &deopt);
+            let program = synthesize_one_success_program_for_bottleneck(
+                vec![api],
+                &bottleneck,
+                &observer,
+                &deopt,
+            );
             let time_consumed_for_synthesis = start_time.elapsed().as_secs_f64();
-            if program.is_err() {
+            let res = if program.is_err() {
                 info!(
                     "failed to synthesize a program for bottleneck function, error: {:?}, time consumed: {}",
                     program.err(),
                     time_consumed_for_synthesis
                 );
+                None
+            } else {
+                Some(program.unwrap())
+            };
+            res
+        }).collect();
+
+        for program in new_programs {
+            if program.is_none() {
                 continue;
             }
-            let program: Program = program.unwrap();
+            let mut program = program.unwrap();
 
             // todo: we should ensure the coverage of the program is collected
-            let coverage: CodeCoverage = deopt.get_seed_coverage(program.id)?;
+            let coverage: CodeCoverage = deopt.get_seed_coverage(program.id).unwrap();
             let unique_branches: HashMap<String, Vec<[usize; 8]>> =
                 observer.has_unique_branch(&coverage);
             let has_new: bool = !unique_branches.is_empty();
+            if has_new {
+                program.update_quality(unique_branches, &deopt).unwrap();
+                deopt
+                    .update_seed_queue(program, &coverage, has_new)
+                    .unwrap();
+                observer.merge_coverage(&coverage);
+                find_something_new = true;
+            }
         }
     }
 
