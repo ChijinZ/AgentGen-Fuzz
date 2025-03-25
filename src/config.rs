@@ -1,4 +1,4 @@
-use std::sync::{RwLock, RwLockReadGuard};
+use std::{path::PathBuf, sync::{RwLock, RwLockReadGuard}};
 
 use once_cell::sync::OnceCell;
 
@@ -70,6 +70,18 @@ pub const FUZZER_FLAGS: [&str; 6] = [
     "-fsanitize=address,undefined",
     "-ftrivial-auto-var-init=zero",
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
+];
+
+pub const CUSTOM_FLAGS: [&str; 9] = [
+    "-fsanitize=fuzzer",
+    "-Wno-unused-command-line-argument",
+    "-g",
+    "-fsanitize=address,undefined",
+    "-ftrivial-auto-var-init=zero",
+    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
+    "-flto",
+    "-fuse-ld=lld",
+    "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so"
 ];
 
 pub const COVERAGE_FLAGS: [&str; 10] = [
@@ -218,6 +230,9 @@ pub struct Config {
     /// Run condensed fuzzers after the fuzz loop
     #[arg(long, default_value = "false")]
     pub fuzzer_run: bool,
+    /// The path to the directory of refined drivers. Defaultly set to None, meaning disabled. Only used in the refinement phase.
+    #[arg(long, default_value = "None")]
+    pub refine_drivers_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -235,6 +250,7 @@ impl Config {
             fuzzer_run: false,
             disable_power_schedule: false,
             query_budget: 5.00,
+            refine_drivers_dir: None,
         };
         let _ = CONFIG_INSTANCE.set(RwLock::new(config));
         crate::init_debug_logger().unwrap();

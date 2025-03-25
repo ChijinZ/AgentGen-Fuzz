@@ -16,6 +16,7 @@ use crate::{
 };
 use eyre::Result;
 use regex::Regex;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::ChildStderr;
 use std::sync::{
@@ -40,6 +41,7 @@ pub enum Compile {
     FUZZER,
     COVERAGE,
     Minimize,
+    CUSTOM,
 }
 
 #[derive(Default, Clone)]
@@ -85,6 +87,11 @@ impl Executor {
                 let fuzz_lib = crate::deopt::utils::get_fuzzer_lib_path(&self.deopt);
                 (flags, fuzz_lib)
             }
+            Compile::CUSTOM => {
+                let flags = crate::config::FUZZER_FLAGS.to_vec();
+                let fuzz_lib = crate::deopt::utils::get_custom_lib_path(&self.deopt);
+                (flags, fuzz_lib)
+            }
         };
         (cflags, lib)
     }
@@ -110,6 +117,49 @@ impl Executor {
             .arg("-o")
             .arg(out)
             .arg(lib);
+        self.deopt.add_extra_c_flags(cmd)?;
+
+        let output = cmd
+            .output()
+            .expect("failed to execute the syntax check process");
+        let success = output.status.success();
+        if !success {
+            eyre::bail!(
+                "fail to compile {programs:?}\n, {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    /// compile programs into binary.
+    pub fn compile_with_envs(
+        &self,
+        programs: Vec<&Path>,
+        out: &Path,
+        kind: Compile,
+        env_vars: HashMap<String, String>,
+    ) -> Result<()> {
+        let (cflags, lib) = self.get_compile_flags(kind);
+
+        let mut cmd = Command::new("clang++");
+        for program in &programs {
+            cmd.arg(*program);
+        }
+        let include_fdp = "-I".to_owned() + Deopt::get_fdp_path()?.to_str().unwrap();
+
+        let cmd = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .args(cflags.as_slice())
+            .arg(&self.header_cmd)
+            .arg(include_fdp)
+            .arg("-g")
+            .arg("-o")
+            .arg(out)
+            .arg(lib)
+            .envs(env_vars);
         self.deopt.add_extra_c_flags(cmd)?;
 
         let output = cmd
