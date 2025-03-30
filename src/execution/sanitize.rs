@@ -34,8 +34,8 @@ impl Executor {
             .arg("-fsyntax-only")
             .arg(&self.header_cmd)
             .arg(program_path.as_os_str())
-            .arg("-o")
-            .arg(binary_out.as_os_str())
+            // .arg("-o")
+            // .arg(binary_out.as_os_str())
             .output()
             .expect("failed to execute the syntax check process");
         time_logger.log("syntax")?;
