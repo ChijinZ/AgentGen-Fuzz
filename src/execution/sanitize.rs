@@ -9,6 +9,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
+use rayon::prelude::*;
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -252,17 +253,24 @@ impl Executor {
         programs: &[PathBuf],
         core: usize,
     ) -> Result<Vec<Option<ProgramError>>> {
-        let mut has_errs = Vec::new();
-        let mut batch = Vec::new();
-        for (i, program) in programs.iter().enumerate() {
-            let i = i + 1;
-            batch.push(program.clone());
-            if i % core == 0 || i == programs.len() {
-                let res = self.concurrent_check_batch(&batch, core)?;
-                has_errs.extend(res);
-                batch.clear();
-            }
-        }
+        // let mut has_errs = Vec::new();
+        // let mut batch = Vec::new();
+        // for (i, program) in programs.iter().enumerate() {
+        //     let i = i + 1;
+        //     batch.push(program.clone());
+        //     if i % core == 0 || i == programs.len() {
+        //         let res = self.concurrent_check_batch(&batch, core)?;
+        //         has_errs.extend(res);
+        //         batch.clear();
+        //     }
+        // }
+        let has_errs: Vec<Option<ProgramError>> = programs
+            .par_iter()
+            .flat_map(|program| {
+            let task = vec![program.clone()];
+            self.concurrent_check_batch(&task, core).unwrap()
+            })
+            .collect();
         Ok(has_errs)
     }
 
