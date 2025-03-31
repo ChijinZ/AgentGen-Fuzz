@@ -336,7 +336,9 @@ impl TimeUsage {
         let save_path = self.get_ty_usage_file(ty);
         let mut file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(true)
+            .write(true)
+            // .append(true)
             .open(save_path)?;
         std::io::Write::write_fmt(&mut file, format_args!("{}", usage))?;
         Ok(())
