@@ -30,11 +30,15 @@ impl Executor {
         let mut binary_out = PathBuf::from(program_path);
         binary_out.set_extension("out");
 
+
+        let include_fdp = "-I".to_owned() + Deopt::get_fdp_path()?.to_str().unwrap();
+
         let output: std::process::Output = Command::new("clang++")
             .stdout(Stdio::null())
             .arg("-fsyntax-only")
             .arg(&self.header_cmd)
             .arg(program_path.as_os_str())
+            .arg(include_fdp)
             // .arg("-o")
             // .arg(binary_out.as_os_str())
             .output()
