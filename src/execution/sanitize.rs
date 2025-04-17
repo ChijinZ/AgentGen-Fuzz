@@ -1,5 +1,5 @@
 use crate::{
-    config::{get_config, get_library_name},
+    config::{get_config, get_library_name, MAX_FUZZ_TIME},
     deopt::utils::get_file_dirname,
     feedback::clang_coverage::{
         utils::{dump_fuzzer_coverage, sanitize_by_fuzzer_coverage},
@@ -9,6 +9,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
+use log::info;
 use rayon::prelude::*;
 use std::{
     path::{Path, PathBuf},
@@ -29,7 +30,6 @@ impl Executor {
         let time_logger = TimeUsage::new(get_file_dirname(program_path));
         let mut binary_out = PathBuf::from(program_path);
         binary_out.set_extension("out");
-
 
         let include_fdp = "-I".to_owned() + Deopt::get_fdp_path()?.to_str().unwrap();
 
@@ -106,6 +106,7 @@ impl Executor {
         let res = self.execute_fuzzer(
             &binary_out,
             vec![&corpus_dir, &self.deopt.get_library_shared_corpus_dir()?],
+            MAX_FUZZ_TIME,
         );
         time_logger.log("fuzz")?;
         if let Err(err) = res {
@@ -223,7 +224,7 @@ impl Executor {
                 .arg(get_library_name())
                 .arg("check")
                 .arg(program)
-                .stdout(Stdio::null())
+                // .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("failed to execute the concurrent transform process");
@@ -255,7 +256,7 @@ impl Executor {
     pub fn concurrent_check(
         &self,
         programs: &[PathBuf],
-        core: usize,
+        _core: usize,
     ) -> Result<Vec<Option<ProgramError>>> {
         // let mut has_errs = Vec::new();
         // let mut batch = Vec::new();
@@ -271,8 +272,16 @@ impl Executor {
         let has_errs: Vec<Option<ProgramError>> = programs
             .par_iter()
             .flat_map(|program| {
-            let task = vec![program.clone()];
-            self.concurrent_check_batch(&task, core).unwrap()
+                info!("check program: {:?}", program);
+                let start_time = std::time::Instant::now();
+                let task = vec![program.clone()];
+                let res = self.concurrent_check_batch(&task, 1).unwrap();
+                info!(
+                    "check program: {:?} time: {:?}",
+                    program,
+                    start_time.elapsed()
+                );
+                res
             })
             .collect();
         Ok(has_errs)
@@ -297,7 +306,14 @@ impl Executor {
         let corpus: PathBuf = [work_dir.clone(), "corpus".into()].iter().collect();
         let control_file: PathBuf = [work_dir, "merge_control_file".into()].iter().collect();
         self.minimize_by_control_file(&fuzzer_binary, &corpus, &control_file)?;
-
+        let start_time = std::time::Instant::now();
+        while !control_file.exists() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if start_time.elapsed().as_secs() > 60 {
+                info!("Timeout to wait for the control file.: {:?}", program_path);
+                break;
+            }
+        }
         if !control_file.exists() {
             panic!("{control_file:?} does not exist!");
         }

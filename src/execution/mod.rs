@@ -15,6 +15,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
+use log::{debug, info};
 use regex::Regex;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -88,7 +89,7 @@ impl Executor {
                 (flags, fuzz_lib)
             }
             Compile::CUSTOM => {
-                let flags = crate::config::FUZZER_FLAGS.to_vec();
+                let flags = crate::config::CUSTOM_FLAGS.to_vec();
                 let fuzz_lib = crate::deopt::utils::get_custom_lib_path(&self.deopt);
                 (flags, fuzz_lib)
             }
@@ -100,7 +101,22 @@ impl Executor {
     pub fn compile(&self, programs: Vec<&Path>, out: &Path, kind: Compile) -> Result<()> {
         let (cflags, lib) = self.get_compile_flags(kind);
 
-        let mut cmd = Command::new("clang++");
+        let mut use_cpp = false;
+        for program in &programs {
+            if program.extension().is_some() {
+                let ext = program.extension().unwrap().to_string_lossy();
+                if ext == "cpp" || ext == "cxx" || ext == "cc" {
+                    use_cpp = true;
+                    break;
+                }
+            }
+        }
+
+        let mut cmd = if use_cpp {
+            Command::new("clang++")
+        } else {
+            Command::new("clang")
+        };
         for program in &programs {
             cmd.arg(*program);
         }
@@ -272,7 +288,7 @@ impl Executor {
         let cpu_count = max_cpu_count();
         let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus).unwrap();
 
-        let pool = ThreadPool::new(cpu_count);
+        // let pool = ThreadPool::new(cpu_count);
         let (tx, rx) = channel();
         let error_occurred = Arc::new(AtomicBool::new(false));
 
@@ -283,24 +299,24 @@ impl Executor {
             let error_occurred = Arc::clone(&error_occurred);
             let executor = self.clone();
 
-            pool.execute(move || {
-                // If an error has occurred in another thread, stop this one
-                if error_occurred.load(Ordering::SeqCst) {
-                    return;
-                }
+            // pool.execute(move || {
+            // If an error has occurred in another thread, stop this one
+            // if error_occurred.load(Ordering::SeqCst) {
+            //     return;
+            // }
 
-                let args = vec![corpus_file.as_os_str()];
-                let has_err = executor
-                    .execute(&binary, args, vec![], None, None, false)
-                    .unwrap();
-                if has_err.is_some() {
-                    error_occurred.store(true, Ordering::SeqCst);
-                }
-                tx.send(has_err)
-                    .expect("channel will be there waiting for the pool");
-            });
+            let args = vec![corpus_file.as_os_str()];
+            let has_err = executor
+                .execute(&binary, args, vec![], None, None, false)
+                .unwrap();
+            if has_err.is_some() {
+                error_occurred.store(true, Ordering::SeqCst);
+            }
+            tx.send(has_err)
+                .expect("channel will be there waiting for the pool");
+            // });
         }
-        pool.join();
+        // pool.join();
 
         for _ in 0..corpus_files.len() {
             let has_err = rx.recv().unwrap_or(None);
@@ -311,7 +327,7 @@ impl Executor {
         None
     }
 
-    pub fn execute_fuzzer(&self, fuzzer: &Path, corpus: Vec<&Path>) -> Result<()> {
+    pub fn execute_fuzzer(&self, fuzzer: &Path, corpus: Vec<&Path>, timeout: u64) -> Result<()> {
         // make up corpus for each standalone fuzzer.
         let dict = self.deopt.get_library_build_dict_path()?;
 
@@ -338,16 +354,21 @@ impl Executor {
             false,
         );
 
-        let mut cost_time: u64 = 0;
+        // let mut cost_time: u64 = 0;
+
+        let mut next_cov_check = config::MIN_FUZZ_TIME;
         let mut previous_cov = None;
         let mut should_break = false;
+        let start_time = std::time::Instant::now();
         loop {
-            if cost_time >= config::MAX_FUZZ_TIME {
+            let cost_time = start_time.elapsed().as_secs();
+
+            if cost_time >= timeout {
                 should_break = true;
             }
-            let wait_time = config::MIN_FUZZ_TIME;
+
             // no coverage gained during config::MIN_FUZZ_TIME, break
-            if cost_time >= wait_time && cost_time % wait_time == 0 {
+            if cost_time >= next_cov_check {
                 let cov = parse_cov_from_log(&log_file)?;
                 if let Some(cov) = cov {
                     if let Some(p_cov) = previous_cov {
@@ -358,23 +379,33 @@ impl Executor {
                         previous_cov = Some(cov)
                     }
                 }
+                // update next check time
+                next_cov_check += config::MIN_FUZZ_TIME;
             }
             match child.try_wait() {
-                Ok(Some(_status)) => {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        log::debug!("fuzzer {fuzzer:?} exited with code: {:?}", status.code());
+                        if let Some(childerr) = child.stderr.take() {
+                            let err_msg = get_child_err(childerr);
+                            log::debug!("Error: {err_msg}");
+                        }
+                    }
+
                     let err_msg = std::fs::read_to_string(log_file)?;
                     eyre::bail!("cost time: {cost_time} \n{err_msg}")
                 }
                 Ok(None) => {
-                    log::debug!("{fuzzer:?} running.");
+                    log::trace!("{fuzzer:?} running.");
                     if should_break {
                         child.kill()?;
                         child.wait()?;
+                        log::debug!("fuzzer {fuzzer:?} normally break after {cost_time} seconds");
                         return Ok(());
                     }
                 }
                 Err(e) => eyre::bail!("error attempting to wait: {e}"),
             }
-            cost_time += 1;
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
@@ -424,7 +455,7 @@ impl Executor {
             .collect();
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
         let cpu_count = max_cpu_count();
-        let pool = ThreadPool::new(cpu_count);
+        // let pool = ThreadPool::new(cpu_count);
 
         for (id, corpus_file) in corpus_files.iter().enumerate() {
             let binary = fuzzer_binary.to_path_buf();
@@ -443,14 +474,14 @@ impl Executor {
             let len = corpus_files.len();
             let executor = self.clone();
 
-            pool.execute(move || {
-                executor
-                    .execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
-                    .unwrap();
-                log::trace!("execute fuzz_cov on corpus finished {id}/{}", len);
-            });
+            // pool.execute(move || {
+            executor
+                .execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
+                .unwrap();
+            log::trace!("execute fuzz_cov on corpus finished {id}/{}", len);
+            // });
         }
-        pool.join();
+        // pool.join();
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -516,13 +547,14 @@ impl Executor {
             "-merge_control_file={}",
             control_file.to_string_lossy().to_string()
         );
+        debug!("fuzz binary: {fuzzer_binary:?}, mcf_arg: {mcf_arg:?}");
         let extra_args = vec![
             OsStr::new("-merge=1"),
             OsStr::new(&mcf_arg),
             minimize_dir.as_os_str(),
             corpus.as_os_str(),
         ];
-        let child = self.spawn(fuzzer_binary, extra_args, vec![], None, None, false);
+        let child = self.spawn(fuzzer_binary, extra_args, vec![], None, None, true);
         let output = child.wait_with_output()?;
         if !output.status.success() {
             eyre::bail!("Fail to merge corpus in {fuzzer_binary:?}")
@@ -712,7 +744,7 @@ impl Executor {
                         _ = std::mem::replace(child, new_child);
                     }
                     Ok(None) => {
-                        log::debug!("{path:?} running.");
+                        log::trace!("{path:?} running.");
                     }
                     Err(e) => log::error!("error attempting to wait: {e}"),
                 }

@@ -1,8 +1,10 @@
 use core::str::FromStr;
 use std::path::PathBuf;
 
-use crate::request::prompt::combination_to_str;
+use crate::{deopt::LIBRARY_HEADERS, request::prompt::combination_to_str};
 use eyre::Result;
+use log::info;
+use regex::Regex;
 
 use super::{
     gadget::{get_func_gadget, FuncGadget},
@@ -24,7 +26,11 @@ impl Serialize for Program {
             .iter()
             .map(|x| x.get_func_name().to_string())
             .collect();
-        let mut out = format!("//<ID> {}\n", self.id);
+        let mut out = "".to_string();
+        for header in self.other_includes.iter() {
+            out.push_str(&format!("#include <{}>\n", header));
+        }
+        out.push_str(&format!("//<ID> {}\n", self.id));
         out.push_str(&format!(
             "//<Prompt> {}\n",
             serde_json::to_string(&combination).unwrap()
@@ -49,6 +55,31 @@ impl Serialize for Program {
 impl Deserialize for Program {
     fn deserialize(de: &mut Deserializer) -> Result<Self> {
         let mut program = Program::default();
+
+        let includes_str = de.eat_token_until("<ID> ")?;
+        let mut other_include_headers: Vec<String> = vec![];
+        let default_headers: Option<&Vec<String>> = unsafe { LIBRARY_HEADERS.get().clone() };
+        let splited: Vec<&str> = includes_str.split("\n").collect();
+        for line in splited.into_iter() {
+            if line.starts_with("#include") {
+                // match #include <...> 或 #include "..."
+                let include_regex = Regex::new(r#"^\s*#include\s*[<"]([^">]+)[">]"#).unwrap();
+                if let Some(captures) = include_regex.captures(&line) {
+                    if let Some(header) = captures.get(1) {
+                        let header: String = header.as_str().to_string();
+                        if default_headers.is_some()
+                            && default_headers.as_ref().unwrap().contains(&header)
+                        {
+                            continue;
+                        }
+                        other_include_headers.push(header);
+                        continue;
+                    }
+                }
+            }
+        }
+        program.other_includes = other_include_headers;
+
         de.consume_token_until("<ID> ")?;
         let id: usize = de.parse_number()?;
         program.id = id;

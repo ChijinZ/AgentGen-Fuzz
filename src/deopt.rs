@@ -4,17 +4,23 @@ use crate::{
     deopt::utils::get_file_dirname,
     execution::{ast::remove_duplicate_definition, logger::ProgramError, Executor},
     feedback::{clang_coverage::CodeCoverage, observer::Observer},
-    program::{serde::Serialize, Program},
+    program::{serde::Deserialize as PDeserialize, serde::Serialize as PSerialize, Program},
 };
 use eyre::{Context, Result};
 use once_cell::sync::OnceCell;
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::VecDeque,
+    fmt,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use self::utils::create_dir_if_nonexist;
+
+pub static mut LIBRARY_HEADERS: OnceCell<Vec<String>> = OnceCell::new();
 
 #[derive(Default, Clone)]
 pub struct Deopt {
@@ -24,7 +30,156 @@ pub struct Deopt {
     pub config: LibConfig,
 }
 
+impl Serialize for Deopt {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("Deopt", 4)?;
+        state.serialize_field("project_name", &self.project_name)?;
+        // Serialize seed_queue as Vec<String>
+        let serialized_queue: Vec<String> = self.seed_queue.iter().map(|p| p.serialize()).collect();
+        state.serialize_field("seed_queue", &serialized_queue)?;
+        state.serialize_field("seed_id", &self.seed_id)?;
+        state.serialize_field("config", &self.config)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Deopt {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum Field {
+            ProjectName,
+            SeedQueue,
+            SeedId,
+            Config,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D>(deserializer: D) -> Result<Field, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct FieldVisitor;
+
+                impl<'de> Visitor<'de> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                        formatter.write_str("`project_name`, `seed_queue`, `seed_id` or `config`")
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> Result<Field, E>
+                    where
+                        E: de::Error,
+                    {
+                        match value {
+                            "project_name" => Ok(Field::ProjectName),
+                            "seed_queue" => Ok(Field::SeedQueue),
+                            "seed_id" => Ok(Field::SeedId),
+                            "config" => Ok(Field::Config),
+                            _ => Err(de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct DeoptVisitor;
+
+        impl<'de> Visitor<'de> for DeoptVisitor {
+            type Value = Deopt;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("struct Deopt")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> Result<Deopt, V::Error>
+            where
+                V: MapAccess<'de>,
+            {
+                let mut project_name = None;
+                let mut seed_queue = None;
+                let mut seed_id = None;
+                let mut config = None;
+
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::ProjectName => {
+                            if project_name.is_some() {
+                                return Err(de::Error::duplicate_field("project_name"));
+                            }
+                            project_name = Some(map.next_value()?);
+                        }
+                        Field::SeedQueue => {
+                            if seed_queue.is_some() {
+                                return Err(de::Error::duplicate_field("seed_queue"));
+                            }
+                            let strings: Vec<String> = map.next_value()?;
+                            let mut queue = VecDeque::new();
+                            for s in strings {
+                                let program =
+                                    Program::load_from_str(&s).map_err(de::Error::custom)?;
+                                queue.push_back(program);
+                            }
+                            seed_queue = Some(queue);
+                        }
+                        Field::SeedId => {
+                            if seed_id.is_some() {
+                                return Err(de::Error::duplicate_field("seed_id"));
+                            }
+                            seed_id = Some(map.next_value()?);
+                        }
+                        Field::Config => {
+                            if config.is_some() {
+                                return Err(de::Error::duplicate_field("config"));
+                            }
+                            config = Some(map.next_value()?);
+                        }
+                    }
+                }
+
+                let project_name =
+                    project_name.ok_or_else(|| de::Error::missing_field("project_name"))?;
+                let seed_queue =
+                    seed_queue.ok_or_else(|| de::Error::missing_field("seed_queue"))?;
+                let seed_id = seed_id.ok_or_else(|| de::Error::missing_field("seed_id"))?;
+                let config = config.ok_or_else(|| de::Error::missing_field("config"))?;
+
+                Ok(Deopt {
+                    project_name,
+                    seed_queue,
+                    seed_id,
+                    config,
+                })
+            }
+        }
+
+        const FIELDS: &'static [&'static str] =
+            &["project_name", "seed_queue", "seed_id", "config"];
+        deserializer.deserialize_struct("Deopt", FIELDS, DeoptVisitor)
+    }
+}
+
 impl Deopt {
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        let deopt: Deopt = serde_yaml::from_str(&content)
+            .context("fail to parse yaml config file, please check your syntax")?;
+        Ok(deopt)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let content = serde_yaml::to_string(self)?;
+        std::fs::write(path, content)?;
+        Ok(())
+    }
+
     pub fn delete_seed_from_queue(&mut self, seed: &Program) {
         self.seed_queue.retain(|x| x.id != seed.id)
     }
@@ -99,6 +254,16 @@ impl Deopt {
         for seed in self.seed_queue.iter() {
             self.save_program(seed).unwrap();
         }
+    }
+
+    pub fn get_deopt_serialize_path(&self) -> Result<PathBuf> {
+        let deopt_path: PathBuf = [
+            Deopt::get_library_misc_dir(&self).unwrap(),
+            "deopt.yaml".into(),
+        ]
+        .iter()
+        .collect();
+        Ok(deopt_path)
     }
 
     /// get current working directory of this crate.
@@ -694,15 +859,20 @@ pub mod utils {
     }
 
     pub fn get_library_headers(deopt: &Deopt) -> Result<Vec<String>> {
-        let mut headers = get_include_lib_headers(deopt)?;
-        headers.push("stdlib.h".to_string());
-        headers.push("string.h".to_string());
-        headers.push("stdint.h".to_string());
-        headers.push("vector".to_string());
-        headers.push("fstream".to_string());
-        headers.push("iostream".to_string());
-        headers.push("sstream".to_string());
-        Ok(headers)
+        if let Some(headers) = unsafe { LIBRARY_HEADERS.get() } {
+            return Ok(headers.clone());
+        } else {
+            let mut headers = get_include_lib_headers(deopt)?;
+            headers.push("stdlib.h".to_string());
+            headers.push("string.h".to_string());
+            headers.push("stdint.h".to_string());
+            headers.push("vector".to_string());
+            headers.push("fstream".to_string());
+            headers.push("iostream".to_string());
+            headers.push("sstream".to_string());
+            unsafe { LIBRARY_HEADERS.set(headers.clone()) };
+            Ok(headers)
+        }
     }
 
     /// Get the paths of all corpus files in the corpus directory.
@@ -750,9 +920,12 @@ pub mod utils {
             let lib_name = deopt.config.static_lib_name.clone();
             let lib_name = lib_name.strip_suffix(".a").unwrap();
             let custom_lib = format!("{}_custom.a", lib_name);
-            let lib_path: PathBuf = [deopt.get_library_build_lib_path().unwrap(), custom_lib.into()]
-                .iter()
-                .collect();
+            let lib_path: PathBuf = [
+                deopt.get_library_build_lib_path().unwrap(),
+                custom_lib.into(),
+            ]
+            .iter()
+            .collect();
             lib_path
         })
     }

@@ -14,11 +14,13 @@ use self::gadget::FuncGadget;
 use self::serde::{Deserialize, Deserializer};
 use crate::ast::Visitor;
 use crate::config::get_library_name;
-use crate::deopt::Deopt;
+use crate::deopt::utils::format_library_header_strings;
+use crate::deopt::{Deopt, LIBRARY_HEADERS};
 use crate::execution::Executor;
 use crate::feedback::branches::Branch;
 use eyre::Context;
 use eyre::Result;
+use log::info;
 use once_cell::sync::OnceCell;
 use regex::Regex;
 
@@ -110,7 +112,9 @@ pub struct Program {
     pub id: usize,
     pub combination: Vec<&'static FuncGadget>,
     pub statements: String,
+    pub other_includes: Vec<String>,
     quality: Quality,
+    pub ext: Option<String>,
 }
 
 impl Program {
@@ -124,6 +128,15 @@ impl Program {
         program
     }
 
+    pub fn set_ext(&mut self, ext: Option<&std::ffi::OsStr>) {
+        if ext.is_some() {
+            let ext_str = ext.unwrap().to_string_lossy();
+            if ext_str != "cc" && ext_str != "cpp" {
+                self.ext = Some(ext_str.to_string())
+            }
+        }
+    }
+
     /// load and deserialize program from raw_input.
     pub fn load_from_str(input: &str) -> eyre::Result<Program> {
         let mut de = Deserializer::from_input(input);
@@ -134,18 +147,39 @@ impl Program {
     pub fn load_from_path(entry: &Path) -> eyre::Result<Program> {
         log::trace!("load program from {entry:?}");
         let program = std::fs::read_to_string(entry).context(format!("{entry:#?}"))?;
+
+        let re = Regex::new(r"(LLVMFuzzerTestOneInput)_\d+").unwrap();
+        let program = re.replace_all(&program, "$1");
+
         let program = Program::load_from_str(&program)?;
         Ok(program)
     }
 
     fn strip_include_headers(&mut self) {
+        let default_headers: Option<&Vec<String>> = unsafe { LIBRARY_HEADERS.get().clone() };
+
+        let mut other_include_headers: Vec<String> = vec![];
         let mut stmts = vec![];
         for line in self.statements.lines() {
             if line.starts_with("#include") {
-                continue;
+                // match #include <...> 或 #include "..."
+                let include_regex = Regex::new(r#"^\s*#include\s*[<"]([^">]+)[">]"#).unwrap();
+                if let Some(captures) = include_regex.captures(&line) {
+                    if let Some(header) = captures.get(1) {
+                        let header: String = header.as_str().to_string();
+                        if default_headers.is_some()
+                            && default_headers.as_ref().unwrap().contains(&header)
+                        {
+                            continue;
+                        }
+                        other_include_headers.push(header);
+                        continue;
+                    }
+                }
             }
             stmts.push(line);
         }
+        self.other_includes.append(&mut other_include_headers);
         self.statements = stmts.join("\n");
     }
 

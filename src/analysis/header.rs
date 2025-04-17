@@ -87,7 +87,7 @@ impl Executor {
             .output()
             .expect("fail to extract header dependency");
         if !output.status.success() {
-            log::trace!("{}", String::from_utf8_lossy(&output.stderr));
+            log::trace!("cannot extract header dependency: {}", String::from_utf8_lossy(&output.stderr));
             return Ok(TreeNode::new_invalid());
         }
         let base_name = header

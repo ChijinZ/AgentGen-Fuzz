@@ -4,18 +4,24 @@ use std::{
 };
 
 use crate::{
-    analysis::{adg::ADG, cfg::CFGBuilder}, config::CONFIG_INSTANCE, deopt::utils::read_sort_dir, program::{
+    analysis::{adg::ADG, cfg::CFGBuilder},
+    config::CONFIG_INSTANCE,
+    deopt::utils::read_sort_dir,
+    program::{
         gadget::{get_func_gadgets, FuncGadget},
         Program,
-    }, Deopt
+    },
+    Deopt,
 };
 use eyre::Result;
+use serde::{Deserialize, Serialize};
 
 use super::{
     branches::{Branch, BranchState, GlobalBranches},
     clang_coverage::CodeCoverage,
 };
 
+#[derive(Serialize, Deserialize)]
 pub struct Observer {
     pub adg: ADG,
     deopt: Deopt,
@@ -24,6 +30,24 @@ pub struct Observer {
 }
 
 impl Observer {
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let dump_str = serde_yaml::to_string(self)?;
+        std::fs::write(path, dump_str)?;
+        Ok(())
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let dump_str = std::fs::read_to_string(path)?;
+        let observer: Self = serde_yaml::from_str(&dump_str)?;
+        Ok(observer)
+    }
+
+    pub fn get_observer_path(&self) -> Result<PathBuf> {
+        let mut path = PathBuf::from(&self.deopt.get_library_adg_dir()?);
+        path.push("observer.yaml");
+        Ok(path)
+    }
+
     pub fn new(deopt: &Deopt) -> Self {
         Self {
             adg: ADG::default(),

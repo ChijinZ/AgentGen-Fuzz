@@ -27,6 +27,7 @@ use crate::{
 };
 
 use eyre::{ContextCompat, Result};
+use log::info;
 use regex::Regex;
 
 use self::utils::{is_read_from_file, is_ret_by_call, replace_string_in_file};
@@ -184,7 +185,13 @@ impl<'a> Transformer<'a> {
                     visitor.get_function_body_begin_loc()?
                 };
             let init_stmt = format!("\n\tFILE *input_file_ptr = fopen(\"{file_name}\", \"wb\");\n\tif (input_file_ptr == NULL) {{return 0;}}\n\tfwrite({data}, sizeof(uint8_t), {size}, input_file_ptr);\n\tfclose(input_file_ptr);\n");
-            self.seek_and_rewrite(ins_loc, 0, &init_stmt)?;
+            // check if the file contains the init_stmt.
+            let file_content: String = std::fs::read_to_string(&self.src_file)?;
+            if !file_content.contains("FILE *input_file_ptr = fopen") {
+                self.seek_and_rewrite(ins_loc, 0, &init_stmt)?;
+            } else {
+                info!("file already contains the init_stmt: {:?}", self.src_file);
+            }
         }
         Ok(())
     }

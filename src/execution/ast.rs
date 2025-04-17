@@ -222,6 +222,7 @@ fn test_ast_dump_filter() -> Result<()> {
         .arg(include_path)
         .arg(c_test_path)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .output()
         .expect("failed to execute cmd.");
 

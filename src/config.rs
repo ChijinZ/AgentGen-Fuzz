@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::{RwLock, RwLockReadGuard}};
+use std::{
+    path::PathBuf,
+    sync::{RwLock, RwLockReadGuard},
+};
 
 use once_cell::sync::OnceCell;
 
@@ -47,7 +50,7 @@ pub const SANITIZATION_TIMEOUT: u64 = 1200;
 
 pub const MIN_FUZZ_TIME: u64 = 60;
 
-pub const MAX_FUZZ_TIME: u64 = 600;
+pub const MAX_FUZZ_TIME: u64 = 360;
 
 pub const MAX_CONTEXT_APIS: usize = 100;
 
@@ -72,16 +75,16 @@ pub const FUZZER_FLAGS: [&str; 6] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
-pub const CUSTOM_FLAGS: [&str; 9] = [
+pub const CUSTOM_FLAGS: [&str; 8] = [
     "-fsanitize=fuzzer",
     "-Wno-unused-command-line-argument",
     "-g",
-    "-fsanitize=address,undefined",
+    // "-fsanitize=address,undefined",
     "-ftrivial-auto-var-init=zero",
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
     "-flto",
     "-fuse-ld=lld",
-    "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so"
+    "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so",
 ];
 
 pub const COVERAGE_FLAGS: [&str; 10] = [
@@ -119,19 +122,19 @@ pub fn get_openai_proxy() -> &'static Option<String> {
     OPENAI_PROXY_BASE.get().unwrap()
 }
 
-
 pub fn init_openai_env() {
-    let model = std::env::var("OPENAI_MODEL_NAME").unwrap_or_else(|_| panic!("OPENAI_MODEL not set"));
+    let model =
+        std::env::var("OPENAI_MODEL_NAME").unwrap_or_else(|_| panic!("OPENAI_MODEL not set"));
 
-    let input_price =  std::env::var("OPENAI_INPUT_PRICE")
+    let input_price = std::env::var("OPENAI_INPUT_PRICE")
         .ok()
         .and_then(|s| s.parse::<f32>().ok());
 
-    let output_price =  std::env::var("OPENAI_OUTPUT_PRICE")
+    let output_price = std::env::var("OPENAI_OUTPUT_PRICE")
         .ok()
         .and_then(|s| s.parse::<f32>().ok());
 
-    let context_limit =  std::env::var("OPENAI_CONTEXT_LIMIT")
+    let context_limit = std::env::var("OPENAI_CONTEXT_LIMIT")
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
 
@@ -146,10 +149,9 @@ pub fn init_openai_env() {
     OPENAI_PROXY_BASE.set(proxy_base).unwrap();
 }
 
-pub fn get_config() -> RwLockReadGuard<'static, Config>{
+pub fn get_config() -> RwLockReadGuard<'static, Config> {
     CONFIG_INSTANCE.get().unwrap().read().unwrap()
 }
-
 
 pub fn get_library_name() -> String {
     let config = CONFIG_INSTANCE.get().unwrap().read().unwrap();
@@ -199,7 +201,7 @@ pub struct Config {
     /// The target project you decide to fuzz. Available: ["cJSON", "c-ares", "libvpx", "libaom", "libpng", "cre2", "curl", "lcms", "libjpeg-turbo", "libmagic", "libtiff", "sqlite3", "zlib", "libpcap"]
     pub target: String,
     /// Sample N outputs per LLM's request, max: 128
-    #[arg(short, long, default_value = "10")]
+    #[arg(short, long, default_value = "1")]
     pub n_sample: u8,
     /// Sampling temperature. Higher values means the model will take more risks. Try 0.9 for more creative applications, and 0 (argmax sampling) for ones with a well-defined answer.
     #[arg(short, long, default_value = "0.9")]
@@ -327,10 +329,26 @@ Here are the custom types declared in {project}. Ensure that the variables you u
 ----------------------
 ";
 
+pub const SYSTEM_EXTRACT_GADGET_TEMPLATE: &str = "You are a C++ expert. Please help me to identify the invoked function gadgets in this fuzz driver. I will give you a fuzz driver of the {project} library, and a list of function gadgets, which are the APIs of the {project} library. You should give me a list of indexes of the function gadgets that are invoked in this fuzz driver. The indexes are separated by commas. For example, if the fuzz driver invokes 0th, 1st, and 2nd function gadgets successively, you should give me ``0,1,2``. 
+
+Here are function gadgets and their indexes:
+----------------------
+{gadgets}
+----------------------
+
+Here are the fuzz driver:
+----------------------
+{driver}
+----------------------
+Please make sure your answer is reliable. You should only give me the indexes. Do not include any other information and symbols in your response.
+";
+
 /// Template of infill prompt in user role.
-pub const USER_GEN_TEMPLATE: &str = "Create a C++ language program step by step by using {project} library APIs and following the instructions below:
+pub const USER_GEN_TEMPLATE: &str = "Create a C++ fuzz driver step by step by using {project} library APIs and following the instructions below:
 1. Here are several APIs in {project}. Specific an event that those APIs could achieve together, if the input is a byte stream of {project}' output data.
+----------------------
 {combinations};
+----------------------
 2. Complete the LLVMFuzzerTestOneInput function to achieve this event by using those APIs. Each API should be called at least once, if possible.
 3. The input data and its size are passed as parameters of LLVMFuzzerTestOneInput: `const uint8_t *data` and `size_t size`. They must be consumed by the {project} APIs.
 4. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
@@ -338,6 +356,47 @@ pub const USER_GEN_TEMPLATE: &str = "Create a C++ language program step by step 
 5. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
 6. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
 7. Release all allocated resources before return.
+8. Do not use ``using namspace`` to include any namespace in the fuzz driver.
+";
+
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str = "You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project.";
+
+pub const CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE: &str = "Please help me to evaluate if the function is easy to cover by modifying a fuzz driver in the ``{project}`` project. The function you are supposed to cover is ``{bottleneck_function_signature}``. We have a driver that almost covers this function, but just {branch_count} branch to go. I will provide the driver, the caller of this function, and the branch condition that we want to bypass in the caller. Please be honest and offer me a true or false answer about whether the function is easy to cover by modifying the driver.
+Here is the driver:
+----------------------
+{driver}
+----------------------
+Here is the call site of the function:
+----------------------
+{call_site}
+----------------------
+Here is the branch condition that we want to bypass:
+----------------------
+{branch_condition}
+----------------------
+Please note that the answer should be a JSON format, including the true or false answer, and the detailed thought process about why you think so. The JSON format should be like this:
+{\"is_easy\": true,\"thought\": \"The function is easy to cover because ...\"} or {\"is_easy\": false,\"thought\": \"The function is not easy to cover because ...\"}. Please do not add any other information in the response. 
+";
+
+pub const REFINED_DRIVER_GENERATION_TEMPLATE: &str = "Please help me to generate a fuzz driver of the {project} library that can definitely bypass a certain branch condition. The instruction is provided below:
+1. The fuzz driver should include this API:
+----------------------
+{CertainAPI}
+----------------------
+2. the context of the branch condition is:
+----------------------
+{BranchCondition}
+----------------------
+3. You can use this fuzz driver as a reference to generate the new driver that can bypass the branch condition:
+----------------------
+{RefferenceDriver}
+----------------------
+4. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
+   Once you need a `FILE *` variable to write output data, using `FILE * out_file = fopen(\"output_file\", \"wb\")` to produce a `FILE *` variable.
+5. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
+6. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
+7. Release all allocated resources before return.
+8. Do not use any namespace in the fuzz driver.
 ";
 
 pub fn get_sys_gen_template() -> &'static str {

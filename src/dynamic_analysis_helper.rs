@@ -2,49 +2,435 @@ use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet},
     hash::{Hash, Hasher},
+    io::{BufRead, Read},
     path::PathBuf,
+    process::exit,
+    sync::Mutex,
     time::Duration,
 };
 
-use log::info;
-use serde::{Deserialize, Serialize};
+use async_openai::types::{
+    ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, CreateChatCompletionRequest,
+    Role,
+};
+use log::{debug, info, trace};
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
 use strsim::normalized_levenshtein;
 use wait_timeout::ChildExt;
 
 use crate::{
+    config::{self, get_library_name},
     deopt::Deopt,
     execution::Executor,
     program::{serde::Serialize as PSerialize, Program},
+    request,
 };
-use rand::random;
+use memmap::{Mmap, MmapOptions};
+use rand::{random, seq::IteratorRandom};
 use rayon::prelude::*;
+
+// they are the constants from instrumentations, should be
+// consistent with the instrumentation code.
+pub const SHM_SIZE: usize = 1 << 28;
+pub const MAX_JUMPS_SIZE: usize = 1 << 20;
+pub const TRUE_FALSE_SIZE: usize = 1 << 1;
+pub const MAX_FUNCS_SIZE: usize = 1 << 20;
+pub const MAX_API_SIZE: usize = 1 << 6;
+
+pub const BRANCH_DISTANCE_THRESHOLD: u64 = 5;
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EasyOrNotFromLLM {
+    is_easy: bool,
+    thought: String,
+}
+
+pub fn get_code_between_lines(file_path: &str, start_line: u64, end_line: u64) -> String {
+    let file = std::fs::File::open(file_path).unwrap();
+    let reader = std::io::BufReader::new(file);
+    let mut lines: Vec<String> = Vec::new();
+    for (line_number, line) in reader.lines().enumerate() {
+        let line_number = line_number as u64 + 1; // 1-based index
+        if line_number >= start_line && line_number <= end_line {
+            lines.push(line.unwrap());
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn clean_comments_from_string(input: &str) -> (String, String) {
+    let mut result = String::new();
+    let mut removed = String::new();
+
+    let mut inside_block_comment = false;
+    let mut block_should_be_skipped = false;
+    let mut block_buffer = Vec::new();
+
+    let block_keywords = ["<Combination>"];
+    let line_keywords = ["<Prompt>", "<score>", "<Quality>", "<ID>"];
+
+    for line in input.lines() {
+        let trimmed = line.trim();
+
+        if inside_block_comment {
+            block_buffer.push(line);
+
+            if trimmed.contains("*/") {
+                inside_block_comment = false;
+
+                if block_should_be_skipped {
+                    for buffered_line in &block_buffer {
+                        removed.push_str(buffered_line);
+                        removed.push('\n');
+                    }
+                } else {
+                    for buffered_line in &block_buffer {
+                        result.push_str(buffered_line);
+                        result.push('\n');
+                    }
+                }
+
+                block_buffer.clear();
+                block_should_be_skipped = false;
+            } else if block_keywords.iter().any(|kw| trimmed.contains(kw)) {
+                block_should_be_skipped = true;
+            }
+
+            continue;
+        }
+
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            inside_block_comment = true;
+            block_buffer.push(line);
+
+            if block_keywords.iter().any(|kw| trimmed.contains(kw)) {
+                block_should_be_skipped = true;
+            }
+
+            continue;
+        }
+
+        if trimmed.starts_with("//") && line_keywords.iter().any(|kw| trimmed.contains(kw)) {
+            removed.push_str(line);
+            removed.push('\n');
+            continue;
+        }
+
+        result.push_str(line);
+        result.push('\n');
+    }
+
+    (result, removed)
+}
+
+fn is_skip_func(func_index: usize, static_info: &StaticInfoFromInstrumentation) -> bool {
+    return static_info.funcs[static_info.funcs[func_index].func_index]
+        .file_path
+        .ends_with("FDSan.h");
+}
+
+// return a bool indicating if the function is easy to cover via LLM,
+// and a string indicating the thought of how to cover it.
+fn is_easy_to_cover_via_llm(
+    bottleneck_function: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    monitor: &MyInstrumentationMonitor,
+) -> (bool, String) {
+    let project_name: String = get_library_name();
+    let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
+
+    let mut driver_path: PathBuf = monitor
+        .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
+    if !driver_path.exists() {
+        driver_path = monitor.get_driver_file_path_for_monitor(
+            bottleneck_function.most_relevant_driver_id,
+            &Some("c".to_string()),
+        );
+    }
+
+    // open driver file and get the driver content
+    let driver_file = std::fs::File::open(driver_path).unwrap();
+    let mut driver_reader = std::io::BufReader::new(driver_file);
+    let mut driver_content: String = String::new();
+    driver_reader.read_to_string(&mut driver_content).unwrap();
+    // remove the line start with "//<Quality>"
+    // let re = Regex::new(r"//<Quality>.*").unwrap();
+    // driver_content = re.replace_all(&driver_content, "").to_string();
+    let (driver_content, removed_lines) = clean_comments_from_string(&driver_content);
+    debug!("removed lines: {}", removed_lines);
+
+    let caller = static_info
+        .funcs
+        .get(bottleneck_function.most_relevant_caller_id)
+        .unwrap();
+    let caller_func_body: String =
+        get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
+
+    let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
+        - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
+    let mut uncovered_branch_condition_bodies: Vec<String> = vec![];
+    for (jump_count_along_the_path, jump) in
+        bottleneck_function.most_relevant_path.iter().enumerate()
+    {
+        if jump_count_along_the_path < covered_jump_number {
+            continue;
+        }
+        let jump_info = static_info.jumps.get(jump.jump_id).unwrap();
+        let body = get_code_between_lines(&caller.file_path, jump_info.line, jump_info.line);
+        let true_or_false: String = if jump.jump_direction == 1 {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        };
+        let comment = format!("// this branch need to be {}", true_or_false);
+        let body = format!("{}{}", body, comment);
+        uncovered_branch_condition_bodies.push(body);
+    }
+    let uncovered_branch_condition_bodies_str: String =
+        uncovered_branch_condition_bodies.join("\n");
+
+    let system_prompt_str: String =
+        config::SYSTEM_LIGHTWEIGHT_TEMPLATE.replace("{project}", &project_name);
+    let user_prompt_str: String = config::CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE
+        .replace("{project}", &project_name)
+        .replace(
+            "{bottleneck_function_signature}",
+            &bottleneck_func_signature,
+        )
+        .replace(
+            "{branch_count}",
+            &bottleneck_function
+                .number_of_uncover_jumps_along_the_path
+                .to_string(),
+        )
+        .replace("{driver}", &driver_content)
+        .replace("{call_site}", &caller_func_body)
+        .replace("{branch_condition}", &uncovered_branch_condition_bodies_str);
+
+    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
+        .role(Role::System)
+        .content(system_prompt_str)
+        .build()
+        .unwrap();
+    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
+        .role(Role::User)
+        .content(user_prompt_str)
+        .build()
+        .unwrap();
+
+    let req: CreateChatCompletionRequest =
+        request::openai::create_chat_request(vec![system_msg, user_msg], None).unwrap();
+
+    info!("request:\n{}", req.messages[1].content);
+    exit(1);
+
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+    let llm_result = rt
+        .block_on(request::openai::get_chat_response(req))
+        .unwrap();
+    let response: &String = &llm_result.choices[0].message.content;
+
+    info!("response:\n{}", response);
+
+    let easy_or_not: EasyOrNotFromLLM = serde_json::from_str(response)
+        .expect(&format!("fail to deserialize the response: {}", response));
+    exit(1);
+    return (easy_or_not.is_easy, easy_or_not.thought);
+}
 
 pub fn find_bottleneck_functions(
     inspector: &OSSFuzzIntrospector,
     instrumentor: &MyInstrumentationMonitor,
+    branch_distance_threshold: u64,
 ) -> BinaryHeap<BottleneckFunction> {
     let mut result: BinaryHeap<BottleneckFunction> = BinaryHeap::new();
 
-    let uncovered_functions: Vec<FuzzIntrospectorFunction> =
+    let oss_uncovered_functions: Vec<FuzzIntrospectorFunction> =
         inspector.get_uncovered_function_info();
-    let static_info_lock = instrumentor.static_info.lock().unwrap(); // lock it
-    let all_instrumented_functions: &[InstrumentedFunction] = &static_info_lock.funcs.as_slice();
+    let my_instrumented_uncovered_functions: Vec<usize> = instrumentor.get_uncovered_functions();
+
+    let static_info = instrumentor.static_info.lock().unwrap(); // lock it
+    let dynamic_info = instrumentor.dynamic_info.lock().unwrap(); // lock it
+                                                                  // info!("dynamic_info: {:?}", dynamic_info);
+
+    let all_instrumented_functions: &[InstrumentedFunction] = &static_info.funcs.as_slice();
     let mut function_index_map: HashMap<usize, usize> = HashMap::new();
-    for (oss_func_index, oss_function) in uncovered_functions.iter().enumerate() {
+    for (oss_func_index, oss_function) in oss_uncovered_functions.iter().enumerate() {
+        let mut is_found = false;
         for (instrumented_func_index, instrumented_function) in
             all_instrumented_functions.iter().enumerate()
         {
             if is_same_function(instrumented_function, oss_function) {
+                // info!(
+                //     "oss function: {:?} is instrumented as: {:?}",
+                //     oss_function, instrumented_function
+                // );
                 function_index_map.insert(oss_func_index, instrumented_func_index);
+                is_found = true;
                 break;
             }
         }
-        info!("cannot find function: {:?}", oss_function);
+        if !is_found {
+            trace!("cannot find function: {:?}", oss_function);
+        }
     }
-    drop(static_info_lock); // unlock it
 
-    unimplemented!();
+    // [test] check if all the instrumented functions are in the oss introspector functions
+    // for instrumented_function in all_instrumented_functions.iter() {
+    //     let mut is_found = false;
+    //     for oss_function in inspector.get_all_functions_info().iter() {
+    //         if is_same_function(instrumented_function, oss_function) {
+    //             is_found = true;
+    //             break;
+    //         }
+    //     }
+    //     if !is_found {
+    //         debug!(
+    //             "instrumented function {:?} is not in the introspector",
+    //             instrumented_function
+    //         );
+    //     }
+    // }
+
+    // union the uncovered functions from oss and my instrumented
+    let mut uncovered_functions: HashSet<usize> = HashSet::new();
+    for instrumented_func_index in my_instrumented_uncovered_functions.iter() {
+        uncovered_functions.insert(*instrumented_func_index);
+    }
+    for (oss_func_index, _oss_function) in oss_uncovered_functions.iter().enumerate() {
+        if let Some(instrumented_func_index) = function_index_map.get(&oss_func_index) {
+            if dynamic_info.is_function_covered(*instrumented_func_index) {
+                info!(
+                    "the function is covered by my fuzzer: {:?}",
+                    static_info.funcs[*instrumented_func_index]
+                );
+                continue;
+            }
+            uncovered_functions.insert(*instrumented_func_index);
+        }
+    }
+    let mut uncovered_functions: Vec<usize> = uncovered_functions.into_iter().collect();
+    uncovered_functions.sort();
+
+    // for (caller, callee_info) in static_info.call_graph.iter() {
+    //     let callees: Vec<usize> = callee_info.keys().cloned().collect();
+    //     if dynamic_info.is_function_covered(*caller) {
+    //         for callee in callees.iter() {
+    //             if !dynamic_info.is_function_covered(*callee) {
+    //                 info!(
+    //                     "caller is covered, {:?}; callee is not covered: {:?}",
+    //                     caller, callee
+    //                 );
+    //             }
+    //         }
+    //     }
+    // }
+
+    // for each uncovered function, we need to check if it is covered in the dynamic info
+    for current_func_index in uncovered_functions.into_iter() {
+        let is_cover = dynamic_info.is_function_covered(current_func_index);
+        if is_cover {
+            info!(
+                "the function is covered: {}, {:?}",
+                current_func_index, static_info.funcs[current_func_index]
+            );
+            continue;
+        }
+        if is_skip_func(current_func_index, &static_info) {
+            continue;
+        }
+        let caller_indices: HashSet<usize> = static_info.get_callers_id(current_func_index);
+        for caller in caller_indices.iter() {
+            if is_skip_func(*caller, &static_info) {
+                continue;
+            }
+
+            let static_paths: &HashSet<Vec<ConditionalJump>> = static_info
+                .call_graph
+                .get(caller)
+                .unwrap()
+                .get(&current_func_index)
+                .unwrap();
+
+            let static_paths_list: Vec<Vec<ConditionalJump>> =
+                static_paths.iter().cloned().collect::<Vec<_>>();
+
+            let dynamic_jump_set_map: Option<&JumpSetMappingToDriver> =
+                dynamic_info.traces_for_function.get(caller);
+
+            if dynamic_jump_set_map.is_none() {
+                // the caller has never been covered
+                // info!("the caller has never been covered");
+                continue;
+            }
+
+            let dynamic_jump_set_map: &JumpSetMappingToDriver = dynamic_jump_set_map.unwrap();
+
+            let (
+                _most_feasible_dynamic_path,
+                most_feasible_conditional_path,
+                most_feasible_driver_and_api_set,
+                least_uncvoered_jump_count,
+            ) = dynamic_jump_set_map
+                .find_the_most_feasible_path(&static_paths_list, branch_distance_threshold);
+            if least_uncvoered_jump_count == u64::MAX {
+                // no feasible path
+                info!("no feasible path");
+                continue;
+            }
+            info!(
+                "the most feasible path info: {:?}",
+                most_feasible_conditional_path
+                    .iter()
+                    .map(|x| static_info.jumps.get(x.jump_id).unwrap())
+                    .collect::<Vec<_>>()
+            );
+            info!(
+                "the most feasible path: {:?}",
+                most_feasible_conditional_path
+            );
+            info!("{:?}", _most_feasible_dynamic_path);
+            info!(
+                "caller index, callee index: {}, {}",
+                caller, current_func_index
+            );
+            let bottleneck_func: InstrumentedFunction =
+                static_info.funcs.get(current_func_index).unwrap().clone();
+            // the socre is the lines of code in this bottleneck function
+            let line_of_code: u64 = bottleneck_func.end_line - bottleneck_func.start_line + 1; // inclusive
+
+            // randomly select one driver from the feasible driver and api set
+            let mut rng = rand::thread_rng();
+            let (relevant_driver_id, relevant_api_id) = *most_feasible_driver_and_api_set
+                .iter()
+                .choose(&mut rng)
+                .unwrap();
+
+            let mut bottleneck: BottleneckFunction = BottleneckFunction {
+                function: bottleneck_func,
+                most_relevant_caller_id: caller.clone(),
+                most_relevant_driver_id: relevant_driver_id,
+                most_relevant_api_id: relevant_api_id,
+                most_relevant_path: most_feasible_conditional_path,
+                number_of_uncover_jumps_along_the_path: least_uncvoered_jump_count,
+                number_of_lines_this_func_contains: line_of_code,
+                thought_of_cover_it: None,
+            };
+            let (is_easy, thought) =
+                is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor);
+            if !is_easy {
+                continue;
+            }
+            bottleneck.thought_of_cover_it = Some(thought);
+            result.push(bottleneck);
+        }
+    }
 
     return result;
 }
@@ -53,24 +439,25 @@ pub fn is_same_function(
     function1: &InstrumentedFunction,
     function2: &FuzzIntrospectorFunction,
 ) -> bool {
-    if function1.signature == function2.function_signature {
-        return true;
-    }
-
-    if function1.name != function2.raw_function_name {
+    if !function1.file_path.ends_with(&function2.source_file) {
         return false;
     }
-
-    let signature_similarity = calculate_edit_distance_rate_of_two_names(
-        &function1.signature,
-        &function2.function_signature,
-    );
-    if signature_similarity > 0.9 {
+    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len
+    {
         return true;
     }
+
+    // let signature_similarity = calculate_edit_distance_rate_of_two_names(
+    //     &func1_sig_removed_space,
+    //     &func2_sig_removed_space,
+    // );
+    // if signature_similarity > 0.9 {
+    //     return true;
+    // }
     return false;
 }
 
+#[allow(unused)]
 fn calculate_edit_distance_rate_of_two_names(name1: &str, name2: &str) -> f64 {
     return normalized_levenshtein(name1, name2);
 }
@@ -86,6 +473,7 @@ pub struct FuzzIntrospectorFunction {
     pub function_signature: String,
     pub runtime_coverage_percent: f64,
     pub accummulated_complexity: u64,
+    pub para_len: usize,
     pub is_public: u64,
     pub is_private: u64,
 }
@@ -123,18 +511,29 @@ impl OSSFuzzIntrospector {
         let file = std::fs::File::open(file_path).unwrap();
         let reader = std::io::BufReader::new(file);
         let json: serde_json::Value = serde_json::from_reader(reader).unwrap();
-        let functions = json.as_array().unwrap();
+        let functions = json["functions"].as_array().unwrap();
         let mut result = Vec::new();
         for function in functions {
-            let source_file = function["source_file"].as_str().unwrap().to_string();
-            let source_line = function["source_line"].as_u64().unwrap();
+            let source_file = function["debug_summary"]["source"]["source_file"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let source_line = function["debug_summary"]["source"]["source_line"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
             let function_name = function["function_name"].as_str().unwrap().to_string();
             let raw_function_name = function["raw_function_name"].as_str().unwrap().to_string();
             let function_signature = function["function_signature"].as_str().unwrap().to_string();
             let runtime_coverage_percent = function["runtime_coverage_percent"].as_f64().unwrap();
             let accummulated_complexity = function["accummulated_complexity"].as_u64().unwrap();
-            let is_public = function["is_public"].as_u64().unwrap();
-            let is_private = function["is_private"].as_u64().unwrap();
+            let is_public = function["debug_summary"]["is_public"].as_u64().unwrap();
+            let is_private = function["debug_summary"]["is_private"].as_u64().unwrap();
+            let para_len = function["debug_summary"]["func_signature_elems"]["params"]
+                .as_array()
+                .unwrap()
+                .len();
             result.push(FuzzIntrospectorFunction {
                 source_file,
                 source_line,
@@ -143,6 +542,7 @@ impl OSSFuzzIntrospector {
                 function_signature,
                 runtime_coverage_percent,
                 accummulated_complexity,
+                para_len,
                 is_public,
                 is_private,
             });
@@ -185,34 +585,118 @@ impl OSSFuzzIntrospector {
 
 // ================== from my LLVM instrumentation ===============
 
-use std::sync::Mutex;
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MyInstrumentationMonitor {
     pub project_name: String,
     pub misc_dir: PathBuf,
+    pub shm_tmp_dir: PathBuf,
     /// global static information. Initially, it is from the default driver's
     /// binary. Then, it will be updated by other drivers' binaries.
+    // #[serde(
+    //     serialize_with = "serialize_mutex",
+    //     deserialize_with = "deserialize_mutex"
+    // )]
     pub static_info: Mutex<StaticInfoFromInstrumentation>,
     /// global dynamic information collected from each driver's binary. Updated
     /// as we try more and more drivers.
+    #[serde(
+        serialize_with = "serialize_mutex",
+        deserialize_with = "deserialize_mutex"
+    )]
     pub dynamic_info: Mutex<DynamicInfoForAnalysis>,
 }
 
+// custom serialization and deserialization for Mutex
+fn serialize_mutex<T, S>(mutex: &Mutex<T>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    T: Serialize,
+    S: Serializer,
+{
+    let lock = mutex.lock().map_err(serde::ser::Error::custom)?;
+    lock.serialize(serializer)
+}
+
+fn deserialize_mutex<'de, T, D>(deserializer: D) -> Result<Mutex<T>, D::Error>
+where
+    T: Deserialize<'de> + std::fmt::Debug,
+    D: Deserializer<'de>,
+{
+    let value = T::deserialize(deserializer)?;
+    let value = Mutex::new(value);
+    // info!("deserializing mutex: {:#?}", value.lock().unwrap());
+    Ok(value)
+}
+
 impl MyInstrumentationMonitor {
+    // save self to a file
+    pub fn save_to_file(&self, file_path: &PathBuf) {
+        let file: std::fs::File = std::fs::File::create(file_path).unwrap();
+        let writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(writer, self).unwrap();
+    }
+
+    pub fn load_from_file(file_path: &PathBuf) -> Self {
+        let file: std::fs::File = std::fs::File::open(file_path).unwrap();
+        let reader = std::io::BufReader::new(file);
+        let instrumention_monitor: MyInstrumentationMonitor =
+            serde_json::from_reader(reader).unwrap();
+
+        instrumention_monitor
+    }
+
     pub fn new(project_name: String, misc_dir: PathBuf, project_build_dir: PathBuf) -> Self {
         let static_info = Mutex::new(Self::get_static_info(project_build_dir).unwrap());
         let dynamic_info = Mutex::new(DynamicInfoForAnalysis::default());
+        let shm_tmp_dir = PathBuf::from("/dev/shm/my_instrumentation");
+        if shm_tmp_dir.exists() {
+            std::fs::remove_dir_all(&shm_tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&shm_tmp_dir).unwrap();
         Self {
             project_name,
             misc_dir,
+            shm_tmp_dir,
             static_info,
             dynamic_info,
         }
     }
 
+    pub fn get_monitor_file_path(&self) -> PathBuf {
+        self.misc_dir.join("monitor.json")
+    }
+
+    // return a list of uncovered functions' ids
+    pub fn get_uncovered_functions(&self) -> Vec<usize> {
+        let static_info = self
+            .static_info
+            .try_lock()
+            .expect("failed to lock static_info");
+        let dynamic_info = self
+            .dynamic_info
+            .try_lock()
+            .expect("failed to lock dynamic_info");
+        let uncovered_functions: Vec<usize> = static_info
+            .funcs
+            .iter()
+            .filter_map(|func| {
+                let func_id = func.func_index;
+                let is_covered = dynamic_info.is_function_covered(func_id);
+                if !is_covered {
+                    Some(func_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return uncovered_functions;
+    }
+
+    fn get_shm_dir(&self) -> PathBuf {
+        self.shm_tmp_dir.clone()
+    }
+
     fn get_dir_for_monitor(&self) -> PathBuf {
-        let dir_path = self.misc_dir.join("monitor_normal_fuzz");
+        let dir_path: PathBuf = self.misc_dir.join("monitor_normal_fuzz");
         if !dir_path.exists() {
             std::fs::create_dir_all(&dir_path).unwrap();
         }
@@ -227,8 +711,18 @@ impl MyInstrumentationMonitor {
         return dir_path;
     }
 
-    fn get_driver_file_path_for_monitor(&self, program_id: usize) -> PathBuf {
-        let file_name = format!("id_{number:>0width$}.cc", number = program_id, width = 6);
+    fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
+        let tmp_path = self.get_driver_file_path_tmp_for_monitor(program_id);
+        let ext_str = match ext {
+            Some(ext) => ext,
+            None => "cc",
+        };
+        let file_path = tmp_path.with_extension(ext_str);
+        return file_path;
+    }
+
+    fn get_driver_file_path_tmp_for_monitor(&self, program_id: usize) -> PathBuf {
+        let file_name = format!("id_{number:>0width$}.tmp", number = program_id, width = 6);
         let file_path: PathBuf = self
             .get_program_dir_for_monitor(program_id)
             .join(&file_name);
@@ -236,7 +730,7 @@ impl MyInstrumentationMonitor {
     }
 
     fn get_driver_normal_binary_path(&self, program_id: usize) -> PathBuf {
-        let driver_path: PathBuf = self.get_driver_file_path_for_monitor(program_id);
+        let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
         let normal_binary_path: PathBuf = driver_path.with_extension("out");
         return normal_binary_path;
     }
@@ -250,7 +744,7 @@ impl MyInstrumentationMonitor {
     }
 
     fn get_driver_instrumented_binary_path(&self, program_id: usize) -> PathBuf {
-        let driver_path: PathBuf = self.get_driver_file_path_for_monitor(program_id);
+        let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
         let instrumented_binary_path: PathBuf = driver_path.with_extension("instr_out");
         return instrumented_binary_path;
     }
@@ -258,8 +752,9 @@ impl MyInstrumentationMonitor {
     fn get_driver_static_info_path(&self, program_id: usize) -> PathBuf {
         let instrumented_binary_path: PathBuf =
             self.get_driver_instrumented_binary_path(program_id);
-        let static_info_path: PathBuf =
-            PathBuf::from(instrumented_binary_path.to_str().unwrap().to_string() + ".staticinfo");
+        let static_info_path: PathBuf = PathBuf::from(
+            instrumented_binary_path.to_str().unwrap().to_string() + ".staticinfo.json",
+        );
         return static_info_path;
     }
 
@@ -274,7 +769,8 @@ impl MyInstrumentationMonitor {
     ) {
         let mut driver_paths: Vec<PathBuf> = Vec::new();
         for program in drivers.iter() {
-            let temp_path: PathBuf = self.get_driver_file_path_for_monitor(program.id);
+            let temp_path: PathBuf =
+                self.get_driver_file_path_for_monitor(program.id, &program.ext);
 
             let mut content: String = String::new();
             content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
@@ -304,6 +800,7 @@ impl MyInstrumentationMonitor {
                 let res = executor.execute_fuzzer(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
+                    NORMAL_FUZZ_TIME_OUT,
                 );
                 if let Err(err) = res {
                     info!("id: {}, error: {:?}", driver.id, err);
@@ -327,7 +824,7 @@ impl MyInstrumentationMonitor {
         // it will update self.static_info and self.dynamic_info.
         // I try best to make sure the lock of them is as short as possible.
         dynamic_info_tasks
-            .par_iter()
+            .iter()
             .for_each(|(driver, driver_path, corpus_path)| {
                 // set ENABLE_MY_INSTRUMENTATION=true, ENABLE_DEBUG_INFO=true
                 let env_vars: HashMap<String, String> = vec![
@@ -350,6 +847,7 @@ impl MyInstrumentationMonitor {
                         env_vars,
                     )
                     .unwrap();
+                debug!("successfully compiled the driver: {:?}", driver_path);
                 let static_info_path: PathBuf = self.get_driver_static_info_path(driver.id);
                 let static_info_of_this_driver: StaticInfoFromInstrumentation =
                     Self::read_static_info_from_file(&static_info_path);
@@ -358,27 +856,59 @@ impl MyInstrumentationMonitor {
                     DynamicInfoFromInstrumentation::default();
 
                 // iterate over the corpus, run the binary with each input
-                for entry in std::fs::read_dir(corpus_path).unwrap() {
-                    let entry = entry.unwrap();
-                    if !entry.path().is_file() {
-                        continue;
-                    }
-                    let input_path: PathBuf = entry.path();
-                    let dynamic_info: DynamicInfoFromInstrumentation =
-                        Self::run_an_input_to_collect_dynamic_info(
-                            driver.id,
-                            executor,
-                            &instrumented_binary_path,
-                            &input_path,
-                        );
-                    accumulated_dynamic_info.merge(&dynamic_info);
+                let input_paths: Vec<PathBuf> = std::fs::read_dir(corpus_path)
+                    .unwrap()
+                    .filter_map(|entry| {
+                        let entry = entry.unwrap();
+                        if entry.path().is_file() {
+                            Some(entry.path())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let dynamic_info_collection: Vec<DynamicInfoFromInstrumentation> = input_paths
+                    .into_par_iter()
+                    .map(|input_path| {
+                        let dynamic_info: DynamicInfoFromInstrumentation =
+                            Self::run_an_input_to_collect_dynamic_info(
+                                driver.id,
+                                executor,
+                                &instrumented_binary_path,
+                                &input_path,
+                                self.get_shm_dir(),
+                            );
+                        // accumulated_dynamic_info.merge(&dynamic_info);
+                        // debug!("dynamic info: {:?}", dynamic_info);
+                        dynamic_info
+                    })
+                    .collect();
+                for dynamic_info in dynamic_info_collection.iter() {
+                    accumulated_dynamic_info.merge(dynamic_info);
                 }
+
+                // for entry in std::fs::read_dir(corpus_path).unwrap() {
+                //     let entry = entry.unwrap();
+                //     if !entry.path().is_file() {
+                //         continue;
+                //     }
+                //     let input_path: PathBuf = entry.path();
+                //     let dynamic_info: DynamicInfoFromInstrumentation =
+                //         Self::run_an_input_to_collect_dynamic_info(
+                //             driver.id,
+                //             executor,
+                //             &instrumented_binary_path,
+                //             &input_path,
+                //             self.get_shm_dir(),
+                //         );
+                //     accumulated_dynamic_info.merge(&dynamic_info);
+                // }
 
                 let mut global_static_info = self.static_info.lock().unwrap(); // lock it
                 let mut global_dynamic_info = self.dynamic_info.lock().unwrap(); // lock it
 
                 let (old_new_func_id_map, old_new_jump_id_map) =
-                    global_static_info.collibrate_and_update_from(&static_info_of_this_driver);
+                    global_static_info.calibrate_and_update_from(&static_info_of_this_driver);
 
                 global_dynamic_info.update_from_dynamic_info(
                     accumulated_dynamic_info,
@@ -398,20 +928,23 @@ impl MyInstrumentationMonitor {
         executor: &Executor,
         instrumented_binary_path: &PathBuf,
         input_path: &PathBuf,
+        tmp_shm_dir_for_dynamic_info: PathBuf,
     ) -> DynamicInfoFromInstrumentation {
         assert!(
             instrumented_binary_path.exists(),
             "instrumented binary not found"
         );
 
-        let random_suffix: usize = random();
-        let dynamic_info_path: String = input_path.to_str().unwrap().to_string()
-            + random_suffix.to_string().as_str()
-            + ".dynamicinfo.json";
+        let random_suffix: u128 = random();
+        let dynamic_info_path_buf: PathBuf =
+            tmp_shm_dir_for_dynamic_info.join(id.to_string() + "-" + &random_suffix.to_string());
         let mut child: std::process::Child = executor.spawn(
             &instrumented_binary_path,
             vec!["-runs=1", &input_path.to_str().unwrap()],
-            vec![("MY_DYNAMIC_INFO_FILE", &dynamic_info_path)],
+            vec![(
+                "MY_DYNAMIC_INFO_FILE",
+                &dynamic_info_path_buf.to_str().unwrap(),
+            )],
             None,
             None,
             false,
@@ -425,14 +958,20 @@ impl MyInstrumentationMonitor {
                 info!("id: {}, input_path: {:?}, error: {:?}", id, input_path, err);
             }
         }
-        let dynamic_info_path: PathBuf = PathBuf::from(dynamic_info_path);
-        assert!(dynamic_info_path.exists(), "dynamic info not found");
+        assert!(dynamic_info_path_buf.exists(), "dynamic info not found");
 
+        let start_time = std::time::Instant::now();
         let dynamic_info: DynamicInfoFromInstrumentation =
-            Self::read_dynamic_info_from_file(&dynamic_info_path);
+            Self::read_dynamic_info_from_file(&dynamic_info_path_buf);
+        debug!(
+            "id: {}, input path: {}, dynamic info read time: {:?}",
+            id,
+            input_path.to_str().unwrap(),
+            start_time.elapsed()
+        );
 
         // remove the dynamic info file
-        std::fs::remove_file(&dynamic_info_path).unwrap();
+        std::fs::remove_file(&dynamic_info_path_buf).unwrap();
 
         return dynamic_info;
     }
@@ -454,18 +993,88 @@ impl MyInstrumentationMonitor {
         return None;
     }
 
-    fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
+    pub fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
         let file =
             std::fs::File::open(file_path).expect(&format!("file not found: {:?}", file_path));
         let reader = std::io::BufReader::new(file);
-        let static_info: StaticInfoFromInstrumentation = serde_json::from_reader(reader).unwrap();
+        let static_info: StaticInfoFromInstrumentation = serde_json::from_reader(reader).expect(
+            &format!("fail to deserialize static info from file: {:?}", file_path),
+        );
+
+        // do some assertions to make sure the shm file size can hold the data
+        assert!(
+            static_info.jumps.len() < MAX_JUMPS_SIZE,
+            "jumps size too large, len: {}",
+            static_info.jumps.len()
+        );
+        assert!(
+            static_info.apis.len() < MAX_API_SIZE,
+            "invoked apis size too large, len: {}",
+            static_info.apis.len()
+        );
+        assert!(
+            static_info.funcs.len() < MAX_FUNCS_SIZE,
+            "funcs size too large, len: {}",
+            static_info.funcs.len()
+        );
+
         return static_info;
     }
 
-    fn read_dynamic_info_from_file(file_path: &PathBuf) -> DynamicInfoFromInstrumentation {
-        let file = std::fs::File::open(file_path).unwrap();
-        let reader = std::io::BufReader::new(file);
-        let dynamic_info: DynamicInfoFromInstrumentation = serde_json::from_reader(reader).unwrap();
+    // [0, ..., MAX_API_SIZE*MAX_JUMPS_SIZE*TRUE_FALSE_SIZE) for branch jumps within api execution
+    // [MAX_API_SIZE*MAX_JUMPS_SIZE*TRUE_FALSE_SIZE, ...,
+    //    MAX_API_SIZE*MAX_JUMPS_SIZE*TRUE_FALSE_SIZE+MAX_API_SIZE*MAX_FUNCS_SIZE)
+    //
+    // for the branch jumps: mmap[api_id][jump_id][true/false]
+    // for the function calls: mmap[api_id][func_id]
+    pub fn read_dynamic_info_from_file(file_path: &PathBuf) -> DynamicInfoFromInstrumentation {
+        let file: std::fs::File = std::fs::File::open(file_path).unwrap();
+        let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() };
+        let mut dynamic_info: DynamicInfoFromInstrumentation = Default::default();
+
+        for i in 0..MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE {
+            if mmap[i] == 0 {
+                continue;
+            }
+            let count: u8 = mmap[i];
+
+            // we have verified that this calculation is correct
+            let api_id: usize = i / (MAX_JUMPS_SIZE * TRUE_FALSE_SIZE);
+            let jump_id: usize = (i / TRUE_FALSE_SIZE) % MAX_JUMPS_SIZE;
+            let true_or_false: usize = i % TRUE_FALSE_SIZE; // 1 for true, 0 for false
+
+            let jump_info: &mut DynamicJumpInfo = dynamic_info
+                .jumps_within_api_execution
+                .entry(api_id)
+                .or_insert(HashMap::new())
+                .entry(jump_id)
+                .or_insert_with(DynamicJumpInfo::default);
+            if true_or_false == 1 {
+                jump_info.jump_true_count += count as u64;
+            } else {
+                jump_info.jump_false_count += count as u64;
+            }
+        }
+
+        let function_start_index: usize = MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE;
+        for i in function_start_index..function_start_index + MAX_API_SIZE * MAX_FUNCS_SIZE {
+            if mmap[i] == 0 {
+                continue;
+            }
+            let count: u8 = mmap[i];
+
+            // we have verified that this calculation is correct
+            let api_id: usize = (i - function_start_index) / MAX_FUNCS_SIZE;
+            let func_id: usize = (i - function_start_index) % MAX_FUNCS_SIZE;
+
+            let func_map: &mut HashMap<usize, u64> = dynamic_info
+                .funcs_within_api_execution
+                .entry(api_id)
+                .or_insert(HashMap::new());
+            let count_in_this_func: &mut u64 = func_map.entry(func_id).or_insert(0);
+            *count_in_this_func += count as u64;
+        }
+
         return dynamic_info;
     }
 }
@@ -481,13 +1090,13 @@ pub struct DynamicInfoFromInstrumentation {
 impl DynamicInfoFromInstrumentation {
     pub fn merge(&mut self, other: &DynamicInfoFromInstrumentation) {
         for (api_id, jump_map) in other.jumps_within_api_execution.iter() {
-            let self_jump_map = self
+            let self_jump_map: &mut HashMap<usize, DynamicJumpInfo> = self
                 .jumps_within_api_execution
                 .entry(*api_id)
                 .or_insert(HashMap::new());
 
             for (jump_id, jump_info) in jump_map.iter() {
-                let self_jump_info = self_jump_map
+                let self_jump_info: &mut DynamicJumpInfo = self_jump_map
                     .entry(*jump_id)
                     .or_insert_with(Default::default);
                 self_jump_info.merge(jump_info);
@@ -495,7 +1104,7 @@ impl DynamicInfoFromInstrumentation {
         }
 
         for (api_id, func_map) in other.funcs_within_api_execution.iter() {
-            let self_func_map = self
+            let self_func_map: &mut HashMap<usize, u64> = self
                 .funcs_within_api_execution
                 .entry(*api_id)
                 .or_insert(HashMap::new());
@@ -508,7 +1117,7 @@ impl DynamicInfoFromInstrumentation {
     }
 
     /// we can assume that all the function ids and ids in self are in the two maps because the map
-    /// is generated from the collibrate_and_update_from() function. It garantees that all the
+    /// is generated from the calibrate_and_update_from() function. It garantees that all the
     /// functions and jumps in the old dynamic info are in the new dynamic info.
     pub fn transform_func_id_and_jump_id(
         self,
@@ -561,6 +1170,7 @@ pub struct DynamicJumpInfo {
 
 impl DynamicJumpInfo {
     pub fn merge(&mut self, other: &DynamicJumpInfo) {
+        assert_eq!(self.jump_id, other.jump_id);
         self.jump_true_count += other.jump_true_count;
         self.jump_false_count += other.jump_false_count;
         for (key, value) in other.switch_jump_count.iter() {
@@ -581,10 +1191,46 @@ impl Hash for DynamicJumpInfo {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct DynamicInfoForAnalysis {
+    #[serde(
+        serialize_with = "serialize_usize",
+        deserialize_with = "deserialize_usize"
+    )]
     pub traces_for_function: HashMap<usize, JumpSetMappingToDriver>,
 }
 
+fn serialize_usize<S>(
+    value: &HashMap<usize, JumpSetMappingToDriver>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut map = serde_json::Map::new();
+    for (key, val) in value {
+        map.insert(key.to_string(), serde_json::to_value(val).unwrap());
+    }
+    map.serialize(serializer)
+}
+
+fn deserialize_usize<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<usize, JumpSetMappingToDriver>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map: HashMap<String, JumpSetMappingToDriver> = HashMap::deserialize(deserializer)?;
+    let mut result = HashMap::new();
+    for (key, val) in map {
+        result.insert(key.parse::<usize>().map_err(serde::de::Error::custom)?, val);
+    }
+    Ok(result)
+}
+
 impl DynamicInfoForAnalysis {
+    pub fn is_function_covered(&self, func_id: usize) -> bool {
+        self.traces_for_function.contains_key(&func_id)
+    }
+
     pub fn update_from_dynamic_info(
         &mut self,
         dynamic_info: DynamicInfoFromInstrumentation,
@@ -593,10 +1239,10 @@ impl DynamicInfoForAnalysis {
         old_new_jump_id_map: &HashMap<usize, usize>,
         driver_id: usize,
     ) {
-        let callibrated_dynamic_info: DynamicInfoFromInstrumentation =
+        let calibrated_dynamic_info: DynamicInfoFromInstrumentation =
             dynamic_info.transform_func_id_and_jump_id(old_new_func_id_map, old_new_jump_id_map);
 
-        for (api_id, jump_map) in callibrated_dynamic_info.jumps_within_api_execution.iter() {
+        for (api_id, jump_map) in calibrated_dynamic_info.jumps_within_api_execution.iter() {
             let mut function_to_jumps_map: HashMap<usize, Vec<DynamicJumpInfo>> = HashMap::new();
 
             // we need to group the jumps by the function id
@@ -617,6 +1263,15 @@ impl DynamicInfoForAnalysis {
                 jump_set_map_to_driver.insert(jump_vec, driver_id, *api_id);
             }
         }
+        for (_api_id, func_map) in calibrated_dynamic_info.funcs_within_api_execution.iter() {
+            // this function is covered but there is no jumps in this function
+            for func_index in func_map.keys() {
+                if !self.traces_for_function.contains_key(func_index) {
+                    self.traces_for_function
+                        .insert(*func_index, JumpSetMappingToDriver::default());
+                }
+            }
+        }
     }
 }
 
@@ -626,7 +1281,47 @@ pub struct JumpSetMappingToDriver {
     // it tells us for this jump set, which driver has executed this jump set,
     // and which api function in this driver visited this jump set.
     // all the jump true/false counts are become 0 or 1.
+    #[serde(
+        serialize_with = "serialize_inner_map",
+        deserialize_with = "deserialize_inner_map"
+    )]
     inner_map: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, usize)>>,
+}
+
+fn serialize_inner_map<S>(
+    value: &HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, usize)>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut map = serde_json::Map::new();
+    for (key, val) in value {
+        let serialized_key = serde_json::to_value(key).unwrap();
+        let serialized_val = serde_json::to_value(val).unwrap();
+        // turn the key into string
+        map.insert(serialized_key.to_string(), serialized_val);
+    }
+    map.serialize(serializer)
+}
+
+fn deserialize_inner_map<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, usize)>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map: HashMap<String, serde_json::Value> = HashMap::deserialize(deserializer)?;
+    let mut result = HashMap::new();
+
+    for (key, val) in map {
+        let deserialized_key: Vec<DynamicJumpInfo> =
+            serde_json::from_str(key.as_str()).map_err(serde::de::Error::custom)?;
+        let deserialized_val: HashSet<(usize, usize)> =
+            serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+        result.insert(deserialized_key, deserialized_val);
+    }
+    Ok(result)
 }
 
 impl JumpSetMappingToDriver {
@@ -655,11 +1350,94 @@ impl JumpSetMappingToDriver {
         let set = self.inner_map.entry(new_jump_vec).or_insert(HashSet::new());
         set.insert((driver_id, api_id));
     }
+
+    // return the most feasible dynamic path, static path, driver and api set, and how many jumps left to reach the end of the path
+    pub fn find_the_most_feasible_path(
+        &self,
+        static_paths: &[ConditionalJumpPath],
+        branch_distance_threshold: u64,
+    ) -> (
+        Vec<DynamicJumpInfo>,
+        ConditionalJumpPath,
+        HashSet<(usize, usize)>,
+        u64,
+    ) {
+        let hit_status: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, i64)>> =
+            self.get_hit_status();
+
+        let mut most_feasible_dynamic_path: Vec<DynamicJumpInfo> = Vec::new();
+        let mut most_feasible_conditional_path: ConditionalJumpPath = Vec::new();
+        let mut most_feasible_driver_and_api_set: HashSet<(usize, usize)> = HashSet::new();
+        let mut least_uncvoered_jump_count: u64 = u64::MAX;
+        for static_path in static_paths.iter() {
+            let len_of_static_path: usize = static_path.len();
+
+            let mut min_uncovered_jump_hit_count: u64 = u64::MAX;
+            let mut min_dynamic_path: Vec<DynamicJumpInfo> = Vec::new();
+            let mut min_driver_id_set: HashSet<(usize, usize)> = HashSet::new();
+            for (dynamic_path, hit_status_tmp) in hit_status.iter() {
+                let mut jump_hit_count: u64 = 0;
+                for jump in static_path.iter() {
+                    let jump_id: usize = jump.jump_id;
+                    let jump_direction: i64 = jump.jump_direction;
+                    if hit_status_tmp.contains(&(jump_id, jump_direction)) {
+                        jump_hit_count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let uncovered_jump_count: u64 = len_of_static_path as u64 - jump_hit_count;
+                if uncovered_jump_count <= branch_distance_threshold
+                    && uncovered_jump_count < min_uncovered_jump_hit_count
+                {
+                    min_uncovered_jump_hit_count = uncovered_jump_count;
+                    min_dynamic_path = dynamic_path.clone();
+                    min_driver_id_set = self.inner_map.get(dynamic_path).unwrap().clone();
+                }
+            }
+            if min_uncovered_jump_hit_count < least_uncvoered_jump_count {
+                least_uncvoered_jump_count = min_uncovered_jump_hit_count;
+                most_feasible_dynamic_path = min_dynamic_path.clone();
+                most_feasible_conditional_path = static_path.clone();
+                most_feasible_driver_and_api_set = min_driver_id_set.clone();
+            }
+        }
+
+        return (
+            most_feasible_dynamic_path,
+            most_feasible_conditional_path,
+            most_feasible_driver_and_api_set,
+            least_uncvoered_jump_count,
+        );
+    }
+
+    fn get_hit_status(&self) -> HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, i64)>> {
+        let mut hit_status: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, i64)>> = HashMap::new();
+        for (key, val) in self.inner_map.iter() {
+            if val.is_empty() {
+                // this function is covered but there is no jumps in this function
+                continue;
+            }
+
+            let mut new_key: Vec<DynamicJumpInfo> = key.clone();
+            let mut this_hit_status: HashSet<(usize, i64)> = HashSet::new();
+            for jump in new_key.iter_mut() {
+                if jump.jump_true_count > 0 {
+                    this_hit_status.insert((jump.jump_id, 1));
+                }
+                if jump.jump_false_count > 0 {
+                    this_hit_status.insert((jump.jump_id, 0));
+                }
+            }
+            hit_status.insert(new_key, this_hit_status);
+        }
+        return hit_status;
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct ConditionalJump {
-    pub jump_direction: usize,
+    pub jump_direction: i64,
     pub jump_id: usize,
     pub jump_type: String,
 }
@@ -667,7 +1445,7 @@ pub struct ConditionalJump {
 type ConditionalJumpPath = Vec<ConditionalJump>;
 
 // caller -> {callee -> paths}
-type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, Vec<ConditionalJumpPath>>>;
+type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, HashSet<ConditionalJumpPath>>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StaticInfoFromInstrumentation {
@@ -675,14 +1453,48 @@ pub struct StaticInfoFromInstrumentation {
     pub apis: Vec<usize>,
     #[serde(rename = "CallGraph")]
     pub call_graph: PathSensitiveCallGraph,
-    #[serde(rename = "Funcs")]
+    #[serde(rename = "Funcs", deserialize_with = "deserialize_funcs")]
     pub funcs: Vec<InstrumentedFunction>,
-    #[serde(rename = "Jumps")]
+    #[serde(rename = "Jumps", deserialize_with = "deserialize_block")]
     pub jumps: Vec<InstrumentedJump>,
 }
 
+fn deserialize_block<'de, D>(deserializer: D) -> Result<Vec<InstrumentedJump>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = Vec::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|v| {
+            if v == serde_json::json!({}) {
+                Ok(InstrumentedJump::default())
+            } else {
+                Ok(serde_json::from_value(v.clone())
+                    .expect(format!("fail to deserialize: {:?}", v).as_str()))
+            }
+        })
+        .collect()
+}
+
+fn deserialize_funcs<'de, D>(deserializer: D) -> Result<Vec<InstrumentedFunction>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = Vec::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|v| {
+            if v == serde_json::json!({}) {
+                Ok(InstrumentedFunction::default())
+            } else {
+                Ok(serde_json::from_value(v.clone())
+                    .expect(format!("fail to deserialize: {:?}", v).as_str()))
+            }
+        })
+        .collect()
+}
+
 impl StaticInfoFromInstrumentation {
-    /// collibrate the static information from other source, and merge them into
+    /// calibrate the static information from other source, and merge them into
     /// the current static information.
     ///
     /// The return value is a tuple of two hashmaps:
@@ -699,7 +1511,7 @@ impl StaticInfoFromInstrumentation {
     /// we don't consider anonymous functions. So the function signature should be unique.
     /// Then, we look into the jumps in each function. For the same function, the jumps should
     /// be identical and in the same order. Therefore, we can match the jumps by their order.
-    pub fn collibrate_and_update_from(
+    pub fn calibrate_and_update_from(
         &mut self,
         other: &StaticInfoFromInstrumentation,
     ) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
@@ -707,14 +1519,18 @@ impl StaticInfoFromInstrumentation {
         let mut old_new_func_id_map: HashMap<usize, usize> = HashMap::new();
         let mut old_new_jump_id_map: HashMap<usize, usize> = HashMap::new();
 
-        // record its new function id in the updated "self"
+        // record the new function id in the updated "self"
         let mut functions_in_other_but_not_in_current_self: HashSet<usize> = HashSet::new();
 
         // first, we need to match the functions
         for (old_func_id, old_func) in other.funcs.iter().enumerate() {
             let mut matched = false;
             for (new_func_id, new_func) in self.funcs.iter().enumerate() {
-                if new_func.signature == old_func.signature {
+                if new_func.signature == old_func.signature
+                    && new_func.file_path == old_func.file_path
+                    && new_func.start_line == old_func.start_line
+                    && new_func.end_line == old_func.end_line
+                {
                     old_new_func_id_map.insert(old_func_id, new_func_id);
                     matched = true;
                     break;
@@ -779,29 +1595,42 @@ impl StaticInfoFromInstrumentation {
                 assert_eq!(
                     old_jump_ids.len(),
                     new_jump_ids.len(),
-                    "old: {:?}, new: {:?}",
+                    "old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
                     old_jump_ids,
-                    new_jump_ids
+                    new_jump_ids,
+                    other.funcs[*old_func_id],
+                    self.funcs[new_func_id]
                 );
                 for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
+                    assert!(
+                        other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
+                            && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
+                            && other.jumps[*old_jump_id].jump_type
+                                == self.jumps[*new_jump_id].jump_type,
+                        "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
+                        old_jump_id,
+                        new_jump_id,
+                        other.jumps[*old_jump_id],
+                        self.jumps[*new_jump_id]
+                    );
                     old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
                 }
             }
         }
 
         // Third, we need to update the call graph.
-        // Basically, we only need to append the paths to the current self's call graph.
+        // Basically, we only need to append the paths of the old's call graph to the current self's call graph.
         // Be careful that the function id and jump id in the paths should be updated.
         for (old_caller_id, old_callee_map) in other.call_graph.iter() {
             let new_caller_id: usize = *old_new_func_id_map.get(old_caller_id).unwrap();
-            let new_callee_map: &mut HashMap<usize, Vec<Vec<ConditionalJump>>> = self
+            let new_callee_map: &mut HashMap<usize, HashSet<ConditionalJumpPath>> = self
                 .call_graph
                 .entry(new_caller_id)
                 .or_insert(HashMap::new());
 
             for (old_callee_id, old_paths) in old_callee_map.iter() {
                 let new_callee_id = *old_new_func_id_map.get(old_callee_id).unwrap();
-                let new_paths: Vec<ConditionalJumpPath> = old_paths
+                let new_paths: HashSet<ConditionalJumpPath> = old_paths
                     .iter()
                     .map(|old_path| {
                         old_path
@@ -844,9 +1673,19 @@ impl StaticInfoFromInstrumentation {
             assert!(jump.func_index < self.funcs.len() && jump.func_index != 0);
         }
     }
+
+    pub fn get_callers_id(&self, callee_id: usize) -> HashSet<usize> {
+        let mut callers_id: HashSet<usize> = HashSet::new();
+        for (caller_id, callee_map) in self.call_graph.iter() {
+            if let Some(_paths) = callee_map.get(&callee_id) {
+                callers_id.insert(*caller_id);
+            }
+        }
+        return callers_id;
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct InstrumentedJump {
     pub col: u64,
     pub func_index: usize,
@@ -856,10 +1695,11 @@ pub struct InstrumentedJump {
     pub jump_type: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentedFunction {
     pub name: String,
     pub signature: String,
+    #[serde(rename = "returnType")]
     pub return_type: String,
     pub parameters: Vec<String>,
     pub start_line: u64,
@@ -869,23 +1709,42 @@ pub struct InstrumentedFunction {
     pub func_index: usize,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BottleneckFunction {
     pub function: InstrumentedFunction,
     pub most_relevant_driver_id: usize,
+    pub most_relevant_api_id: usize,
     pub most_relevant_caller_id: usize,
     pub most_relevant_path: ConditionalJumpPath,
-    pub score: u64,
+    pub number_of_uncover_jumps_along_the_path: u64,
+    pub number_of_lines_this_func_contains: u64,
+    pub thought_of_cover_it: Option<String>,
 }
 
 impl Ord for BottleneckFunction {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.score.cmp(&other.score)
+        // we should first cmp by number_of_uncover_jumps_along_the_path,
+        // and then by number_of_lines_this_func_contains
+        self.number_of_uncover_jumps_along_the_path
+            .cmp(&other.number_of_uncover_jumps_along_the_path)
+            .then_with(|| {
+                self.number_of_lines_this_func_contains
+                    .cmp(&other.number_of_lines_this_func_contains)
+            })
     }
 }
 
 impl PartialOrd for BottleneckFunction {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.score.cmp(&other.score))
+        // we should first cmp by number_of_uncover_jumps_along_the_path,
+        // and then by number_of_lines_this_func_contains
+        Some(
+            self.number_of_uncover_jumps_along_the_path
+                .cmp(&other.number_of_uncover_jumps_along_the_path)
+                .then_with(|| {
+                    self.number_of_lines_this_func_contains
+                        .cmp(&other.number_of_lines_this_func_contains)
+                }),
+        )
     }
 }

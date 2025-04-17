@@ -211,7 +211,7 @@ async fn get_complete_response(
 }
 
 /// Create a request for a chat prompt
-fn create_chat_request(
+pub fn create_chat_request(
     msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
 ) -> Result<CreateChatCompletionRequest> {
@@ -221,7 +221,7 @@ fn create_chat_request(
     let mut request = binding
         .messages(msgs)
         .n(config::get_sample_num())
-        .temperature(config::get_config().temperature)
+        // .temperature(config::get_config().temperature)
         .stream(false);
     if let Some(stop) = stop {
         request = request.stop(stop);
@@ -231,7 +231,7 @@ fn create_chat_request(
 }
 
 /// Get a response for a chat request
-async fn get_chat_response(
+pub async fn get_chat_response(
     request: CreateChatCompletionRequest,
 ) -> Result<CreateChatCompletionResponse> {
     let client = get_client().unwrap();
@@ -270,7 +270,7 @@ fn create_infill_request(prefix: &str, suffix: &str) -> Result<CreateCompletionR
 }
 
 /// Generate `SAMPLE_N` programs by chatting with instructions.
-pub async fn generate_programs_by_chat(
+async fn generate_programs_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
 ) -> Result<Vec<Program>> {
     let request = create_chat_request(chat_msgs, None)?;
@@ -332,7 +332,7 @@ fn strip_code_prefix<'a>(input: &'a str, pat: &str) -> &'a str {
 }
 
 /// strip the code wrapper that ChatGPT generated with code.
-fn strip_code_wrapper(input: &str) -> String {
+pub fn strip_code_wrapper(input: &str) -> String {
     let mut input = input.trim();
     let mut event = "";
     if let Some(idx) = input.find("```") {
