@@ -81,7 +81,7 @@ function build_oss_fuzz() {
     -Wl,--start-group \
     $LIB_FUZZING_ENGINE \
     $SRC/${PROJECT_NAME}/examples/${fuzzer_src_name}.cc -o $OUT/${fuzzer_name} \
-    ${LIB_STORE_DIR}/libaom_static.a -Wl,--end-group
+    ${LIB_STORE_DIR}/libaom.a -Wl,--end-group
 }
 
 function copy_include() {
