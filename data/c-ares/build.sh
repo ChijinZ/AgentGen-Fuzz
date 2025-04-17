@@ -45,8 +45,9 @@ function build_oss_fuzz() {
 }
 
 function copy_include() {
-    mkdir -p ${LIB_BUILD}/include/
+    mkdir -p ${LIB_BUILD}/include/include
     cp $SRC/${PROJECT_NAME}/include/*.h ${LIB_BUILD}/include/$1/
+    cp $SRC/${PROJECT_NAME}/src/lib/include/*.h ${LIB_BUILD}/include/include/$1/
 }
 
 function build_corpus() {

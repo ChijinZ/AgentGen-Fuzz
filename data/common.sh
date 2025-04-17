@@ -188,7 +188,8 @@ function build_cov() {
 
 function build_custom_fuzzer() {
     blue_echo "build with custom fuzzer"
-    san_env
+    # san_env
+    unset SANITIZER_FLAGS
     libfuzzer_env
 
     export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so"
@@ -197,6 +198,9 @@ function build_custom_fuzzer() {
 
     export CFLAGS="${CFLAGS:-} $COVERAGE_FLAGS $CUSTOM_FLAGS"
     export CXXFLAGS="${CXXFLAGS:-} $COVERAGE_FLAGS $CUSTOM_FLAGS"
+
+    echo $CFLAGS
+    echo $CXXFLAGS
 
     export ENABLE_MY_INSTRUMENTATION="true"
     export ENABLE_DEBUG_INFO="true"
