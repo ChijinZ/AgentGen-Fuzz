@@ -75,7 +75,7 @@ pub const FUZZER_FLAGS: [&str; 6] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
-pub const CUSTOM_FLAGS: [&str; 8] = [
+pub const CUSTOM_FLAGS: [&str; 7] = [
     "-fsanitize=fuzzer",
     "-Wno-unused-command-line-argument",
     "-g",
@@ -84,7 +84,7 @@ pub const CUSTOM_FLAGS: [&str; 8] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
     "-flto",
     "-fuse-ld=lld",
-    "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so",
+    // "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so",
 ];
 
 pub const COVERAGE_FLAGS: [&str; 10] = [

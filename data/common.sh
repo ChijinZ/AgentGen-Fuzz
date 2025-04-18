@@ -192,7 +192,9 @@ function build_custom_fuzzer() {
     unset SANITIZER_FLAGS
     libfuzzer_env
 
-    export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so"
+    echo $INSTRUMENTATION_RUNTIME_LIB_PATH
+
+    export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,$INSTRUMENTATION_RUNTIME_LIB_PATH"
     export AR="llvm-ar"
     export RANLIB="llvm-ranlib"
 
