@@ -13,8 +13,7 @@ use async_openai::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, CreateChatCompletionRequest,
     Role,
 };
-use log::{debug, info, trace};
-use regex::Regex;
+use log::{debug, error, info, trace};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
 use strsim::normalized_levenshtein;
@@ -39,13 +38,184 @@ pub const TRUE_FALSE_SIZE: usize = 1 << 1;
 pub const MAX_FUNCS_SIZE: usize = 1 << 20;
 pub const MAX_API_SIZE: usize = 1 << 6;
 
-pub const BRANCH_DISTANCE_THRESHOLD: u64 = 5;
+pub const BRANCH_DISTANCE_THRESHOLD: u64 = 1;
+pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
+
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     is_easy: bool,
     thought: String,
+}
+
+pub fn generate_driver_for_bottleneck(
+    bottleneck_function: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    monitor: &MyInstrumentationMonitor,
+    prompt_record_file: &mut std::fs::File,
+) -> String {
+    let project_name: String = get_library_name();
+    let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
+
+    let mut driver_path: PathBuf = monitor
+        .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
+    if !driver_path.exists() {
+        driver_path = monitor.get_driver_file_path_for_monitor(
+            bottleneck_function.most_relevant_driver_id,
+            &Some("c".to_string()),
+        );
+    }
+
+    // open driver file and get the driver content
+    let driver_file = std::fs::File::open(&driver_path)
+        .expect(&format!("failed to open driver file: {:?}", &driver_path));
+    let mut driver_reader = std::io::BufReader::new(driver_file);
+    let mut original_driver_content: String = String::new();
+    driver_reader
+        .read_to_string(&mut original_driver_content)
+        .unwrap();
+
+    let (original_driver_content, removed_lines) =
+        clean_comments_from_string(&original_driver_content);
+    debug!("removed lines: {}", removed_lines);
+
+    let caller = static_info
+        .funcs
+        .get(bottleneck_function.most_relevant_caller_id)
+        .unwrap();
+    let caller_func_body: String =
+        get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
+
+    let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
+        - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
+    let mut uncovered_branch_condition_bodies: Vec<String> = vec![];
+    for (jump_count_along_the_path, jump) in
+        bottleneck_function.most_relevant_path.iter().enumerate()
+    {
+        if jump_count_along_the_path < covered_jump_number {
+            continue;
+        }
+        let jump_info = static_info.jumps.get(jump.jump_id).unwrap();
+        let body = get_code_between_lines(&caller.file_path, jump_info.line, jump_info.line);
+        let true_or_false: String = if jump.jump_direction == 1 {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        };
+        let comment = format!("// this branch need to be {}", true_or_false);
+        let body = format!("{}{}", body, comment);
+        uncovered_branch_condition_bodies.push(body);
+    }
+    let uncovered_branch_condition_bodies_str: String =
+        uncovered_branch_condition_bodies.join("\n");
+
+    let certain_api = static_info
+        .funcs
+        .get(bottleneck_function.most_relevant_api_id)
+        .unwrap();
+
+    let system_prompt_str: String =
+        config::SYSTEM_LIGHTWEIGHT_TEMPLATE.replace("{project}", &project_name);
+    let user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE
+        .replace("{project}", &project_name)
+        .replace(
+            "{branch_count}",
+            &bottleneck_function
+                .number_of_uncover_jumps_along_the_path
+                .to_string(),
+        )
+        .replace(
+            "{bottleneck_function_signature}",
+            &bottleneck_func_signature,
+        )
+        .replace("{reference_driver}", &original_driver_content)
+        .replace("{call_site}", &caller_func_body)
+        .replace("{branch_condition}", &uncovered_branch_condition_bodies_str)
+        .replace("{certain_api}", &certain_api.signature)
+        .replace(
+            "{thoughts}",
+            bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
+        );
+
+    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
+        .role(Role::System)
+        .content(system_prompt_str)
+        .build()
+        .unwrap();
+    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
+        .role(Role::User)
+        .content(user_prompt_str)
+        .build()
+        .unwrap();
+
+    let req: CreateChatCompletionRequest =
+        request::openai::create_chat_request(vec![system_msg, user_msg], None).unwrap();
+
+    let _ = writeln!(
+        prompt_record_file,
+        "[{}]generating driver request:\n{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        req.messages[1].content
+    )
+    .map_err(|e| {
+        error!(
+            "fail to write the prompt to file: {:?}, error: {:?}",
+            prompt_record_file, e
+        )
+    });
+
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+    let llm_result = rt
+        .block_on(request::openai::get_chat_response(req))
+        .unwrap();
+    let response: &String = &llm_result.choices[0].message.content;
+
+    let _ = writeln!(
+        prompt_record_file,
+        "[{}]generating driver response:\n{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        response
+    )
+    .map_err(|e| {
+        error!(
+            "fail to write the response to file: {:?}, error: {:?}",
+            prompt_record_file, e
+        )
+    });
+    exit(1);
+}
+
+pub fn save_bottleneck_functions(
+    bottleneck_functions: &BinaryHeap<BottleneckFunction>,
+    misc_dir_path: &PathBuf,
+) {
+    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file = std::fs::File::create(file_path).unwrap();
+    let writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(writer, bottleneck_functions).unwrap();
+}
+
+pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> BinaryHeap<BottleneckFunction> {
+    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file = std::fs::File::open(file_path).unwrap();
+    let reader = std::io::BufReader::new(file);
+    let bottleneck_functions: BinaryHeap<BottleneckFunction> =
+        serde_json::from_reader(reader).unwrap();
+    bottleneck_functions
+}
+
+pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    return file_path;
+}
+
+pub fn get_llm_record_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join("llm_record.txt");
+    return file_path;
 }
 
 pub fn get_code_between_lines(file_path: &str, start_line: u64, end_line: u64) -> String {
@@ -138,6 +308,7 @@ fn is_easy_to_cover_via_llm(
     bottleneck_function: &BottleneckFunction,
     static_info: &StaticInfoFromInstrumentation,
     monitor: &MyInstrumentationMonitor,
+    prompt_record_file: &mut std::fs::File,
 ) -> (bool, String) {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
@@ -152,7 +323,8 @@ fn is_easy_to_cover_via_llm(
     }
 
     // open driver file and get the driver content
-    let driver_file = std::fs::File::open(driver_path).unwrap();
+    let driver_file = std::fs::File::open(&driver_path)
+        .expect(&format!("failed to open driver file: {:?}", &driver_path));
     let mut driver_reader = std::io::BufReader::new(driver_file);
     let mut driver_content: String = String::new();
     driver_reader.read_to_string(&mut driver_content).unwrap();
@@ -192,6 +364,11 @@ fn is_easy_to_cover_via_llm(
     let uncovered_branch_condition_bodies_str: String =
         uncovered_branch_condition_bodies.join("\n");
 
+    let certain_api = static_info
+        .funcs
+        .get(bottleneck_function.most_relevant_api_id)
+        .unwrap();
+
     let system_prompt_str: String =
         config::SYSTEM_LIGHTWEIGHT_TEMPLATE.replace("{project}", &project_name);
     let user_prompt_str: String = config::CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE
@@ -206,6 +383,7 @@ fn is_easy_to_cover_via_llm(
                 .number_of_uncover_jumps_along_the_path
                 .to_string(),
         )
+        .replace("{certain_api}", &certain_api.signature)
         .replace("{driver}", &driver_content)
         .replace("{call_site}", &caller_func_body)
         .replace("{branch_condition}", &uncovered_branch_condition_bodies_str);
@@ -224,8 +402,18 @@ fn is_easy_to_cover_via_llm(
     let req: CreateChatCompletionRequest =
         request::openai::create_chat_request(vec![system_msg, user_msg], None).unwrap();
 
-    info!("request:\n{}", req.messages[1].content);
-    exit(1);
+    let _ = writeln!(
+        prompt_record_file,
+        "[{}]request:\n{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        req.messages[1].content
+    )
+    .map_err(|e| {
+        error!(
+            "fail to write the prompt to file: {:?}, error: {:?}",
+            prompt_record_file, e
+        )
+    });
 
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -236,18 +424,31 @@ fn is_easy_to_cover_via_llm(
         .unwrap();
     let response: &String = &llm_result.choices[0].message.content;
 
-    info!("response:\n{}", response);
+    let _ = writeln!(
+        prompt_record_file,
+        "[{}]response:\n{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        response
+    )
+    .map_err(|e| {
+        error!(
+            "fail to write the response to file: {:?}, error: {:?}",
+            prompt_record_file, e
+        )
+    });
 
     let easy_or_not: EasyOrNotFromLLM = serde_json::from_str(response)
         .expect(&format!("fail to deserialize the response: {}", response));
-    exit(1);
     return (easy_or_not.is_easy, easy_or_not.thought);
 }
 
+/// return a prior queue of bottleneck functions
 pub fn find_bottleneck_functions(
     inspector: &OSSFuzzIntrospector,
     instrumentor: &MyInstrumentationMonitor,
     branch_distance_threshold: u64,
+    useful_bottleneck_theshold: u64,
+    prompt_record_file: &mut std::fs::File,
 ) -> BinaryHeap<BottleneckFunction> {
     let mut result: BinaryHeap<BottleneckFunction> = BinaryHeap::new();
 
@@ -412,7 +613,7 @@ pub fn find_bottleneck_functions(
                 .choose(&mut rng)
                 .unwrap();
 
-            let mut bottleneck: BottleneckFunction = BottleneckFunction {
+            let bottleneck: BottleneckFunction = BottleneckFunction {
                 function: bottleneck_func,
                 most_relevant_caller_id: caller.clone(),
                 most_relevant_driver_id: relevant_driver_id,
@@ -422,17 +623,25 @@ pub fn find_bottleneck_functions(
                 number_of_lines_this_func_contains: line_of_code,
                 thought_of_cover_it: None,
             };
-            let (is_easy, thought) =
-                is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor);
-            if !is_easy {
-                continue;
-            }
-            bottleneck.thought_of_cover_it = Some(thought);
             result.push(bottleneck);
         }
     }
 
-    return result;
+    let mut filter_result: BinaryHeap<BottleneckFunction> = BinaryHeap::new();
+
+    while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
+        let mut bottleneck: BottleneckFunction = result.pop().unwrap();
+        let (is_easy, thought) =
+            is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
+        if !is_easy {
+            continue;
+        }
+        bottleneck.thought_of_cover_it = Some(thought);
+        filter_result.push(bottleneck);
+    }
+    info!("find {} bottleneck functions", filter_result.len());
+
+    return filter_result;
 }
 
 pub fn is_same_function(
@@ -1709,7 +1918,7 @@ pub struct InstrumentedFunction {
     pub func_index: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BottleneckFunction {
     pub function: InstrumentedFunction,
     pub most_relevant_driver_id: usize,

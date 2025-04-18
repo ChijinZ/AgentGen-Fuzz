@@ -361,42 +361,66 @@ pub const USER_GEN_TEMPLATE: &str = "Create a C++ fuzz driver step by step by us
 
 pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str = "You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project.";
 
-pub const CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE: &str = "Please help me to evaluate if the function is easy to cover by modifying a fuzz driver in the ``{project}`` project. The function you are supposed to cover is ``{bottleneck_function_signature}``. We have a driver that almost covers this function, but just {branch_count} branch to go. I will provide the driver, the caller of this function, and the branch condition that we want to bypass in the caller. Please be honest and offer me a true or false answer about whether the function is easy to cover by modifying the driver.
+pub const CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE: &str = "Please help me to evaluate if the function is easy to cover by modifying a fuzz driver in the ``{project}`` project. The function you are supposed to cover is ``{bottleneck_function_signature}``. We have a driver that almost covers this function, but just {branch_count} branch to go. I will provide the driver, tthe call site context of this target function, and the branch condition that we want to bypass in the context. Please be honest and offer me a true or false answer about whether the function is easy to cover by modifying the driver.
 Here is the driver:
 ----------------------
 {driver}
 ----------------------
+
+the API whose execution almost fully reaches the target function:
+----------------------
+{certain_api}
+----------------------
+
 Here is the call site of the function:
 ----------------------
 {call_site}
 ----------------------
+
 Here is the branch condition that we want to bypass:
 ----------------------
 {branch_condition}
 ----------------------
+
+Please answer me if the function ``{bottleneck_function_signature}`` is easy to cover by modifying the driver. Answer me with true only if you are confident.
 Please note that the answer should be a JSON format, including the true or false answer, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"is_easy\": true,\"thought\": \"The function is easy to cover because ...\"} or {\"is_easy\": false,\"thought\": \"The function is not easy to cover because ...\"}. Please do not add any other information in the response. 
 ";
 
-pub const REFINED_DRIVER_GENERATION_TEMPLATE: &str = "Please help me to generate a fuzz driver of the {project} library that can definitely bypass a certain branch condition. The instruction is provided below:
-1. The fuzz driver should include this API:
+pub const REFINED_DRIVER_GENERATION_TEMPLATE: &str = "Please help me to generate a fuzz driver of the {project} library that can definitely cover ``{bottleneck_function_signature}`` function. I will provide a reference driver that almost covers this function, but just {branch_count} branch to go. I will provide the call site context of this target function, and the branch condition that we want to bypass in the context. I will also provide the API in which the target function is almost covered. 
+Please help me to generate a fuzz driver that can definitely cover this function by modifying the driver. The instruction is provided below:
+1. The reference driver
 ----------------------
-{CertainAPI}
+{reference_driver}
 ----------------------
-2. the context of the branch condition is:
+
+2. call site context
 ----------------------
-{BranchCondition}
+{call_site}
 ----------------------
-3. You can use this fuzz driver as a reference to generate the new driver that can bypass the branch condition:
+
+3. branch condition we want to bypass
 ----------------------
-{RefferenceDriver}
+{branch_condition}
 ----------------------
-4. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
+
+4. the API whose execution almost fully reaches the target function:
+----------------------
+{certain_api}
+----------------------
+
+5. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
    Once you need a `FILE *` variable to write output data, using `FILE * out_file = fopen(\"output_file\", \"wb\")` to produce a `FILE *` variable.
-5. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
-6. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
-7. Release all allocated resources before return.
-8. Do not use any namespace in the fuzz driver.
+6. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
+7. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
+8. Release all allocated resources before return.
+9. Do not use any namespace in the fuzz driver.
+10. some thoughts that may help you to generate the driver:
+----------------------
+{thoughts}
+----------------------
+11. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
+{\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
 ";
 
 pub fn get_sys_gen_template() -> &'static str {
