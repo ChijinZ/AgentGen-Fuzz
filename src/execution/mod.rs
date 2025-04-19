@@ -928,6 +928,7 @@ fn get_idle_cpu_count() -> usize {
     cpus.iter()
         .filter(|cpu| cpu.cpu_usage() < 10.0) // consider CPU usage less than 10% as idle
         .count()
+        .max(1) // ensure at least one CPU is used
 }
 
 #[cfg(test)]
