@@ -24,9 +24,9 @@ use crate::{
     deopt::Deopt,
     execution::Executor,
     program::{serde::Serialize as PSerialize, Program},
-    request,
+    request::{self, openai::strip_code_wrapper},
 };
-use memmap::{Mmap, MmapOptions};
+// use memmap::{Mmap, MmapOptions};
 use rand::{random, seq::IteratorRandom};
 use rayon::prelude::*;
 
@@ -38,16 +38,29 @@ pub const TRUE_FALSE_SIZE: usize = 1 << 1;
 pub const MAX_FUNCS_SIZE: usize = 1 << 20;
 pub const MAX_API_SIZE: usize = 1 << 6;
 
-pub const BRANCH_DISTANCE_THRESHOLD: u64 = 1;
+pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
-// pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
+                                                   // pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
-    is_easy: bool,
-    thought: String,
+    pub is_easy: bool,
+    pub thought: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DriverFromLLM {
+    pub driver: String,
+    pub thought: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BottleneckAndDriver {
+    pub bottleneck_function: BottleneckFunction,
+    pub driver: Program,
+    pub thought: String,
 }
 
 pub fn generate_driver_for_bottleneck(
@@ -55,7 +68,7 @@ pub fn generate_driver_for_bottleneck(
     static_info: &StaticInfoFromInstrumentation,
     monitor: &MyInstrumentationMonitor,
     prompt_record_file: &mut std::fs::File,
-) -> String {
+) -> Option<BottleneckAndDriver> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
@@ -187,7 +200,20 @@ pub fn generate_driver_for_bottleneck(
             prompt_record_file, e
         )
     });
-    exit(1);
+
+    if let Ok(driver_from_llm) = serde_json::from_str::<DriverFromLLM>(response) {
+        let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
+        let driver_program: Program = Program::new(&raw_code);
+        let res: BottleneckAndDriver = BottleneckAndDriver {
+            bottleneck_function: bottleneck_function.clone(),
+            driver: driver_program,
+            thought: driver_from_llm.thought,
+        };
+        return Some(res);
+    } else {
+        error!("failed to parse the response: {}", response);
+        return None;
+    }
 }
 
 pub fn save_bottleneck_functions(
@@ -443,6 +469,43 @@ fn is_easy_to_cover_via_llm(
     return (easy_or_not.is_easy, easy_or_not.thought);
 }
 
+/// get potential lines that can be newly covered if the function is covered.
+/// Its basic idea is to traverse the call graph and recursively find all the uncovered
+/// functions that may be called by this function. We sum up the lines of these functions.
+fn get_potential_lines_to_newly_cover(
+    function: &InstrumentedFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    dynamic_info: &DynamicInfoForAnalysis,
+) -> u64 {
+    let mut potential_lines: u64 = 0;
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = vec![function.func_index];
+    while !stack.is_empty() {
+        let current_func_index: usize = stack.pop().unwrap();
+        if visited.contains(&current_func_index) {
+            continue;
+        }
+        visited.insert(current_func_index);
+        // let current_function: &InstrumentedFunction =
+        //     static_info.funcs.get(current_func_index).unwrap();
+        if dynamic_info.is_function_covered(current_func_index) {
+            continue;
+        }
+        let callees: HashSet<usize> = static_info.get_callees_ids(current_func_index);
+        for callee in callees.iter() {
+            stack.push(*callee);
+        }
+    }
+
+    for func_index in visited.iter() {
+        let function: &InstrumentedFunction = static_info.funcs.get(*func_index).unwrap();
+        let lines: u64 = function.end_line - function.start_line + 1; // inclusive
+        potential_lines += lines;
+    }
+
+    return potential_lines;
+}
+
 /// return a prior queue of bottleneck functions
 pub fn find_bottleneck_functions(
     inspector: &OSSFuzzIntrospector,
@@ -547,7 +610,7 @@ pub fn find_bottleneck_functions(
         if is_skip_func(current_func_index, &static_info) {
             continue;
         }
-        let caller_indices: HashSet<usize> = static_info.get_callers_id(current_func_index);
+        let caller_indices: HashSet<usize> = static_info.get_callers_ids(current_func_index);
         for caller in caller_indices.iter() {
             if is_skip_func(*caller, &static_info) {
                 continue;
@@ -605,7 +668,8 @@ pub fn find_bottleneck_functions(
             let bottleneck_func: InstrumentedFunction =
                 static_info.funcs.get(current_func_index).unwrap().clone();
             // the socre is the lines of code in this bottleneck function
-            let line_of_code: u64 = bottleneck_func.end_line - bottleneck_func.start_line + 1; // inclusive
+            let line_of_code: u64 =
+                get_potential_lines_to_newly_cover(&bottleneck_func, &static_info, &dynamic_info);
 
             // randomly select one driver from the feasible driver and api set
             let mut rng = rand::thread_rng();
@@ -621,7 +685,7 @@ pub fn find_bottleneck_functions(
                 most_relevant_api_id: relevant_api_id,
                 most_relevant_path: most_feasible_conditional_path,
                 number_of_uncover_jumps_along_the_path: least_uncvoered_jump_count,
-                number_of_lines_this_func_contains: line_of_code,
+                number_of_lines_this_func_will_increase: line_of_code,
                 thought_of_cover_it: None,
             };
             result.push(bottleneck);
@@ -869,6 +933,14 @@ impl MyInstrumentationMonitor {
             static_info,
             dynamic_info,
         }
+    }
+
+    pub fn check_if_a_function_covered(&self, function_id: usize) -> bool {
+        let dynamic_info = self
+            .dynamic_info
+            .try_lock()
+            .expect("failed to lock dynamic_info");
+        return dynamic_info.is_function_covered(function_id);
     }
 
     pub fn get_monitor_file_path(&self) -> PathBuf {
@@ -1898,7 +1970,7 @@ impl StaticInfoFromInstrumentation {
         }
     }
 
-    pub fn get_callers_id(&self, callee_id: usize) -> HashSet<usize> {
+    pub fn get_callers_ids(&self, callee_id: usize) -> HashSet<usize> {
         let mut callers_id: HashSet<usize> = HashSet::new();
         for (caller_id, callee_map) in self.call_graph.iter() {
             if let Some(_paths) = callee_map.get(&callee_id) {
@@ -1906,6 +1978,16 @@ impl StaticInfoFromInstrumentation {
             }
         }
         return callers_id;
+    }
+
+    pub fn get_callees_ids(&self, caller_id: usize) -> HashSet<usize> {
+        let mut callees_id: HashSet<usize> = HashSet::new();
+        if let Some(callee_map) = self.call_graph.get(&caller_id) {
+            for callee_id in callee_map.keys() {
+                callees_id.insert(*callee_id);
+            }
+        }
+        return callees_id;
     }
 }
 
@@ -1941,7 +2023,7 @@ pub struct BottleneckFunction {
     pub most_relevant_caller_id: usize,
     pub most_relevant_path: ConditionalJumpPath,
     pub number_of_uncover_jumps_along_the_path: u64,
-    pub number_of_lines_this_func_contains: u64,
+    pub number_of_lines_this_func_will_increase: u64,
     pub thought_of_cover_it: Option<String>,
 }
 
@@ -1952,8 +2034,8 @@ impl Ord for BottleneckFunction {
         self.number_of_uncover_jumps_along_the_path
             .cmp(&other.number_of_uncover_jumps_along_the_path)
             .then_with(|| {
-                self.number_of_lines_this_func_contains
-                    .cmp(&other.number_of_lines_this_func_contains)
+                self.number_of_lines_this_func_will_increase
+                    .cmp(&other.number_of_lines_this_func_will_increase)
             })
     }
 }
@@ -1966,8 +2048,8 @@ impl PartialOrd for BottleneckFunction {
             self.number_of_uncover_jumps_along_the_path
                 .cmp(&other.number_of_uncover_jumps_along_the_path)
                 .then_with(|| {
-                    self.number_of_lines_this_func_contains
-                        .cmp(&other.number_of_lines_this_func_contains)
+                    self.number_of_lines_this_func_will_increase
+                        .cmp(&other.number_of_lines_this_func_will_increase)
                 }),
         )
     }
