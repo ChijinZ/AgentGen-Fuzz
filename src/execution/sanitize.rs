@@ -277,9 +277,10 @@ impl Executor {
                 let task = vec![program.clone()];
                 let res = self.concurrent_check_batch(&task, 1).unwrap();
                 info!(
-                    "check program: {:?} time: {:?}",
+                    "check program: {:?} time: {:?} res: {:?}",
                     program,
-                    start_time.elapsed()
+                    start_time.elapsed(),
+                    res
                 );
                 res
             })
