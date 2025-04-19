@@ -315,7 +315,8 @@ impl Executor {
             }
         }
         if !control_file.exists() {
-            panic!("{control_file:?} does not exist!");
+            // panic!("{control_file:?} does not exist!");
+            eyre::bail!("{control_file:?} does not exist!");
         }
 
         let corpora_features = CorporaFeatures::parse(&control_file)?;
