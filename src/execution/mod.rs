@@ -290,10 +290,10 @@ impl Executor {
 
         let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus).unwrap();
 
+        let (tx, rx) = channel();
         for corpus_files_chunk in corpus_files.chunks(chunk_num) {
             let parrell_num = get_idle_cpu_count(); // we need to do a real-time resource distribution.
             let pool = ThreadPool::new(parrell_num);
-            let (tx, rx) = channel();
             let error_occurred = Arc::new(AtomicBool::new(false));
 
             for corpus_file in corpus_files_chunk {
@@ -321,12 +321,12 @@ impl Executor {
                 });
             }
             pool.join();
+        }
 
-            for _ in 0..corpus_files.len() {
-                let has_err = rx.recv().unwrap_or(None);
-                if let Some(err) = has_err {
-                    return Some(err);
-                }
+        for _ in 0..corpus_files.len() {
+            let has_err = rx.recv().unwrap_or(None);
+            if let Some(err) = has_err {
+                return Some(err);
             }
         }
         None
