@@ -41,8 +41,8 @@ pub const MAX_API_SIZE: usize = 1 << 6;
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 1;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
-// pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
-pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
+// pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
