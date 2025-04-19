@@ -41,7 +41,8 @@ pub const MAX_API_SIZE: usize = 1 << 6;
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 1;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
-pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
+// pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
@@ -1238,10 +1239,19 @@ impl MyInstrumentationMonitor {
     // for the function calls: mmap[api_id][func_id]
     pub fn read_dynamic_info_from_file(file_path: &PathBuf) -> DynamicInfoFromInstrumentation {
         let file: std::fs::File = std::fs::File::open(file_path).unwrap();
-        let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() };
+        // let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() }; // this might trigger SIGBUS if the mmap's backing file is not large enough
+
+        // we just use normal read instead of mmap
+        let mut mmap: Vec<u8> = Vec::new();
+        let mut reader = std::io::BufReader::new(file);
+        reader
+            .read_to_end(&mut mmap)
+            .expect("failed to read dynamic info file");
+        let mmap_len: usize = mmap.len();
+
         let mut dynamic_info: DynamicInfoFromInstrumentation = Default::default();
 
-        for i in 0..MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE {
+        for i in 0..std::cmp::min(MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE, mmap_len) {
             if mmap[i] == 0 {
                 continue;
             }
@@ -1266,7 +1276,12 @@ impl MyInstrumentationMonitor {
         }
 
         let function_start_index: usize = MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE;
-        for i in function_start_index..function_start_index + MAX_API_SIZE * MAX_FUNCS_SIZE {
+        for i in function_start_index
+            ..std::cmp::min(
+                function_start_index + MAX_API_SIZE * MAX_FUNCS_SIZE,
+                mmap_len,
+            )
+        {
             if mmap[i] == 0 {
                 continue;
             }
