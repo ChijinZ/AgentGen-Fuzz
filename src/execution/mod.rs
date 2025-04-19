@@ -33,6 +33,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::Duration,
 };
+use sysinfo::System;
 use threadpool::ThreadPool;
 use wait_timeout::ChildExt;
 
@@ -285,43 +286,47 @@ impl Executor {
     }
 
     pub fn execute_pool(&self, binary: &Path, corpus: &Path) -> Option<ProgramError> {
-        let cpu_count = max_cpu_count();
+        let chunk_num: usize = 20;
+
         let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus).unwrap();
 
-        // let pool = ThreadPool::new(cpu_count);
-        let (tx, rx) = channel();
-        let error_occurred = Arc::new(AtomicBool::new(false));
+        for corpus_files_chunk in corpus_files.chunks(chunk_num) {
+            let parrell_num = get_idle_cpu_count(); // we need to do a real-time resource distribution.
+            let pool = ThreadPool::new(parrell_num);
+            let (tx, rx) = channel();
+            let error_occurred = Arc::new(AtomicBool::new(false));
 
-        for corpus_file in &corpus_files {
-            let tx = tx.clone();
-            let binary = binary.to_path_buf();
-            let corpus_file = corpus_file.to_path_buf();
-            let error_occurred = Arc::clone(&error_occurred);
-            let executor = self.clone();
+            for corpus_file in corpus_files_chunk {
+                let tx = tx.clone();
+                let binary = binary.to_path_buf();
+                let corpus_file = corpus_file.to_path_buf();
+                let error_occurred = Arc::clone(&error_occurred);
+                let executor = self.clone();
 
-            // pool.execute(move || {
-            // If an error has occurred in another thread, stop this one
-            // if error_occurred.load(Ordering::SeqCst) {
-            //     return;
-            // }
+                pool.execute(move || {
+                    // If an error has occurred in another thread, stop this one
+                    if error_occurred.load(Ordering::SeqCst) {
+                        return;
+                    }
 
-            let args = vec![corpus_file.as_os_str()];
-            let has_err = executor
-                .execute(&binary, args, vec![], None, None, false)
-                .unwrap();
-            if has_err.is_some() {
-                error_occurred.store(true, Ordering::SeqCst);
+                    let args = vec![corpus_file.as_os_str()];
+                    let has_err = executor
+                        .execute(&binary, args, vec![], None, None, false)
+                        .unwrap();
+                    if has_err.is_some() {
+                        error_occurred.store(true, Ordering::SeqCst);
+                    }
+                    tx.send(has_err)
+                        .expect("channel will be there waiting for the pool");
+                });
             }
-            tx.send(has_err)
-                .expect("channel will be there waiting for the pool");
-            // });
-        }
-        // pool.join();
+            pool.join();
 
-        for _ in 0..corpus_files.len() {
-            let has_err = rx.recv().unwrap_or(None);
-            if let Some(err) = has_err {
-                return Some(err);
+            for _ in 0..corpus_files.len() {
+                let has_err = rx.recv().unwrap_or(None);
+                if let Some(err) = has_err {
+                    return Some(err);
+                }
             }
         }
         None
@@ -454,34 +459,39 @@ impl Executor {
             .map(|dir| crate::deopt::utils::read_sort_dir(dir).expect("read dir should not fial"))
             .collect();
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
-        let cpu_count = max_cpu_count();
-        // let pool = ThreadPool::new(cpu_count);
+        let chunk_num: usize = 20;
 
-        for (id, corpus_file) in corpus_files.iter().enumerate() {
-            let binary = fuzzer_binary.to_path_buf();
-            let corpus_file = corpus_file.to_path_buf();
-            let corpus_name = corpus_file
-                .file_name()
-                .expect("file name of corpus file should not be empty")
-                .to_string_lossy()
-                .to_string();
-            let profraw_file: PathBuf = [
-                PathBuf::from(&profraw_dir),
-                format!("{corpus_name}.profraw").into(),
-            ]
-            .iter()
-            .collect();
-            let len = corpus_files.len();
-            let executor = self.clone();
+        for (chunk_index, corpus_files_chunk) in corpus_files.chunks(chunk_num).enumerate() {
+            let idle_cpu_count = get_idle_cpu_count();
+            let pool = ThreadPool::new(idle_cpu_count);
 
-            // pool.execute(move || {
-            executor
-                .execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
-                .unwrap();
-            log::trace!("execute fuzz_cov on corpus finished {id}/{}", len);
-            // });
+            for (inner_index, corpus_file) in corpus_files_chunk.iter().enumerate() {
+                let id = chunk_index * chunk_num + inner_index;
+                let binary = fuzzer_binary.to_path_buf();
+                let corpus_file = corpus_file.to_path_buf();
+                let corpus_name = corpus_file
+                    .file_name()
+                    .expect("file name of corpus file should not be empty")
+                    .to_string_lossy()
+                    .to_string();
+                let profraw_file: PathBuf = [
+                    PathBuf::from(&profraw_dir),
+                    format!("{corpus_name}.profraw").into(),
+                ]
+                .iter()
+                .collect();
+                let len = corpus_files.len();
+                let executor = self.clone();
+
+                pool.execute(move || {
+                    executor
+                        .execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
+                        .unwrap();
+                    log::trace!("execute fuzz_cov on corpus finished {id}/{}", len);
+                });
+            }
+            pool.join();
         }
-        // pool.join();
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -908,6 +918,16 @@ pub fn max_cpu_count() -> usize {
     } else {
         max_cores
     }
+}
+
+fn get_idle_cpu_count() -> usize {
+    let mut sys = System::new_all();
+    sys.refresh_cpu();
+
+    let cpus = sys.cpus();
+    cpus.iter()
+        .filter(|cpu| cpu.cpu_usage() < 10.0) // consider CPU usage less than 10% as idle
+        .count()
 }
 
 #[cfg(test)]
