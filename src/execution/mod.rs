@@ -89,15 +89,7 @@ impl Executor {
                 (flags, fuzz_lib)
             }
             Compile::CUSTOM => {
-                let mut flags = crate::config::CUSTOM_FLAGS.to_vec();
-                // get the runtime .so path from env
-                let runtime_so_path: String = std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
-                    "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file"
-                );
-                let tmp = format!("-Wl,{}", runtime_so_path);
-                let boxed_str = std::boxed::Box::leak(tmp.into_boxed_str());
-                flags.push(boxed_str);
-
+                let flags = crate::config::CUSTOM_FLAGS.to_vec();
                 let fuzz_lib = crate::deopt::utils::get_custom_lib_path(&self.deopt);
                 (flags, fuzz_lib)
             }

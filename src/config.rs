@@ -3,7 +3,7 @@ use std::{
     sync::{RwLock, RwLockReadGuard},
 };
 
-use once_cell::sync::OnceCell;
+use once_cell::sync::{Lazy, OnceCell};
 
 pub const CONNECT_TIMEOUT: u64 = 1;
 
@@ -75,17 +75,31 @@ pub const FUZZER_FLAGS: [&str; 6] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
-pub const CUSTOM_FLAGS: [&str; 7] = [
-    "-fsanitize=fuzzer",
-    "-Wno-unused-command-line-argument",
-    "-g",
-    // "-fsanitize=address,undefined",
-    "-ftrivial-auto-var-init=zero",
-    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
-    "-flto",
-    "-fuse-ld=lld",
-    // "-Wl,/home/jin/disk/workspace/llm_fuzz/llm_solver/target/release/libinstrument_runtime.so",
-];
+pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
+    let runtime_lib_path = std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
+        "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
+    );
+
+    let runtime_lib_str = Box::leak(format!("-Wl,{}", runtime_lib_path).into_boxed_str());
+
+    [
+        "-fsanitize=fuzzer",
+        "-Wno-unused-command-line-argument",
+        "-g",
+        // "-fsanitize=address,undefined",
+        "-ftrivial-auto-var-init=zero",
+        "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
+        "-flto",
+        "-fuse-ld=lld",
+        runtime_lib_str,
+    ]
+});
+
+// pub static RUNTIME_SO_PATH: Lazy<String> = Lazy::new(|| {
+//     std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
+//         "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
+//     )
+// });
 
 pub const COVERAGE_FLAGS: [&str; 10] = [
     "-g",
@@ -359,7 +373,8 @@ pub const USER_GEN_TEMPLATE: &str = "Create a C++ fuzz driver step by step by us
 8. Do not use ``using namspace`` to include any namespace in the fuzz driver.
 ";
 
-pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str = "You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project.";
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str =
+    "You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project.";
 
 pub const CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE: &str = "Please help me to evaluate if the function is easy to cover by modifying a fuzz driver in the ``{project}`` project. The function you are supposed to cover is ``{bottleneck_function_signature}``. We have a driver that almost covers this function, but just {branch_count} branch to go. I will provide the driver, tthe call site context of this target function, and the branch condition that we want to bypass in the context. Please be honest and offer me a true or false answer about whether the function is easy to cover by modifying the driver.
 Here is the driver:
