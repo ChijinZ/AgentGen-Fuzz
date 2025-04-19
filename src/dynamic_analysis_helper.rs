@@ -597,6 +597,11 @@ pub fn find_bottleneck_functions(
     //     }
     // }
 
+    info!(
+        "number of uncovered functions: {}",
+        uncovered_functions.len()
+    );
+
     // for each uncovered function, we need to check if it is covered in the dynamic info
     for current_func_index in uncovered_functions.into_iter() {
         let is_cover = dynamic_info.is_function_covered(current_func_index);
