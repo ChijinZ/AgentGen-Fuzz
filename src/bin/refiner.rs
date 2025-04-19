@@ -9,14 +9,15 @@ use async_openai::types::{
     Role,
 };
 use eyre::Result;
-use log::info;
+use log::{error, info};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, get_bottleneck_file_path,
     get_llm_record_file_path, load_bottleneck_functions, save_bottleneck_functions,
-    BottleneckFunction, FuzzIntrospectorFunction, InstrumentedFunction, MyInstrumentationMonitor,
-    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, USEFUL_BOTTLENECK_THRESHOLD,
+    BottleneckAndDriver, BottleneckFunction, FuzzIntrospectorFunction, InstrumentedFunction,
+    MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD,
+    USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::program::gadget::{func_gadget, FuncGadget};
 use prompt_fuzz::program::Quality;
@@ -141,25 +142,6 @@ fn extract_drivers_from_dir(dir_path: &Path) -> Result<Vec<Program>> {
     Ok(programs)
 }
 
-// find the most reachable APIs that can cover the bottleneck function.
-// the number of APIs to find is `num`
-fn find_the_most_reachable_apis(
-    bottleneck: &BottleneckFunction,
-    observer: &Observer,
-    deopt: &Deopt,
-    num: u64,
-) -> Vec<&'static FuncGadget> {
-    unimplemented!()
-}
-
-fn synthesize_one_success_program_for_bottleneck(
-    apis: Vec<&'static FuncGadget>,
-    bottleneck: &BottleneckFunction,
-    observer: &Observer,
-    deopt: &Deopt,
-) -> Result<Program> {
-    unimplemented!()
-}
 
 fn init_some_configurations() {
     let cores = config::CONFIG_INSTANCE.get().unwrap().read().unwrap().cores;
@@ -167,6 +149,84 @@ fn init_some_configurations() {
         .num_threads(cores)
         .build_global()
         .unwrap();
+}
+
+/// check if the driver is correct, save it to the deopt directory, and update the
+/// seed queue.
+/// If the driver is correct, it will be put into the seed queue.
+fn check_and_save_and_update_for_programs(
+    drivers: &[Program],
+    deopt: &mut Deopt,
+    observer: &mut Observer,
+    executor: &Executor,
+) -> Vec<Program> {
+    // compile and run each driver to make sure they are correct, and collect their coverage
+    let mut usable_drivers: Vec<Program> = Vec::new();
+    let check_res = match executor.check_programs_are_correct(&drivers, &deopt) {
+        Ok(res) => res,
+        Err(err) => {
+            error!("check programs are correct failed: {:?}", err);
+            return usable_drivers;
+        }
+    };
+
+    for (i, program) in drivers.iter().enumerate() {
+        let has_err = check_res
+            .get(i)
+            .unwrap_or_else(|| panic!("cannot obtain check_res at `{i}`"));
+
+        if let Some(err_msg) = has_err {
+            match deopt.save_err_program(program, err_msg) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("save err program failed: {:?}", err);
+                    continue;
+                }
+            }
+        } else {
+            usable_drivers.push(program.clone());
+        }
+    }
+
+    // collect coverage of each driver, and put them into the seed queue
+    for driver in usable_drivers.iter_mut() {
+        match deopt.save_succ_program(&driver) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("save succ program failed: {:?}", err);
+                continue;
+            }
+        }
+        let coverage = match deopt.get_seed_coverage(driver.id) {
+            Ok(coverage) => coverage,
+            Err(err) => {
+                error!("get seed coverage failed: {:?}", err);
+                continue;
+            }
+        };
+
+        // check if the driver has unique branches, update its quality score, put it
+        // into the seed queue, and update the covered branches the observer maintains
+        let unique_branches = observer.has_unique_branch(&coverage);
+        let has_new = !unique_branches.is_empty();
+        match driver.update_quality(unique_branches, &deopt) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("update quality failed: {:?}", err);
+                continue;
+            }
+        }
+        match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("update seed queue failed: {:?}", err);
+                continue;
+            }
+        }
+        observer.merge_coverage(&coverage);
+    }
+
+    return usable_drivers;
 }
 
 fn main() -> Result<()> {
@@ -210,35 +270,10 @@ fn main() -> Result<()> {
         info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
 
         // compile and run each driver to make sure they are correct, and collect their coverage
-        let mut usable_drivers: Vec<Program> = Vec::new();
-        let check_res = executor.check_programs_are_correct(&drivers, &deopt)?;
-        for (i, program) in drivers.iter().enumerate() {
-            let has_err = check_res
-                .get(i)
-                .unwrap_or_else(|| panic!("cannot obtain check_res at `{i}`"));
+        let usable_drivers: Vec<Program> =
+            check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
 
-            if let Some(err_msg) = has_err {
-                deopt.save_err_program(program, err_msg)?;
-            } else {
-                usable_drivers.push(program.clone());
-            }
-        }
         info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
-
-        // collect coverage of each driver, and put them into the seed queue
-        for driver in usable_drivers.iter_mut() {
-            deopt.save_succ_program(&driver)?;
-            let coverage = deopt.get_seed_coverage(driver.id)?;
-
-            // check if the driver has unique branches, update its quality score, put it
-            // into the seed queue, and update the covered branches the observer maintains
-            let unique_branches = observer.has_unique_branch(&coverage);
-            let has_new = !unique_branches.is_empty();
-            driver.update_quality(unique_branches, &deopt)?;
-            deopt.update_seed_queue(driver.clone(), &coverage, has_new)?;
-            observer.merge_coverage(&coverage);
-        }
-
         // run each driver for a while to collect their corpus,
         // and then use the corpus to collect dynamic information.
         // In this way, for each driver, we can collect the dynamic information
@@ -303,20 +338,28 @@ fn main() -> Result<()> {
         bottleneck_prior_queue
     };
 
+    let current_cov = observer.dump_global_states();
+    info!("current coverage: {:?}", current_cov);
+
     assert!(
         !bottleneck_prior_queue.is_empty(),
         "no bottleneck functions found"
     );
 
+    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+
     while !bottleneck_prior_queue.is_empty() {
         let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
         let static_info = instrumention_monitor.static_info.lock().unwrap();
-        let new_driver = generate_driver_for_bottleneck(
+        let bottleneck_and_driver: Option<BottleneckAndDriver> = generate_driver_for_bottleneck(
             &bottleneck,
             &static_info,
             &instrumention_monitor,
             &mut llm_record_file,
         );
+        if let Some(bottleneck_and_driver) = bottleneck_and_driver {
+            new_drivers.push(bottleneck_and_driver);
+        }
     }
 
     // loop {
