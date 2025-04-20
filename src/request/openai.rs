@@ -15,6 +15,7 @@ use async_openai::{
     Client,
 };
 use eyre::Result;
+use log::info;
 use once_cell::sync::OnceCell;
 
 use self::openai_billing::{load_openai_usage, log_openai_usage};
@@ -53,7 +54,6 @@ impl Handler for OpenAIHanler {
         }
         log::debug!("LLM Generate time: {}s", start.elapsed().as_secs());
         Ok(programs)
-   
     }
 
     fn infill_by_str(&self, prefix: &str, suffix: &str) -> eyre::Result<Vec<String>> {
@@ -96,13 +96,12 @@ fn get_client() -> Result<&'static Client> {
 pub mod openai_billing {
     use std::path::PathBuf;
 
-    use crate::{config::*, deopt::Deopt};
     use super::*;
+    use crate::{config::*, deopt::Deopt};
 
     fn _get_openai_base() -> &'static str {
         "https://api.openai.com/v1"
     }
-
 
     static mut PROMPT_USAGE: u32 = 0;
     static mut COMPLETION_USAGE: u32 = 0;
@@ -236,6 +235,7 @@ pub async fn get_chat_response(
 ) -> Result<CreateChatCompletionResponse> {
     let client = get_client().unwrap();
     for _retry in 0..config::RETRY_N {
+        let start_time = std::time::Instant::now();
         let response = client
             .chat()
             .create(request.clone())
@@ -245,6 +245,7 @@ pub async fn get_chat_response(
             crate::Critical::Normal => {
                 let response = response?;
                 log_openai_usage(&response)?;
+                info!("LLM response time: {}s", start_time.elapsed().as_secs());
                 return Ok(response);
             }
             crate::Critical::NonCritical => {
@@ -353,4 +354,3 @@ pub fn strip_code_wrapper(input: &str) -> String {
     }
     ["/*", event, "*/\n", input].concat()
 }
-
