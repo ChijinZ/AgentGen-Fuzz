@@ -57,10 +57,10 @@ struct DriverFromLLM {
     pub thought: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckAndDriver {
     pub bottleneck_function: BottleneckFunction,
-    pub driver: Program,
+    pub driver_str: String,
     pub thought: String,
 }
 
@@ -204,10 +204,10 @@ pub fn generate_driver_for_bottleneck(
 
     if let Ok(driver_from_llm) = serde_json::from_str::<DriverFromLLM>(response) {
         let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
-        let driver_program: Program = Program::new(&raw_code);
+        // let driver_program: Program = Program::new(&raw_code);
         let res: BottleneckAndDriver = BottleneckAndDriver {
             bottleneck_function: bottleneck_function.clone(),
-            driver: driver_program,
+            driver_str: raw_code,
             thought: driver_from_llm.thought,
         };
         return Some(res);
@@ -234,6 +234,26 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> BinaryHeap<Bottlene
     let bottleneck_functions: BinaryHeap<BottleneckFunction> =
         serde_json::from_reader(reader).unwrap();
     bottleneck_functions
+}
+
+pub fn save_driver_vec(driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
+    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file = std::fs::File::create(file_path).unwrap();
+    let writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(writer, driver_vec).unwrap();
+}
+
+pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
+    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file = std::fs::File::open(file_path).unwrap();
+    let reader = std::io::BufReader::new(file);
+    let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
+    driver_vec
+}
+
+pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join("new_driver_vec.json");
+    return file_path;
 }
 
 pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {

@@ -14,10 +14,10 @@ use log::{error, info};
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, get_bottleneck_file_path,
-    get_llm_record_file_path, load_bottleneck_functions, save_bottleneck_functions,
-    BottleneckAndDriver, BottleneckFunction, FuzzIntrospectorFunction, InstrumentedFunction,
-    MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD,
-    USEFUL_BOTTLENECK_THRESHOLD,
+    get_llm_record_file_path, get_new_driver_vec_file_path, load_bottleneck_functions,
+    load_driver_vec, save_bottleneck_functions, save_driver_vec, BottleneckAndDriver,
+    BottleneckFunction, FuzzIntrospectorFunction, InstrumentedFunction, MyInstrumentationMonitor,
+    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::program::gadget::{func_gadget, FuncGadget};
 use prompt_fuzz::program::Quality;
@@ -142,7 +142,6 @@ fn extract_drivers_from_dir(dir_path: &Path) -> Result<Vec<Program>> {
     Ok(programs)
 }
 
-
 fn init_some_configurations() {
     let cores = config::CONFIG_INSTANCE.get().unwrap().read().unwrap().cores;
     rayon::ThreadPoolBuilder::new()
@@ -154,6 +153,7 @@ fn init_some_configurations() {
 /// check if the driver is correct, save it to the deopt directory, and update the
 /// seed queue.
 /// If the driver is correct, it will be put into the seed queue.
+/// return a vector of usable drivers.
 fn check_and_save_and_update_for_programs(
     drivers: &[Program],
     deopt: &mut Deopt,
@@ -346,96 +346,79 @@ fn main() -> Result<()> {
         "no bottleneck functions found"
     );
 
-    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+    let new_driver_vec_path: PathBuf = get_new_driver_vec_file_path(&misc_path);
 
-    while !bottleneck_prior_queue.is_empty() {
-        let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
-        let static_info = instrumention_monitor.static_info.lock().unwrap();
-        let bottleneck_and_driver: Option<BottleneckAndDriver> = generate_driver_for_bottleneck(
-            &bottleneck,
-            &static_info,
-            &instrumention_monitor,
-            &mut llm_record_file,
-        );
-        if let Some(bottleneck_and_driver) = bottleneck_and_driver {
-            new_drivers.push(bottleneck_and_driver);
+    let new_drivers: Vec<BottleneckAndDriver> = if new_driver_vec_path.exists() {
+        let new_drivers: Vec<BottleneckAndDriver> = load_driver_vec(&misc_path);
+        info!("load new drivers from {:?}", new_driver_vec_path);
+        new_drivers
+    } else {
+        let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+        while !bottleneck_prior_queue.is_empty() {
+            let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
+            let static_info = instrumention_monitor.static_info.lock().unwrap();
+            let bottleneck_and_driver: Option<BottleneckAndDriver> = generate_driver_for_bottleneck(
+                &bottleneck,
+                &static_info,
+                &instrumention_monitor,
+                &mut llm_record_file,
+            );
+            if let Some(bottleneck_and_driver) = bottleneck_and_driver {
+                new_drivers.push(bottleneck_and_driver);
+            }
+        }
+        save_driver_vec(&new_drivers, &misc_path);
+        info!("save new drivers to {:?}", new_driver_vec_path);
+        new_drivers
+    };
+
+    let new_driver_programs: Vec<Program> = new_drivers
+        .iter()
+        .map(|bottleneck_and_driver| {
+            let program = Program::new(&bottleneck_and_driver.driver_str);
+            program
+        })
+        .collect();
+
+    let new_usable_driver_program: Vec<Program> = check_and_save_and_update_for_programs(
+        &new_driver_programs,
+        &mut deopt,
+        &mut observer,
+        &executor,
+    );
+
+    info!(
+        "new usable drivers: {}/{}",
+        new_usable_driver_program.len(),
+        new_driver_programs.len()
+    );
+
+    let _ = find_bottleneck_functions(
+        &introspector,
+        &instrumention_monitor,
+        BRANCH_DISTANCE_THRESHOLD,
+        USEFUL_BOTTLENECK_THRESHOLD,
+        &mut llm_record_file,
+    );
+
+    let current_cov = observer.dump_global_states();
+    info!("current coverage: {:?}", current_cov);
+
+    // check if the bottleneck functions are covered by the new drivers
+    let mut covered_func_num: u64 = 0;
+    for bottleneck_and_driver in new_drivers.iter() {
+        let bottlneck_function: &BottleneckFunction = &bottleneck_and_driver.bottleneck_function;
+        let is_covered = instrumention_monitor
+            .check_if_a_function_covered(bottlneck_function.function.func_index);
+        if is_covered {
+            covered_func_num += 1;
         }
     }
-
-    // loop {
-    //     if find_something_new {
-    //         // rethink the bottleneck functions
-    //         info!("find something new, rethink the bottleneck functions");
-    //         bottleneck_queue = find_bottleneck_functions(&introspector, &instrumention_monitor);
-    //     }
-
-    //     if bottleneck_queue.is_empty() {
-    //         break;
-    //     }
-
-    //     info!("bottleneck queue size: {}", bottleneck_queue.len());
-
-    //     let max_exploit_each_round: u64 = 2;
-    //     let max_relevant_apis: u64 = config::CONFIG_INSTANCE.get().unwrap().read().unwrap().cores
-    //         as u64
-    //         / max_exploit_each_round;
-
-    //     let mut tasks: Vec<(BottleneckFunction, &FuncGadget)> = vec![];
-    //     for _ in 0..max_exploit_each_round {
-    //         if let Some(bottleneck) = bottleneck_queue.pop() {
-    //             // find the most relevant API to the bottleneck function
-    //             let apis =
-    //                 find_the_most_reachable_apis(&bottleneck, &observer, &deopt, max_relevant_apis);
-    //             for api in apis {
-    //                 tasks.push((bottleneck.clone(), api));
-    //             }
-    //         }
-    //     }
-
-    //     // try bottlenecks in parallel
-    //     let new_programs: Vec<Option<Program>> = tasks.into_par_iter().map(|(bottleneck, api )| {
-    //         let start_time = std::time::Instant::now();
-    //         let program = synthesize_one_success_program_for_bottleneck(
-    //             vec![api],
-    //             &bottleneck,
-    //             &observer,
-    //             &deopt,
-    //         );
-    //         let time_consumed_for_synthesis = start_time.elapsed().as_secs_f64();
-    //         let res = if program.is_err() {
-    //             info!(
-    //                 "failed to synthesize a program for bottleneck function, error: {:?}, time consumed: {}",
-    //                 program.err(),
-    //                 time_consumed_for_synthesis
-    //             );
-    //             None
-    //         } else {
-    //             Some(program.unwrap())
-    //         };
-    //         res
-    //     }).collect();
-
-    //     for program in new_programs {
-    //         if program.is_none() {
-    //             continue;
-    //         }
-    //         let mut program = program.unwrap();
-
-    //         // todo: we should ensure the coverage of the program is collected
-    //         let coverage: CodeCoverage = deopt.get_seed_coverage(program.id).unwrap();
-    //         let unique_branches: HashMap<String, Vec<[usize; 8]>> =
-    //             observer.has_unique_branch(&coverage);
-    //         let has_new: bool = !unique_branches.is_empty();
-    //         if has_new {
-    //             program.update_quality(unique_branches, &deopt).unwrap();
-    //             deopt
-    //                 .update_seed_queue(program, &coverage, has_new)
-    //                 .unwrap();
-    //             observer.merge_coverage(&coverage);
-    //             find_something_new = true;
-    //         }
-    //     }
-    // }
+    info!(
+        "covered bottleneck functions: {}/{}",
+        covered_func_num,
+        new_drivers.len()
+    );
 
     Ok(())
 }
