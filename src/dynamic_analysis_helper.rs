@@ -1,7 +1,9 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet},
+    ffi::CString,
     hash::{Hash, Hasher},
+    io,
     io::{BufRead, Read},
     path::PathBuf,
     process::exit,
@@ -41,8 +43,8 @@ pub const MAX_API_SIZE: usize = 1 << 6;
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
-pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
-                                                   // pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
+                                              // pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 5; // in seconds
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
@@ -601,6 +603,7 @@ pub fn find_bottleneck_functions(
         "number of uncovered functions: {}",
         uncovered_functions.len()
     );
+    info!("number of all functions: {}", static_info.funcs.len());
 
     // for each uncovered function, we need to check if it is covered in the dynamic info
     for current_func_index in uncovered_functions.into_iter() {
@@ -1222,6 +1225,17 @@ impl MyInstrumentationMonitor {
             "instrumented binary not found"
         );
 
+        match get_available_space(&tmp_shm_dir_for_dynamic_info) {
+            Ok(available_space) => {
+                if available_space < (SHM_SIZE * 2) as u64 {
+                    error!("not enough space for dynamic info: {}", available_space);
+                }
+            }
+            Err(err) => {
+                error!("failed to get available space: {:?}", err);
+            }
+        }
+
         let random_suffix: u128 = random();
         let dynamic_info_path_buf: PathBuf =
             tmp_shm_dir_for_dynamic_info.join(id.to_string() + "-" + &random_suffix.to_string());
@@ -1377,6 +1391,20 @@ impl MyInstrumentationMonitor {
         }
 
         return dynamic_info;
+    }
+}
+
+fn get_available_space<P: AsRef<std::path::Path>>(path: P) -> io::Result<u64> {
+    let c_path = CString::new(path.as_ref().to_string_lossy().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let available = stat.f_bavail as u64 * stat.f_frsize as u64;
+        Ok(available)
     }
 }
 
