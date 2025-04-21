@@ -45,6 +45,8 @@ pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
 
+pub const MAX_REFINE_ITERATION: u64 = 30;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
@@ -52,7 +54,7 @@ struct EasyOrNotFromLLM {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DriverFromLLM {
+pub struct DriverFromLLM {
     pub driver: String,
     pub thought: String,
 }
@@ -60,7 +62,7 @@ struct DriverFromLLM {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckAndDriver {
     pub bottleneck_function: BottleneckFunction,
-    pub driver_str: String,
+    pub driver_id: usize,
     pub thought: String,
 }
 
@@ -69,7 +71,9 @@ pub fn generate_driver_for_bottleneck(
     static_info: &StaticInfoFromInstrumentation,
     monitor: &MyInstrumentationMonitor,
     prompt_record_file: &mut std::fs::File,
-) -> Option<BottleneckAndDriver> {
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+) -> Option<DriverFromLLM> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
@@ -133,7 +137,7 @@ pub fn generate_driver_for_bottleneck(
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
         .replace("{project}", &project_name)
         .replace("{APIs}", &dump_func_gadgets_tostr());
-    let user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE
+    let mut user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE
         .replace("{project}", &project_name)
         .replace(
             "{branch_count}",
@@ -153,6 +157,15 @@ pub fn generate_driver_for_bottleneck(
             "{thoughts}",
             bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
         );
+    if last_error_msg.is_some() {
+        user_prompt_str = format!(
+            "{}\n{}",
+            user_prompt_str,
+            config::ADJUST_ERROR_GENERATION_TEMPLATE
+                .replace("{error_message}", last_error_msg.as_ref().unwrap())
+                .replace("{error_program}", last_error_program.as_ref().unwrap())
+        );
+    }
 
     let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
         .role(Role::System)
@@ -206,13 +219,10 @@ pub fn generate_driver_for_bottleneck(
 
     if let Ok(driver_from_llm) = serde_json::from_str::<DriverFromLLM>(response) {
         let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
-        // let driver_program: Program = Program::new(&raw_code);
-        let res: BottleneckAndDriver = BottleneckAndDriver {
-            bottleneck_function: bottleneck_function.clone(),
-            driver_str: raw_code,
+        return Some(DriverFromLLM {
+            driver: raw_code,
             thought: driver_from_llm.thought,
-        };
-        return Some(res);
+        });
     } else {
         error!("failed to parse the response: {}", response);
         return None;

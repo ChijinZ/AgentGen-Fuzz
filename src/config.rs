@@ -442,6 +442,18 @@ Please help me to generate a fuzz driver that can definitely cover this function
 {\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
 ";
 
+pub const ADJUST_ERROR_GENERATION_TEMPLATE: &str = "Last time you generate a fuzz driver for me, but it has some errors during fuzzing. I will provide you the error message and the driver you generated. You can adjust the driver or generate a new one that can cover the function ``{bottleneck_function_signature}``. 
+The error program is:
+----------------------
+{error_program}
+----------------------
+
+The error message is:
+----------------------
+{error_message}
+----------------------
+";
+
 pub fn get_sys_gen_template() -> &'static str {
     pub static TEMPLATE: OnceCell<String> = OnceCell::new();
     TEMPLATE.get_or_init(|| SYSTEM_GEN_TEMPLATE.to_string())

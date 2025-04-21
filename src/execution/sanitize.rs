@@ -181,7 +181,12 @@ impl Executor {
         }
         let res = self.concurrent_check(&program_paths, get_config().cores)?;
         // print the time usage of the sanitization
-        utils::print_san_cost(&program_paths)?;
+        match utils::print_san_cost(&program_paths) {
+            Ok(_) => {}
+            Err(err) => {
+                log::error!("Failed to print the time cost of this round's sanitization: {err}");
+            }
+        }
 
         // clean out the failure cache.
         for (i, has_err) in res.iter().enumerate() {

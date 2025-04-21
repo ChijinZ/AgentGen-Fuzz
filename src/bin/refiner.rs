@@ -9,16 +9,18 @@ use async_openai::types::{
     Role,
 };
 use eyre::Result;
-use log::{error, info};
+use log::{debug, error, info};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, get_bottleneck_file_path,
     get_llm_record_file_path, get_new_driver_vec_file_path, load_bottleneck_functions,
     load_driver_vec, save_bottleneck_functions, save_driver_vec, BottleneckAndDriver,
-    BottleneckFunction, FuzzIntrospectorFunction, InstrumentedFunction, MyInstrumentationMonitor,
-    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, USEFUL_BOTTLENECK_THRESHOLD,
+    BottleneckFunction, DriverFromLLM, FuzzIntrospectorFunction, InstrumentedFunction,
+    MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION,
+    USEFUL_BOTTLENECK_THRESHOLD,
 };
+use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::{func_gadget, FuncGadget};
 use prompt_fuzz::program::serde::Serialize;
 use prompt_fuzz::program::Quality;
@@ -151,10 +153,81 @@ fn init_some_configurations() {
         .unwrap();
 }
 
+/// check if the driver is correct, save it to the deopt directory
+fn check_and_save_for_program(
+    program: &Program,
+    deopt: &mut Deopt,
+    executor: &Executor,
+) -> Result<(), ProgramError> {
+    let mut programs: Vec<Program> = vec![program.clone()];
+
+    let mut has_errs = executor
+        .check_programs_are_correct(&programs, &deopt)
+        .unwrap();
+    let has_err = has_errs.pop().unwrap();
+
+    if let Some(err_msg) = has_err {
+        match deopt.save_err_program(program, &err_msg) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("save err program failed: {:?}", err);
+            }
+        }
+        return Err(err_msg);
+    } else {
+        let program_clone = programs.pop().unwrap();
+        match deopt.save_succ_program(&program_clone) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("save succ program failed: {:?}", err);
+            }
+        }
+        return Ok(());
+    };
+}
+
+/// update the driver quality and put it into the seed queue.
+/// update the observer with the new coverage.
+fn update_observer_and_queue_and_its_quality(
+    driver: &mut Program,
+    deopt: &mut Deopt,
+    observer: &mut Observer,
+) {
+    let coverage = match deopt.get_seed_coverage(driver.id) {
+        Ok(coverage) => coverage,
+        Err(err) => {
+            error!("get seed coverage failed: {:?}", err);
+            return;
+        }
+    };
+
+    // check if the driver has unique branches, update its quality score, put it
+    // into the seed queue, and update the covered branches the observer maintains
+    let unique_branches = observer.has_unique_branch(&coverage);
+    let has_new = !unique_branches.is_empty();
+    match driver.update_quality(unique_branches, &deopt) {
+        Ok(_) => {}
+        Err(err) => {
+            error!("update quality failed: {:?}", err);
+            return;
+        }
+    }
+    match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
+        Ok(_) => {}
+        Err(err) => {
+            error!("update seed queue failed: {:?}", err);
+            return;
+        }
+    }
+    observer.merge_coverage(&coverage);
+}
+
 /// check if the driver is correct, save it to the deopt directory, and update the
 /// seed queue.
 /// If the driver is correct, it will be put into the seed queue.
 /// return a vector of usable drivers.
+/// it is check_and_save_for_program + update_observer_and_queue_and_its_quality
+#[allow(unused)]
 fn check_and_save_and_update_for_programs(
     drivers: &[Program],
     deopt: &mut Deopt,
@@ -230,6 +303,42 @@ fn check_and_save_and_update_for_programs(
     return usable_drivers;
 }
 
+fn save_deopt_monitor_observer(
+    deopt: &Deopt,
+    monitor: &MyInstrumentationMonitor,
+    observer: &Observer,
+) {
+    monitor.save_to_file(&monitor.get_monitor_file_path());
+    deopt
+        .save_to_path(&deopt.get_deopt_serialize_path().unwrap())
+        .unwrap();
+    observer
+        .save_to_path(&observer.get_observer_path().unwrap())
+        .unwrap();
+}
+
+fn load_deopt_monitor_observer(
+    deopt: &mut Deopt,
+    monitor: &mut MyInstrumentationMonitor,
+    observer: &mut Observer,
+) {
+    *monitor = MyInstrumentationMonitor::load_from_file(&monitor.get_monitor_file_path());
+    info!(
+        "load monitor file from {:?}",
+        monitor.get_monitor_file_path()
+    );
+    *deopt = Deopt::load_from_path(&deopt.get_deopt_serialize_path().unwrap()).unwrap();
+    info!(
+        "load deopt file from {:?}",
+        deopt.get_deopt_serialize_path().unwrap()
+    );
+    *observer = Observer::load_from_path(&observer.get_observer_path().unwrap()).unwrap();
+    info!(
+        "load observer file from {:?}",
+        observer.get_observer_path().unwrap()
+    );
+}
+
 fn main() -> Result<()> {
     config::init_openai_env();
     config::parse_config()?;
@@ -285,31 +394,10 @@ fn main() -> Result<()> {
             &executor,
             &deopt,
         );
-        instrumention_monitor.save_to_file(&instrumention_monitor.get_monitor_file_path());
-        deopt
-            .save_to_path(&deopt.get_deopt_serialize_path().unwrap())
-            .unwrap();
-        observer
-            .save_to_path(&observer.get_observer_path().unwrap())
-            .unwrap();
+
+        save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
     } else {
-        instrumention_monitor = MyInstrumentationMonitor::load_from_file(
-            &instrumention_monitor.get_monitor_file_path(),
-        );
-        info!(
-            "load monitor file from {:?}",
-            instrumention_monitor.get_monitor_file_path()
-        );
-        deopt = Deopt::load_from_path(&deopt.get_deopt_serialize_path().unwrap())?;
-        info!(
-            "load deopt file from {:?}",
-            deopt.get_deopt_serialize_path().unwrap()
-        );
-        observer = Observer::load_from_path(&observer.get_observer_path().unwrap())?;
-        info!(
-            "load observer file from {:?}",
-            observer.get_observer_path().unwrap()
-        );
+        load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
     }
 
     let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
@@ -360,15 +448,69 @@ fn main() -> Result<()> {
         while !bottleneck_prior_queue.is_empty() {
             let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
             let static_info = instrumention_monitor.static_info.lock().unwrap();
-            let bottleneck_and_driver: Option<BottleneckAndDriver> = generate_driver_for_bottleneck(
-                &bottleneck,
-                &static_info,
-                &instrumention_monitor,
-                &mut llm_record_file,
-            );
-            if let Some(bottleneck_and_driver) = bottleneck_and_driver {
-                new_drivers.push(bottleneck_and_driver);
+
+            let mut last_err_msg: Option<String> = None;
+            let mut last_err_program: Option<String> = None;
+            let mut refine_iteration = 0;
+            let start_time = std::time::Instant::now();
+            while refine_iteration < MAX_REFINE_ITERATION {
+                refine_iteration += 1;
+                let driver_from_llm_option: Option<DriverFromLLM> = generate_driver_for_bottleneck(
+                    &bottleneck,
+                    &static_info,
+                    &instrumention_monitor,
+                    &mut llm_record_file,
+                    &last_err_msg,
+                    &last_err_program,
+                );
+                if driver_from_llm_option.is_none() {
+                    continue;
+                }
+                let driver_from_llm: DriverFromLLM = driver_from_llm_option.unwrap();
+                let mut program: Program = Program::new(&driver_from_llm.driver);
+                program.id = deopt.inc_seed_id();
+                let check_res: std::result::Result<(), ProgramError> =
+                    check_and_save_for_program(&program, &mut deopt, &executor);
+                if check_res.is_ok() {
+                    new_drivers.push(BottleneckAndDriver {
+                        bottleneck_function: bottleneck.clone(),
+                        driver_id: program.id,
+                        thought: driver_from_llm.thought,
+                    });
+                    break;
+                } else {
+                    let program_error: ProgramError = check_res.err().unwrap();
+                    let mut err_msg_str: String = match program_error {
+                        ProgramError::Syntax(err) => err,
+                        ProgramError::Link(err) => err,
+                        ProgramError::Hang(err) => err,
+                        ProgramError::Fuzzer(err) => err,
+                        ProgramError::Execute(err) => err,
+                        ProgramError::Coverage(err) => err,
+                    };
+                    // get the final line of the error message
+                    err_msg_str = err_msg_str
+                        .lines()
+                        .last()
+                        .unwrap_or(&err_msg_str)
+                        .to_string();
+                    debug!("error message: {}", err_msg_str);
+                    let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
+                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+                    last_err_program = Some(err_program);
+                    last_err_msg = Some(err_msg_str);
+                }
             }
+
+            info!(
+                "refine iteration: {}, elapsed time: {:?}",
+                refine_iteration,
+                start_time.elapsed()
+            );
+
+            // if let Some(bottleneck_and_driver) = bottleneck_and_driver_option {
+            //     new_drivers.push(bottleneck_and_driver);
+            // }
         }
         save_driver_vec(&new_drivers, &misc_path);
         info!("save new drivers to {:?}", new_driver_vec_path);
@@ -382,31 +524,31 @@ fn main() -> Result<()> {
     //     info!("================");
     // }
 
-    let new_driver_programs: Vec<Program> = new_drivers
-        .iter()
-        .map(|bottleneck_and_driver| {
-            info!("{}", bottleneck_and_driver.driver_str);
-            info!("================");
-            let mut program = Program::new(&bottleneck_and_driver.driver_str);
-            info!("{}", program.serialize());
-            info!("================");
-            program.id = deopt.inc_seed_id();
-            program
-        })
-        .collect();
+    // let new_driver_programs: Vec<Program> = new_drivers
+    //     .iter()
+    //     .map(|bottleneck_and_driver| {
+    //         info!("{}", bottleneck_and_driver.driver_str);
+    //         info!("================");
+    //         let mut program = Program::new(&bottleneck_and_driver.driver_str);
+    //         info!("{}", program.serialize());
+    //         info!("================");
+    //         program.id = deopt.inc_seed_id();
+    //         program
+    //     })
+    //     .collect();
 
-    let new_usable_driver_program: Vec<Program> = check_and_save_and_update_for_programs(
-        &new_driver_programs,
-        &mut deopt,
-        &mut observer,
-        &executor,
-    );
+    // let new_usable_driver_program: Vec<Program> = check_and_save_and_update_for_programs(
+    //     &new_driver_programs,
+    //     &mut deopt,
+    //     &mut observer,
+    //     &executor,
+    // );
 
-    info!(
-        "new usable drivers: {}/{}",
-        new_usable_driver_program.len(),
-        new_driver_programs.len()
-    );
+    // info!(
+    //     "new usable drivers: {}/{}",
+    //     new_usable_driver_program.len(),
+    //     new_driver_programs.len()
+    // );
 
     let _ = find_bottleneck_functions(
         &introspector,

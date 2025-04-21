@@ -7,7 +7,7 @@ use eyre::Result;
 use once_cell::sync::OnceCell;
 use regex::{Captures, Regex};
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub enum ProgramError {
     Syntax(String),
     Link(String),
