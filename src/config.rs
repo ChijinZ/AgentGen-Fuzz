@@ -373,8 +373,11 @@ pub const USER_GEN_TEMPLATE: &str = "Create a C++ fuzz driver step by step by us
 8. Do not use ``using namspace`` to include any namespace in the fuzz driver.
 ";
 
-pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str =
-    "You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project.";
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE: &str ="You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project. Here are the APIs exported from {project}. You can use the APIs in this list to write the fuzz driver.
+----------------------
+{APIs}
+----------------------
+";
 
 pub const CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE: &str = "Please help me to evaluate if the function is easy to cover by modifying a fuzz driver in the ``{project}`` project. The function you are supposed to cover is ``{bottleneck_function_signature}``. We have a driver that almost covers this function, but just {branch_count} branch to go. I will provide the driver, tthe call site context of this target function, and the branch condition that we want to bypass in the context. Please be honest and offer me a true or false answer about whether the function is easy to cover by modifying the driver.
 Here is the driver:
@@ -397,7 +400,7 @@ Here is the branch condition that we want to bypass:
 {branch_condition}
 ----------------------
 
-Please answer me if the function ``{bottleneck_function_signature}`` is easy to cover by modifying the driver. Answer me with true only if you are confident.
+Please answer me if the function ``{bottleneck_function_signature}`` is easy to cover by modifying the driver. Answer me with true only if you are confident. The driver should use the APIs in the list, and should not use internal functions of the project.
 Please note that the answer should be a JSON format, including the true or false answer, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"is_easy\": true,\"thought\": \"The function is easy to cover because ...\"} or {\"is_easy\": false,\"thought\": \"The function is not easy to cover because ...\"}. Please do not add any other information in the response. 
 ";
@@ -430,11 +433,12 @@ Please help me to generate a fuzz driver that can definitely cover this function
 7. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
 8. Release all allocated resources before return.
 9. Do not use any namespace in the fuzz driver.
-10. some thoughts that may help you to generate the driver:
+10. The driver should use the APIs in the list, and should not use internal functions of the project.
+11. some thoughts that may help you to generate the driver:
 ----------------------
 {thoughts}
 ----------------------
-11. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
+12. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
 ";
 

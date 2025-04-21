@@ -25,7 +25,7 @@ use crate::{
     config::{self, get_library_name},
     deopt::Deopt,
     execution::Executor,
-    program::{serde::Serialize as PSerialize, Program},
+    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, Program},
     request::{self, openai::strip_code_wrapper},
 };
 // use memmap::{Mmap, MmapOptions};
@@ -130,8 +130,9 @@ pub fn generate_driver_for_bottleneck(
         .get(bottleneck_function.most_relevant_api_id)
         .unwrap();
 
-    let system_prompt_str: String =
-        config::SYSTEM_LIGHTWEIGHT_TEMPLATE.replace("{project}", &project_name);
+    let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
+        .replace("{project}", &project_name)
+        .replace("{APIs}", &dump_func_gadgets_tostr());
     let user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE
         .replace("{project}", &project_name)
         .replace(
@@ -417,8 +418,9 @@ fn is_easy_to_cover_via_llm(
         .get(bottleneck_function.most_relevant_api_id)
         .unwrap();
 
-    let system_prompt_str: String =
-        config::SYSTEM_LIGHTWEIGHT_TEMPLATE.replace("{project}", &project_name);
+    let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
+        .replace("{project}", &project_name)
+        .replace("{APIs}", &dump_func_gadgets_tostr());
     let user_prompt_str: String = config::CHECK_IF_FUNCTION_IS_EASY_TO_COVER_TEMPLATE
         .replace("{project}", &project_name)
         .replace(
