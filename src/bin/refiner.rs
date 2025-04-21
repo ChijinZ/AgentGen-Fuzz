@@ -20,6 +20,7 @@ use prompt_fuzz::dynamic_analysis_helper::{
     OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::program::gadget::{func_gadget, FuncGadget};
+use prompt_fuzz::program::serde::Serialize;
 use prompt_fuzz::program::Quality;
 use prompt_fuzz::{
     config::{self, get_library_name},
@@ -372,17 +373,21 @@ fn main() -> Result<()> {
         new_drivers
     };
 
-    info!("new drivers:");
-    for bottleneck_and_driver in new_drivers.iter() {
-        let driver_str: &String = &bottleneck_and_driver.driver_str;
-        info!("{}", driver_str);
-        info!("================");
-    }
+    // info!("new drivers:");
+    // for bottleneck_and_driver in new_drivers.iter() {
+    //     let driver_str: &String = &bottleneck_and_driver.driver_str;
+    //     info!("{}", driver_str);
+    //     info!("================");
+    // }
 
     let new_driver_programs: Vec<Program> = new_drivers
         .iter()
         .map(|bottleneck_and_driver| {
+            info!("{}", bottleneck_and_driver.driver_str);
+            info!("================");
             let mut program = Program::new(&bottleneck_and_driver.driver_str);
+            info!("{}", program.serialize());
+            info!("================");
             program.id = deopt.inc_seed_id();
             program
         })

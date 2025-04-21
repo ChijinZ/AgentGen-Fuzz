@@ -282,6 +282,15 @@ impl Executor {
                     start_time.elapsed(),
                     res[0].is_none()
                 );
+                if let Some(err) = &res[0] {
+                    match err {
+                        ProgramError::Syntax(e) => {
+                            info!("syntax error");
+                            info!("{}", e);
+                        }
+                        _ => {}
+                    }
+                };
                 res
             })
             .collect();
