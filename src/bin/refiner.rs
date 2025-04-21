@@ -255,6 +255,8 @@ fn main() -> Result<()> {
     let executor: Executor = Executor::new(&deopt)?;
     let mut observer: Observer = Observer::new(&deopt);
     // let llm_handler: Box<dyn request::Handler> = Box::<request::openai::OpenAIHanler>::default();
+    let current_cov = observer.dump_global_states();
+    info!("initial coverage: {:?}", current_cov);
 
     let introspector: OSSFuzzIntrospector = OSSFuzzIntrospector::new(
         target_library.clone(),
