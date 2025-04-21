@@ -400,7 +400,7 @@ Here is the branch condition that we want to bypass:
 {branch_condition}
 ----------------------
 
-Please answer me if the function ``{bottleneck_function_signature}`` is easy to cover by modifying the driver. Answer me with true only if you are confident. The driver should use the APIs in the list, and should not use internal functions of the project.
+Please answer me if the function ``{bottleneck_function_signature}`` is easy to cover by modifying the driver. Answer me with true only if you are confident. The driver should use the exported APIs in the list I provided, and should not use internal functions of the project.
 Please note that the answer should be a JSON format, including the true or false answer, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"is_easy\": true,\"thought\": \"The function is easy to cover because ...\"} or {\"is_easy\": false,\"thought\": \"The function is not easy to cover because ...\"}. Please do not add any other information in the response. 
 ";
@@ -433,7 +433,7 @@ Please help me to generate a fuzz driver that can definitely cover this function
 7. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
 8. Release all allocated resources before return.
 9. Do not use any namespace in the fuzz driver.
-10. The driver should use the APIs in the list, and should not use internal functions of the project.
+10. The driver should use the exported APIs in the list I provided, and should not use internal functions of the project.
 11. some thoughts that may help you to generate the driver:
 ----------------------
 {thoughts}
