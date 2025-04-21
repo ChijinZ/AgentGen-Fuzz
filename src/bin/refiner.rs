@@ -36,7 +36,7 @@ use prompt_fuzz::{execution, program, request};
 use rayon::prelude::*;
 use regex::Regex;
 
-fn extract_drivers_from_dir(dir_path: &Path) -> Result<Vec<Program>> {
+fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Program>> {
     let func_gadgets: &Vec<FuncGadget> = program::gadget::get_func_gadgets();
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -135,8 +135,8 @@ fn extract_drivers_from_dir(dir_path: &Path) -> Result<Vec<Program>> {
 
     for (_index, program) in programs.iter_mut().enumerate() {
         program.set_quality(Quality::default());
-        // program.id = deopt.inc_seed_id();
-        program.id = _index;
+        program.id = deopt.inc_seed_id();
+        // program.id = _index;
     }
 
     Ok(programs)
@@ -266,7 +266,7 @@ fn main() -> Result<()> {
     );
 
     if !instrumention_monitor.get_monitor_file_path().exists() {
-        let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path)?;
+        let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
         info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
 
         // compile and run each driver to make sure they are correct, and collect their coverage
@@ -372,10 +372,18 @@ fn main() -> Result<()> {
         new_drivers
     };
 
+    info!("new drivers:");
+    for bottleneck_and_driver in new_drivers.iter() {
+        let driver_str: &String = &bottleneck_and_driver.driver_str;
+        info!("{:?}", driver_str);
+        info!("================");
+    }
+
     let new_driver_programs: Vec<Program> = new_drivers
         .iter()
         .map(|bottleneck_and_driver| {
-            let program = Program::new(&bottleneck_and_driver.driver_str);
+            let mut program = Program::new(&bottleneck_and_driver.driver_str);
+            program.id = deopt.inc_seed_id();
             program
         })
         .collect();
