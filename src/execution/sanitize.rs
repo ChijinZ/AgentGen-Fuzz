@@ -9,7 +9,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
-use log::info;
+use log::{debug, info};
 use rayon::prelude::*;
 use std::{
     path::{Path, PathBuf},
@@ -285,10 +285,29 @@ impl Executor {
                 if let Some(err) = &res[0] {
                     match err {
                         ProgramError::Syntax(e) => {
-                            info!("syntax error");
-                            info!("{}", e);
+                            debug!("syntax error");
+                            debug!("{}", e);
                         }
-                        _ => {}
+                        ProgramError::Link(e) => {
+                            debug!("link error");
+                            debug!("{}", e);
+                        }
+                        ProgramError::Execute(e) => {
+                            debug!("execute error");
+                            debug!("{}", e);
+                        }
+                        ProgramError::Fuzzer(e) => {
+                            debug!("fuzzer error");
+                            debug!("{}", e);
+                        }
+                        ProgramError::Coverage(e) => {
+                            debug!("coverage error");
+                            debug!("{}", e);
+                        }
+                        ProgramError::Hang(e) => {
+                            debug!("hang error");
+                            debug!("{}", e);
+                        }
                     }
                 };
                 res
