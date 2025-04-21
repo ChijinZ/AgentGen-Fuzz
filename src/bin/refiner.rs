@@ -375,7 +375,7 @@ fn main() -> Result<()> {
     info!("new drivers:");
     for bottleneck_and_driver in new_drivers.iter() {
         let driver_str: &String = &bottleneck_and_driver.driver_str;
-        info!("{:?}", driver_str);
+        info!("{}", driver_str);
         info!("================");
     }
 
