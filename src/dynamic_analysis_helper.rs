@@ -95,9 +95,9 @@ pub fn generate_driver_for_bottleneck(
         .read_to_string(&mut original_driver_content)
         .unwrap();
 
-    let (original_driver_content, removed_lines) =
+    let (original_driver_content, _removed_lines) =
         clean_comments_from_string(&original_driver_content);
-    debug!("removed lines: {}", removed_lines);
+    // debug!("removed lines: {}", removed_lines);
 
     let caller = static_info
         .funcs
@@ -391,8 +391,8 @@ fn is_easy_to_cover_via_llm(
     // remove the line start with "//<Quality>"
     // let re = Regex::new(r"//<Quality>.*").unwrap();
     // driver_content = re.replace_all(&driver_content, "").to_string();
-    let (driver_content, removed_lines) = clean_comments_from_string(&driver_content);
-    debug!("removed lines: {}", removed_lines);
+    let (driver_content, _removed_lines) = clean_comments_from_string(&driver_content);
+    // debug!("removed lines: {}", removed_lines);
 
     let caller = static_info
         .funcs
