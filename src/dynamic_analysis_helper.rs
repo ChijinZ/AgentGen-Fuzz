@@ -170,8 +170,9 @@ pub fn generate_driver_for_bottleneck(
 
     let _ = writeln!(
         prompt_record_file,
-        "[{}]generating driver request:\n{}",
+        "[{}]generating driver request:\n{}\n=====\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        req.messages[0].content,
         req.messages[1].content
     )
     .map_err(|e| {
