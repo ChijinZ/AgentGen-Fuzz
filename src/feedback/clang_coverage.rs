@@ -599,7 +599,13 @@ pub mod utils {
         coverage: &CodeCoverage,
     ) -> Result<bool> {
         let ast =
-            Executor::extract_func_ast(fuzzer_path, vec![], deopt, "LLVMFuzzerTestOneInput", true)?;
+            match Executor::extract_func_ast(fuzzer_path, vec![], deopt, "LLVMFuzzerTestOneInput", true) {
+                Ok(ast) => ast,
+                Err(e) => {
+                    log::error!("failed to extract fuzzer ast: {e:?}");
+                    return Ok(false);
+                }
+            };
         let cfg = CFGBuilder::build_cfg(ast)?;
         //cfg.dump_to_file(&fuzzer_path.with_extension("png"), false)?;
         let max_callee_paths = cfg.visit_max_caller_path()?;

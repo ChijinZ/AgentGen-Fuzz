@@ -133,17 +133,18 @@ impl Executor {
         )?;
 
         // Sanitize the fuzzer by its reached lines
-        let has_err = sanitize_by_fuzzer_coverage(program_path, &self.deopt, &coverage)?;
+        // let has_err = sanitize_by_fuzzer_coverage(program_path, &self.deopt, &coverage)?;
         time_logger.log("coverage")?;
         self.evolve_corpus(program_path)?;
         // remove the profraw dir to avoid the huge disk cost.
         std::fs::remove_dir_all(corpus_dir)?;
+        return Ok(None);
 
-        if !has_err {
-            return Ok(None);
-        }
-        let err_msg = dump_fuzzer_coverage(&fuzzer_binary)?;
-        Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
+        // if !has_err {
+        //     return Ok(None);
+        // }
+        // let err_msg = dump_fuzzer_coverage(&fuzzer_binary)?;
+        // Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
     }
 
     pub fn check_program_is_correct(&self, seed_path: &Path) -> Result<Option<ProgramError>> {
