@@ -339,6 +339,10 @@ fn load_deopt_monitor_observer(
     );
 }
 
+fn is_valid_json(s: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(s).is_ok()
+}
+
 fn main() -> Result<()> {
     config::init_openai_env();
     config::parse_config()?;
@@ -480,7 +484,7 @@ fn main() -> Result<()> {
                     break;
                 } else {
                     let program_error: ProgramError = check_res.err().unwrap();
-                    let mut err_msg_str: String = match program_error {
+                    let err_msg_str_all: String = match program_error {
                         ProgramError::Syntax(err) => err,
                         ProgramError::Link(err) => err,
                         ProgramError::Hang(err) => err,
@@ -489,16 +493,24 @@ fn main() -> Result<()> {
                         ProgramError::Coverage(err) => err,
                     };
                     // get the final line of the error message
-                    err_msg_str = err_msg_str
+                    let err_msg_str: String = err_msg_str_all
                         .lines()
                         .last()
-                        .unwrap_or(&err_msg_str)
+                        .unwrap_or("")
                         .to_string();
                     debug!("error message: {}", err_msg_str);
-                    let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
-                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
-                    last_err_program = Some(err_program);
-                    last_err_msg = Some(err_msg_str);
+                    // check if err_msg_str is a json
+                    if is_valid_json(&err_msg_str) {
+                        let err_program_path: PathBuf =
+                            deopt.get_work_seed_by_id(program.id).unwrap();
+                        let err_program: String =
+                            std::fs::read_to_string(&err_program_path).unwrap();
+                        last_err_program = Some(err_program);
+                        last_err_msg = Some(err_msg_str);
+                    } else {
+                        error!("error message is not a json. full string:\n{}", err_msg_str_all);
+                        break;
+                    }
                 }
             }
 
