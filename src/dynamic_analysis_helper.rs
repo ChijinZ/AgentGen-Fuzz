@@ -45,7 +45,7 @@ pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
 
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
 
-pub const MAX_REFINE_ITERATION: u64 = 30;
+pub const MAX_REFINE_ITERATION: u64 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
