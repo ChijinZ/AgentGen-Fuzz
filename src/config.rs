@@ -438,7 +438,8 @@ Please help me to generate a fuzz driver that can definitely cover this function
 ----------------------
 {thoughts}
 ----------------------
-12. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
+12. The generated driver should be as different as possible from the reference driver.
+13. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
 ";
 
