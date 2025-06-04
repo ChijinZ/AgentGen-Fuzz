@@ -1,5 +1,6 @@
 /target
 /output
+/output_*
 /src/extern/__pycache__
 .vscode
 /data/pch
