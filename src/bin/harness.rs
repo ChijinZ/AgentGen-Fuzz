@@ -1,4 +1,5 @@
 use eyre::Result;
+use log::info;
 use prompt_fuzz::execution::{max_cpu_count, Compile};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -51,6 +52,10 @@ enum Commands {
         /// the count of cpu cores you could use
         #[arg(short, default_value = "10")]
         cpu_cores: usize,
+        seed_dir: Option<PathBuf>,
+    },
+    FuseFuzzer2 {
+        /// default is "output/$Library/seeds"
         seed_dir: Option<PathBuf>,
     },
     /// Run a synthesized fuzzer in the fuzz dir.
@@ -398,6 +403,48 @@ fn main() -> ExitCode {
             seed_dir,
         } => {
             fuse_fuzzer(project, seed_dir, *n_fuzzer, *cpu_cores, *use_cons).unwrap();
+        }
+        Commands::FuseFuzzer2 { seed_dir } => {
+            let deopt = Deopt::new(project).unwrap();
+
+            let test_dir: PathBuf = if let Some(seed_dir) = seed_dir {
+                seed_dir.clone()
+            } else {
+                deopt.get_library_seed_dir().unwrap()
+            };
+            let programs = crate::deopt::utils::read_sort_dir(&test_dir).unwrap();
+            info!(
+                "there are {} programs from {}",
+                programs.len(),
+                test_dir.display()
+            );
+            let batch_size = programs.len();
+
+            let lib_fuzzer = LibFuzzer::new(programs, batch_size, 1, deopt, true);
+            // info!("begin to transform fuzzer");
+            // lib_fuzzer.transform().unwrap();
+            // info!("transform fuzzer done");
+            // info!("begin to synthesize fuzzer");
+            // lib_fuzzer.synthesis().unwrap();
+            // info!("synthesize fuzzer done");
+
+            // mkdir corpus for each dir
+            for dir in
+                std::fs::read_dir(lib_fuzzer.deopt.get_library_fuzzer_dir(true).unwrap()).unwrap()
+            {
+                let fuzzer_dir = dir.unwrap().path();
+                if fuzzer_dir.is_dir() {
+                    let corpus_path: PathBuf =
+                        [fuzzer_dir.clone(), "corpus".into()].iter().collect();
+                    if !corpus_path.exists() {
+                        std::fs::create_dir(&corpus_path).unwrap();
+                    }
+                }
+            }
+
+            info!("begin to fuse fuzzer");
+            lib_fuzzer.compile().unwrap();
+            info!("fuse fuzzer done");
         }
         Commands::Minimize => {
             let deopt = Deopt::new(project).unwrap();
