@@ -8,6 +8,7 @@ use crate::{
 };
 use ctype::*;
 use eyre::{Context, Result};
+use log::info;
 use once_cell::sync::OnceCell;
 use regex::Regex;
 use std::collections::HashMap;
@@ -22,6 +23,14 @@ pub struct FuncGadget {
     alias_arg_types: Vec<String>,
     ret_type: String,
     alias_ret_type: String,
+}
+
+pub fn get_func_gadget_with_llm() -> &'static Vec<FuncGadget> {
+    static LLM_GENERATED_GADGETS: OnceCell<Vec<FuncGadget>> = OnceCell::new();
+    LLM_GENERATED_GADGETS.get_or_init(|| {
+        info!("Parsing function gadgets from LLM...");
+        unimplemented!()
+    })
 }
 
 pub fn get_func_gadgets() -> &'static Vec<FuncGadget> {

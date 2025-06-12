@@ -1,12 +1,11 @@
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::CString,
     hash::{Hash, Hasher},
-    io,
-    io::{BufRead, Read},
+    io::{self, BufRead, Read},
     path::PathBuf,
-    process::exit,
+    // process::exit,
     sync::Mutex,
     time::Duration,
 };
@@ -15,7 +14,7 @@ use async_openai::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, CreateChatCompletionRequest,
     Role,
 };
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
 use strsim::normalized_levenshtein;
@@ -503,6 +502,53 @@ fn is_easy_to_cover_via_llm(
     return (easy_or_not.is_easy, easy_or_not.thought);
 }
 
+fn get_distance_from_main_entry(
+    target_func_index: usize,
+    static_info: &StaticInfoFromInstrumentation,
+    dynamic_info: &DynamicInfoForAnalysis,
+) -> u64 {
+    // Ensure the function is covered in the dynamic info
+    assert!(dynamic_info.is_function_covered(target_func_index));
+
+    // Find the entry function index
+    let entry_function_index: usize = static_info
+        .funcs
+        .iter()
+        .position(|f| f.name == "LLVMFuzzerTestOneInput")
+        .expect("LLVMFuzzerTestOneInput not found");
+
+    // Use BFS to find the shortest **covered** path from the entry function to the given function
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((entry_function_index, 0)); // (current function index, distance)
+
+    while let Some((current_func_index, distance)) = queue.pop_front() {
+        if current_func_index == target_func_index {
+            return distance;
+        }
+
+        if visited.contains(&current_func_index) {
+            continue;
+        }
+        visited.insert(current_func_index);
+
+        let callees = static_info.get_callees_ids(current_func_index);
+        for callee in callees {
+            if dynamic_info.is_function_covered(callee) {
+                queue.push_back((callee, distance + 1));
+            }
+        }
+    }
+
+    // perhaps the actual dynamic path contains some indirect calls that are not captured in
+    // the static call graph. we just print a warning and return a large distance.
+    warn!(
+        "No explicit path found from entry function to target function {}. Returning a large distance.",
+        target_func_index
+    );
+    return u64::MAX;
+}
+
 /// get potential lines that can be newly covered if the function is covered.
 /// Its basic idea is to traverse the call graph and recursively find all the uncovered
 /// functions that may be called by this function. We sum up the lines of these functions.
@@ -707,16 +753,20 @@ pub fn find_bottleneck_functions(
             );
             let bottleneck_func: InstrumentedFunction =
                 static_info.funcs.get(current_func_index).unwrap().clone();
-            // the socre is the lines of code in this bottleneck function
+            // the lines of code in this bottleneck function
             let line_of_code: u64 =
                 get_potential_lines_to_newly_cover(&bottleneck_func, &static_info, &dynamic_info);
 
             // randomly select one driver from the feasible driver and api set
-            let mut rng = rand::thread_rng();
+            let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
             let (relevant_driver_id, relevant_api_id) = *most_feasible_driver_and_api_set
                 .iter()
                 .choose(&mut rng)
                 .unwrap();
+
+            // find the distance from the main entry (LLVMFuzzerTestOneInput) to the caller
+            let distance_from_main_entry: u64 =
+                get_distance_from_main_entry(*caller, &static_info, &dynamic_info);
 
             let bottleneck: BottleneckFunction = BottleneckFunction {
                 function: bottleneck_func,
@@ -727,6 +777,7 @@ pub fn find_bottleneck_functions(
                 number_of_uncover_jumps_along_the_path: least_uncvoered_jump_count,
                 number_of_lines_this_func_will_increase: line_of_code,
                 thought_of_cover_it: None,
+                distance_to_main_entry: distance_from_main_entry,
             };
             result.push(bottleneck);
         }
@@ -2090,14 +2141,20 @@ pub struct BottleneckFunction {
     pub number_of_uncover_jumps_along_the_path: u64,
     pub number_of_lines_this_func_will_increase: u64,
     pub thought_of_cover_it: Option<String>,
+    pub distance_to_main_entry: u64,
 }
 
+/// we should first cmp by the distance_to_main_entry,
+/// then by number_of_uncover_jumps_along_the_path,
+/// and then by number_of_lines_this_func_contains.
 impl Ord for BottleneckFunction {
     fn cmp(&self, other: &Self) -> Ordering {
-        // we should first cmp by number_of_uncover_jumps_along_the_path,
-        // and then by number_of_lines_this_func_contains
-        self.number_of_uncover_jumps_along_the_path
-            .cmp(&other.number_of_uncover_jumps_along_the_path)
+        self.distance_to_main_entry
+            .cmp(&other.distance_to_main_entry)
+            .then_with(|| {
+                self.number_of_uncover_jumps_along_the_path
+                    .cmp(&other.number_of_uncover_jumps_along_the_path)
+            })
             .then_with(|| {
                 self.number_of_lines_this_func_will_increase
                     .cmp(&other.number_of_lines_this_func_will_increase)
@@ -2105,17 +2162,11 @@ impl Ord for BottleneckFunction {
     }
 }
 
+/// we should first cmp by the distance_to_main_entry,
+/// then by number_of_uncover_jumps_along_the_path,
+/// and then by number_of_lines_this_func_contains.
 impl PartialOrd for BottleneckFunction {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        // we should first cmp by number_of_uncover_jumps_along_the_path,
-        // and then by number_of_lines_this_func_contains
-        Some(
-            self.number_of_uncover_jumps_along_the_path
-                .cmp(&other.number_of_uncover_jumps_along_the_path)
-                .then_with(|| {
-                    self.number_of_lines_this_func_will_increase
-                        .cmp(&other.number_of_lines_this_func_will_increase)
-                }),
-        )
+        Some(self.cmp(other))
     }
 }

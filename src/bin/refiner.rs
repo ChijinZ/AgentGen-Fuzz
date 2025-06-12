@@ -1,5 +1,5 @@
 use std::collections::binary_heap::BinaryHeap;
-use std::collections::HashMap;
+// use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::vec;
@@ -16,27 +16,26 @@ use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, get_bottleneck_file_path,
     get_llm_record_file_path, get_new_driver_vec_file_path, load_bottleneck_functions,
     load_driver_vec, save_bottleneck_functions, save_driver_vec, BottleneckAndDriver,
-    BottleneckFunction, DriverFromLLM, FuzzIntrospectorFunction, InstrumentedFunction,
-    MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION,
-    USEFUL_BOTTLENECK_THRESHOLD,
+    BottleneckFunction, DriverFromLLM, MyInstrumentationMonitor, OSSFuzzIntrospector,
+    BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION, USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::execution::logger::ProgramError;
-use prompt_fuzz::program::gadget::{func_gadget, FuncGadget};
-use prompt_fuzz::program::serde::Serialize;
+use prompt_fuzz::program::gadget::FuncGadget;
+// use prompt_fuzz::program::serde::Serialize;
 use prompt_fuzz::program::Quality;
 use prompt_fuzz::{
     config::{self, get_library_name},
     deopt::Deopt,
     execution::{logger::init_gtl, Executor},
     feedback::{
-        clang_coverage::{CodeCoverage, CovFunction},
+        // clang_coverage::{CodeCoverage, CovFunction},
         observer::Observer,
     },
     init_logger,
     program::Program,
 };
-use prompt_fuzz::{execution, program, request};
-use rayon::prelude::*;
+use prompt_fuzz::{program, request};
+// use rayon::prelude::*;
 use regex::Regex;
 
 fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Program>> {
@@ -188,6 +187,7 @@ fn check_and_save_for_program(
 
 /// update the driver quality and put it into the seed queue.
 /// update the observer with the new coverage.
+#[allow(unused)]
 fn update_observer_and_queue_and_its_quality(
     driver: &mut Program,
     deopt: &mut Deopt,
@@ -493,11 +493,8 @@ fn main() -> Result<()> {
                         ProgramError::Coverage(err) => err,
                     };
                     // get the final line of the error message
-                    let err_msg_str: String = err_msg_str_all
-                        .lines()
-                        .last()
-                        .unwrap_or("")
-                        .to_string();
+                    let err_msg_str: String =
+                        err_msg_str_all.lines().last().unwrap_or("").to_string();
                     debug!("error message: {}", err_msg_str);
                     // check if err_msg_str is a json
                     if is_valid_json(&err_msg_str) {
@@ -508,7 +505,10 @@ fn main() -> Result<()> {
                         last_err_program = Some(err_program);
                         last_err_msg = Some(err_msg_str);
                     } else {
-                        error!("error message is not a json. full string:\n{}", err_msg_str_all);
+                        error!(
+                            "error message is not a json. full string:\n{}",
+                            err_msg_str_all
+                        );
                         break;
                     }
                 }
