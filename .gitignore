@@ -26,5 +26,6 @@
 .keypool
 /benchmark/
 .history
+.venv
 
 /drivers_to_be_refined
