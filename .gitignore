@@ -27,5 +27,6 @@
 /benchmark/
 .history
 .venv
+venv
 
 /drivers_to_be_refined
