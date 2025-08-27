@@ -4,6 +4,7 @@ use std::{
     ffi::CString,
     hash::{Hash, Hasher},
     io::{self, BufRead, Read},
+    fmt,
     path::PathBuf,
     // process::exit,
     sync::Mutex,
@@ -30,6 +31,7 @@ use crate::{
 // use memmap::{Mmap, MmapOptions};
 use rand::{random, seq::IteratorRandom};
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 // they are the constants from instrumentations, should be
 // consistent with the instrumentation code.
@@ -58,11 +60,47 @@ pub struct DriverFromLLM {
     pub thought: String,
 }
 
+#[derive(Debug)]
+pub enum RefineError {
+    Io(io::Error),
+    OpenAI(String),
+    Serde(String),
+    Runtime(String),
+}
+
+impl fmt::Display for RefineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RefineError::Io(e) => write!(f, "IO error: {}", e),
+            RefineError::OpenAI(e) => write!(f, "OpenAI error: {}", e),
+            RefineError::Serde(e) => write!(f, "Serde error: {}", e),
+            RefineError::Runtime(e) => write!(f, "Runtime error: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for RefineError {}
+
+impl From<io::Error> for RefineError {
+    fn from(e: io::Error) -> Self { RefineError::Io(e) }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckAndDriver {
     pub bottleneck_function: BottleneckFunction,
     pub driver_id: usize,
     pub thought: String,
+}
+
+static GLOBAL_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn get_shared_runtime() -> &'static tokio::runtime::Runtime {
+    GLOBAL_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|_| panic!("Unable to build the shared openai runtime."))
+    })
 }
 
 pub fn generate_driver_for_bottleneck(
@@ -72,7 +110,7 @@ pub fn generate_driver_for_bottleneck(
     prompt_record_file: &mut std::fs::File,
     last_error_msg: &Option<String>,
     last_error_program: &Option<String>,
-) -> Option<DriverFromLLM> {
+) -> Result<DriverFromLLM, RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
@@ -86,8 +124,13 @@ pub fn generate_driver_for_bottleneck(
     }
 
     // open driver file and get the driver content
-    let driver_file = std::fs::File::open(&driver_path)
-        .expect(&format!("failed to open driver file: {:?}", &driver_path));
+    let driver_file = std::fs::File::open(&driver_path).map_err(|e| {
+        error!(
+            "failed to open driver file: {:?}, err: {:?}",
+            &driver_path, e
+        );
+        e
+    })?;
     let mut driver_reader = std::io::BufReader::new(driver_file);
     let mut original_driver_content: String = String::new();
     driver_reader
@@ -177,8 +220,11 @@ pub fn generate_driver_for_bottleneck(
         .build()
         .unwrap();
 
-    let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None).unwrap();
+    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
+        vec![system_msg, user_msg],
+        None,
+    )
+    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -194,13 +240,10 @@ pub fn generate_driver_for_bottleneck(
         )
     });
 
-    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+    let rt = get_shared_runtime();
     let llm_result = rt
         .block_on(request::openai::get_chat_response(req))
-        .unwrap();
+        .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: &String = &llm_result.choices[0].message.content;
 
     let _ = writeln!(
@@ -216,16 +259,10 @@ pub fn generate_driver_for_bottleneck(
         )
     });
 
-    if let Ok(driver_from_llm) = serde_json::from_str::<DriverFromLLM>(response) {
-        let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
-        return Some(DriverFromLLM {
-            driver: raw_code,
-            thought: driver_from_llm.thought,
-        });
-    } else {
-        error!("failed to parse the response: {}", response);
-        return None;
-    }
+    let driver_from_llm = serde_json::from_str::<DriverFromLLM>(response)
+        .map_err(|e| RefineError::Serde(format!("parse driver_from_llm failed: {:?}, raw: {}", e, response)))?;
+    let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
+    Ok(DriverFromLLM { driver: raw_code, thought: driver_from_llm.thought })
 }
 
 pub fn save_bottleneck_functions(
@@ -275,6 +312,56 @@ pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
 pub fn get_llm_record_file_path(misc_dir_path: &PathBuf) -> PathBuf {
     let file_path = misc_dir_path.join("llm_record.txt");
     return file_path;
+}
+
+// A small helper to unify reading/writing intermediate files under the misc directory.
+#[derive(Clone, Debug)]
+pub struct MiscStorage {
+    pub base: PathBuf,
+}
+
+impl MiscStorage {
+    pub fn new(base: PathBuf) -> Self {
+        Self { base }
+    }
+
+    pub fn bottleneck_path(&self) -> PathBuf {
+        get_bottleneck_file_path(&self.base)
+    }
+
+    pub fn driver_vec_path(&self) -> PathBuf {
+        get_new_driver_vec_file_path(&self.base)
+    }
+
+    pub fn llm_record_path(&self) -> PathBuf {
+        get_llm_record_file_path(&self.base)
+    }
+
+    pub fn open_llm_record_append(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.llm_record_path())
+    }
+
+    pub fn save_bottleneck_functions(
+        &self,
+        bottleneck_functions: &BinaryHeap<BottleneckFunction>,
+    ) {
+        save_bottleneck_functions(bottleneck_functions, &self.base)
+    }
+
+    pub fn load_bottleneck_functions(&self) -> BinaryHeap<BottleneckFunction> {
+        load_bottleneck_functions(&self.base)
+    }
+
+    pub fn save_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
+        save_driver_vec(driver_vec, &self.base)
+    }
+
+    pub fn load_driver_vec(&self) -> Vec<BottleneckAndDriver> {
+        load_driver_vec(&self.base)
+    }
 }
 
 pub fn get_code_between_lines(file_path: &str, start_line: u64, end_line: u64) -> String {
@@ -368,7 +455,7 @@ fn is_easy_to_cover_via_llm(
     static_info: &StaticInfoFromInstrumentation,
     monitor: &MyInstrumentationMonitor,
     prompt_record_file: &mut std::fs::File,
-) -> (bool, String) {
+) -> Result<(bool, String), RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
@@ -382,8 +469,13 @@ fn is_easy_to_cover_via_llm(
     }
 
     // open driver file and get the driver content
-    let driver_file = std::fs::File::open(&driver_path)
-        .expect(&format!("failed to open driver file: {:?}", &driver_path));
+    let driver_file = std::fs::File::open(&driver_path).map_err(|e| {
+        error!(
+            "failed to open driver file for easy_check: {:?}, err: {:?}",
+            &driver_path, e
+        );
+        e
+    })?;
     let mut driver_reader = std::io::BufReader::new(driver_file);
     let mut driver_content: String = String::new();
     driver_reader.read_to_string(&mut driver_content).unwrap();
@@ -459,8 +551,11 @@ fn is_easy_to_cover_via_llm(
         .build()
         .unwrap();
 
-    let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None).unwrap();
+    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
+        vec![system_msg, user_msg],
+        None,
+    )
+    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -475,13 +570,10 @@ fn is_easy_to_cover_via_llm(
         )
     });
 
-    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+    let rt = get_shared_runtime();
     let llm_result = rt
         .block_on(request::openai::get_chat_response(req))
-        .unwrap();
+        .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: &String = &llm_result.choices[0].message.content;
 
     let _ = writeln!(
@@ -498,8 +590,8 @@ fn is_easy_to_cover_via_llm(
     });
 
     let easy_or_not: EasyOrNotFromLLM = serde_json::from_str(response)
-        .expect(&format!("fail to deserialize the response: {}", response));
-    return (easy_or_not.is_easy, easy_or_not.thought);
+        .map_err(|e| RefineError::Serde(format!("fail to deserialize easy-or-not: {:?}, raw: {}", e, response)))?;
+    Ok((easy_or_not.is_easy, easy_or_not.thought))
 }
 
 fn get_distance_from_main_entry(
@@ -759,10 +851,12 @@ pub fn find_bottleneck_functions(
 
             // randomly select one driver from the feasible driver and api set
             let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
-            let (relevant_driver_id, relevant_api_id) = *most_feasible_driver_and_api_set
+            let Some(&(relevant_driver_id, relevant_api_id)) = most_feasible_driver_and_api_set
                 .iter()
-                .choose(&mut rng)
-                .unwrap();
+                .choose(&mut rng) else {
+                trace!("feasible set empty for caller {} -> callee {}", caller, current_func_index);
+                continue;
+            };
 
             // find the distance from the main entry (LLVMFuzzerTestOneInput) to the caller
             let distance_from_main_entry: u64 =
@@ -787,8 +881,18 @@ pub fn find_bottleneck_functions(
 
     while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
         let mut bottleneck: BottleneckFunction = result.pop().unwrap();
-        let (is_easy, thought) =
-            is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
+        let easy_check = is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
+        let (is_easy, thought) = match easy_check {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "LLM easy-check failed for func {}: {}",
+                    bottleneck.function.signature,
+                    e
+                );
+                continue;
+            }
+        };
         if !is_easy {
             continue;
         }

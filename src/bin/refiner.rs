@@ -1,6 +1,6 @@
-use std::collections::binary_heap::BinaryHeap;
+use std::collections::BinaryHeap;
 // use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::vec;
 
@@ -9,15 +9,14 @@ use async_openai::types::{
     Role,
 };
 use eyre::Result;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
-    find_bottleneck_functions, generate_driver_for_bottleneck, get_bottleneck_file_path,
-    get_llm_record_file_path, get_new_driver_vec_file_path, load_bottleneck_functions,
-    load_driver_vec, save_bottleneck_functions, save_driver_vec, BottleneckAndDriver,
-    BottleneckFunction, DriverFromLLM, MyInstrumentationMonitor, OSSFuzzIntrospector,
-    BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION, USEFUL_BOTTLENECK_THRESHOLD,
+    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
+    BottleneckFunction, DriverFromLLM, MiscStorage, MyInstrumentationMonitor,
+    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION,
+    USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::FuncGadget;
@@ -37,6 +36,90 @@ use prompt_fuzz::{
 use prompt_fuzz::{program, request};
 // use rayon::prelude::*;
 use regex::Regex;
+
+fn refine_bottlenecks(
+    bottleneck_prior_queue: &mut BinaryHeap<BottleneckFunction>,
+    deopt: &mut Deopt,
+    instrumention_monitor: &MyInstrumentationMonitor,
+    executor: &Executor,
+    llm_record_file: &mut File,
+) -> Vec<BottleneckAndDriver> {
+    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+    while !bottleneck_prior_queue.is_empty() {
+        let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
+        let static_info = instrumention_monitor.static_info.lock().unwrap();
+
+        let mut last_err_msg: Option<String> = None;
+        let mut last_err_program: Option<String> = None;
+        let mut refine_iteration = 0;
+        let start_time = std::time::Instant::now();
+        while refine_iteration < MAX_REFINE_ITERATION {
+            refine_iteration += 1;
+            let driver_from_llm_result = generate_driver_for_bottleneck(
+                &bottleneck,
+                &static_info,
+                &instrumention_monitor,
+                llm_record_file,
+                &last_err_msg,
+                &last_err_program,
+            );
+            let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        "driver generation failed for func {}: {}",
+                        bottleneck.function.signature,
+                        e
+                    );
+                    continue;
+                }
+            };
+            let mut program: Program = Program::new(&driver_from_llm.driver);
+            program.id = deopt.inc_seed_id();
+            let check_res: std::result::Result<(), ProgramError> =
+                check_and_save_for_program(&program, deopt, executor);
+            if check_res.is_ok() {
+                new_drivers.push(BottleneckAndDriver {
+                    bottleneck_function: bottleneck.clone(),
+                    driver_id: program.id,
+                    thought: driver_from_llm.thought,
+                });
+                break;
+            } else {
+                let program_error: ProgramError = check_res.err().unwrap();
+                let err_msg_str_all: String = match program_error {
+                    ProgramError::Syntax(err) => err,
+                    ProgramError::Link(err) => err,
+                    ProgramError::Hang(err) => err,
+                    ProgramError::Fuzzer(err) => err,
+                    ProgramError::Execute(err) => err,
+                    ProgramError::Coverage(err) => err,
+                };
+                let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
+                debug!("error message: {}", err_msg_str);
+                if is_valid_json(&err_msg_str) {
+                    let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
+                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+                    last_err_program = Some(err_program);
+                    last_err_msg = Some(err_msg_str);
+                } else {
+                    error!(
+                        "error message is not a json. full string:\n{}",
+                        err_msg_str_all
+                    );
+                    break;
+                }
+            }
+        }
+
+        info!(
+            "refine iteration: {}, elapsed time: {:?}",
+            refine_iteration,
+            start_time.elapsed()
+        );
+    }
+    new_drivers
+}
 
 fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Program>> {
     let func_gadgets: &Vec<FuncGadget> = program::gadget::get_func_gadgets();
@@ -405,19 +488,14 @@ fn main() -> Result<()> {
     }
 
     let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
-    let bottleneck_path: PathBuf = get_bottleneck_file_path(&misc_path);
-    let llm_record_file_path: PathBuf = get_llm_record_file_path(&misc_path);
-
-    let mut llm_record_file: File = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&llm_record_file_path)?;
+    let storage: MiscStorage = MiscStorage::new(misc_path.clone());
+    let bottleneck_path: PathBuf = storage.bottleneck_path();
+    let mut llm_record_file: File = storage.open_llm_record_append()?;
 
     // find the uncovered *bottleneck functions* that can largely increase
     // coverage while likely covered by existing APIs
     let mut bottleneck_prior_queue: BinaryHeap<BottleneckFunction> = if bottleneck_path.exists() {
-        let bottleneck_prior_queue: BinaryHeap<BottleneckFunction> =
-            load_bottleneck_functions(&misc_path);
+        let bottleneck_prior_queue: BinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
         info!("load bottleneck functions from {:?}", bottleneck_path);
         bottleneck_prior_queue
     } else {
@@ -428,7 +506,7 @@ fn main() -> Result<()> {
             USEFUL_BOTTLENECK_THRESHOLD,
             &mut llm_record_file,
         );
-        save_bottleneck_functions(&bottleneck_prior_queue, &misc_path);
+        storage.save_bottleneck_functions(&bottleneck_prior_queue);
         info!("save bottleneck functions to {:?}", bottleneck_path);
         bottleneck_prior_queue
     };
@@ -441,90 +519,21 @@ fn main() -> Result<()> {
         "no bottleneck functions found"
     );
 
-    let new_driver_vec_path: PathBuf = get_new_driver_vec_file_path(&misc_path);
+    let new_driver_vec_path: PathBuf = storage.driver_vec_path();
 
     let new_drivers: Vec<BottleneckAndDriver> = if new_driver_vec_path.exists() {
-        let new_drivers: Vec<BottleneckAndDriver> = load_driver_vec(&misc_path);
+        let new_drivers: Vec<BottleneckAndDriver> = storage.load_driver_vec();
         info!("load new drivers from {:?}", new_driver_vec_path);
         new_drivers
     } else {
-        let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
-        while !bottleneck_prior_queue.is_empty() {
-            let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
-            let static_info = instrumention_monitor.static_info.lock().unwrap();
-
-            let mut last_err_msg: Option<String> = None;
-            let mut last_err_program: Option<String> = None;
-            let mut refine_iteration = 0;
-            let start_time = std::time::Instant::now();
-            while refine_iteration < MAX_REFINE_ITERATION {
-                refine_iteration += 1;
-                let driver_from_llm_option: Option<DriverFromLLM> = generate_driver_for_bottleneck(
-                    &bottleneck,
-                    &static_info,
-                    &instrumention_monitor,
-                    &mut llm_record_file,
-                    &last_err_msg,
-                    &last_err_program,
-                );
-                if driver_from_llm_option.is_none() {
-                    continue;
-                }
-                let driver_from_llm: DriverFromLLM = driver_from_llm_option.unwrap();
-                let mut program: Program = Program::new(&driver_from_llm.driver);
-                program.id = deopt.inc_seed_id();
-                let check_res: std::result::Result<(), ProgramError> =
-                    check_and_save_for_program(&program, &mut deopt, &executor);
-                if check_res.is_ok() {
-                    new_drivers.push(BottleneckAndDriver {
-                        bottleneck_function: bottleneck.clone(),
-                        driver_id: program.id,
-                        thought: driver_from_llm.thought,
-                    });
-                    break;
-                } else {
-                    let program_error: ProgramError = check_res.err().unwrap();
-                    let err_msg_str_all: String = match program_error {
-                        ProgramError::Syntax(err) => err,
-                        ProgramError::Link(err) => err,
-                        ProgramError::Hang(err) => err,
-                        ProgramError::Fuzzer(err) => err,
-                        ProgramError::Execute(err) => err,
-                        ProgramError::Coverage(err) => err,
-                    };
-                    // get the final line of the error message
-                    let err_msg_str: String =
-                        err_msg_str_all.lines().last().unwrap_or("").to_string();
-                    debug!("error message: {}", err_msg_str);
-                    // check if err_msg_str is a json
-                    if is_valid_json(&err_msg_str) {
-                        let err_program_path: PathBuf =
-                            deopt.get_work_seed_by_id(program.id).unwrap();
-                        let err_program: String =
-                            std::fs::read_to_string(&err_program_path).unwrap();
-                        last_err_program = Some(err_program);
-                        last_err_msg = Some(err_msg_str);
-                    } else {
-                        error!(
-                            "error message is not a json. full string:\n{}",
-                            err_msg_str_all
-                        );
-                        break;
-                    }
-                }
-            }
-
-            info!(
-                "refine iteration: {}, elapsed time: {:?}",
-                refine_iteration,
-                start_time.elapsed()
-            );
-
-            // if let Some(bottleneck_and_driver) = bottleneck_and_driver_option {
-            //     new_drivers.push(bottleneck_and_driver);
-            // }
-        }
-        save_driver_vec(&new_drivers, &misc_path);
+        let new_drivers: Vec<BottleneckAndDriver> = refine_bottlenecks(
+            &mut bottleneck_prior_queue,
+            &mut deopt,
+            &instrumention_monitor,
+            &executor,
+            &mut llm_record_file,
+        );
+        storage.save_driver_vec(&new_drivers);
         info!("save new drivers to {:?}", new_driver_vec_path);
         new_drivers
     };
