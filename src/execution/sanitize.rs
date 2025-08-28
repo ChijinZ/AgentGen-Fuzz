@@ -218,6 +218,7 @@ impl Executor {
             if i >= programs.len() {
                 break;
             }
+            let max_child_thread_spawn = 2usize;
             let program = programs.get(i).unwrap();
             let child = Command::new("cargo")
                 .env("RUST_BACKTRACE", "full")
@@ -231,6 +232,7 @@ impl Executor {
                 .arg(program)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                .env("RAYON_NUM_THREADS", max_child_thread_spawn.to_string())
                 .spawn()
                 .expect("failed to execute the concurrent transform process");
             childs.push(child);

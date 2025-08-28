@@ -3,7 +3,6 @@ use crate::ast::Clang;
 use crate::deopt::utils::get_file_dirname;
 use crate::deopt::{self, Deopt};
 use crate::execution::logger::ProgramError;
-use crate::execution::max_cpu_count;
 use crate::program::gadget::get_func_gadget;
 use crate::program::infer::dynamic_infer::find_testbed_corpora;
 use crate::program::transform::Transformer;
@@ -15,8 +14,8 @@ use std::collections::HashMap;
 /// LibFuzzer's integeration: tranformation, synthesis, execution and sanitizaiton
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use threadpool::ThreadPool;
 
+use rayon::prelude::*;
 use super::shim::{FuzzerShim, Integer};
 use super::Program;
 
@@ -375,17 +374,18 @@ impl LibFuzzer {
     fn minimize_fuzzers_corpus(&self) -> Result<()> {
         let seed_dir = self.deopt.get_library_seed_dir()?;
         let seeds = crate::deopt::utils::read_sort_dir(&seed_dir)?;
-        let pool = ThreadPool::new(max_cpu_count() / 2);
         let num_seeds = seeds.len();
-        for (i, seed) in seeds.iter().enumerate() {
-            let libfuzzer = self.clone();
-            let seed = seed.clone();
-            pool.execute(move || {
-                libfuzzer.minimize_fuzzer_corpus(&seed).unwrap();
-                log::debug!("minimize seed corpus: {i}/{num_seeds}");
-            })
-        }
-        pool.join();
+        seeds
+            .par_iter()
+            .enumerate()
+            .for_each(|(i, seed)| {
+                let libfuzzer = self.clone();
+                if let Err(e) = libfuzzer.minimize_fuzzer_corpus(seed) {
+                    log::error!("minimize seed corpus failed ({}): {}", i, e);
+                } else {
+                    log::debug!("minimize seed corpus: {}/{}", i + 1, num_seeds);
+                }
+            });
         Ok(())
     }
 

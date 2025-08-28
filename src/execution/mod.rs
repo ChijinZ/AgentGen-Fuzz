@@ -20,11 +20,6 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::ChildStderr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::channel,
-    Arc,
-};
 use std::{
     ffi::OsStr,
     fmt::Debug,
@@ -34,8 +29,12 @@ use std::{
     time::Duration,
 };
 use sysinfo::System;
-use threadpool::ThreadPool;
 use wait_timeout::ChildExt;
+use rayon::ThreadPoolBuilder;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 #[derive(Debug, Clone, clap::ValueEnum)]
 pub enum Compile {
@@ -286,50 +285,35 @@ impl Executor {
     }
 
     pub fn execute_pool(&self, binary: &Path, corpus: &Path) -> Option<ProgramError> {
-        let chunk_num: usize = 20;
-
         let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus).unwrap();
-
-        let (tx, rx) = channel();
-        for corpus_files_chunk in corpus_files.chunks(chunk_num) {
-            let parrell_num = get_idle_cpu_count(); // we need to do a real-time resource distribution.
-            let pool = ThreadPool::new(parrell_num);
-            let error_occurred = Arc::new(AtomicBool::new(false));
-
-            for corpus_file in corpus_files_chunk {
-                let tx = tx.clone();
-                let binary = binary.to_path_buf();
-                let corpus_file = corpus_file.to_path_buf();
-                let error_occurred = Arc::clone(&error_occurred);
+        let binary = binary.to_path_buf();
+        let first_err: Mutex<Option<ProgramError>> = Mutex::new(None);
+        let stop = AtomicBool::new(false);
+        rayon::scope(|s| {
+            for corpus_file in &corpus_files {
+                let corpus_file = corpus_file.clone();
                 let executor = self.clone();
-
-                pool.execute(move || {
-                    // If an error has occurred in another thread, stop this one
-                    if error_occurred.load(Ordering::SeqCst) {
+                let binary = binary.clone();
+                let stop_ref = &stop;
+                let first_err_ref = &first_err;
+                s.spawn(move |_| {
+                    if stop_ref.load(Ordering::SeqCst) {
                         return;
                     }
-
                     let args = vec![corpus_file.as_os_str()];
-                    let has_err = executor
+                    let res = executor
                         .execute(&binary, args, vec![], None, None, false)
                         .unwrap();
-                    if has_err.is_some() {
-                        error_occurred.store(true, Ordering::SeqCst);
+                    if let Some(err) = res {
+                        if !stop_ref.swap(true, Ordering::SeqCst) {
+                            let mut guard = first_err_ref.lock().unwrap();
+                            *guard = Some(err);
+                        }
                     }
-                    tx.send(has_err)
-                        .expect("channel will be there waiting for the pool");
                 });
             }
-            pool.join();
-        }
-
-        for _ in 0..corpus_files.len() {
-            let has_err = rx.recv().unwrap_or(None);
-            if let Some(err) = has_err {
-                return Some(err);
-            }
-        }
-        None
+        });
+        first_err.into_inner().unwrap()
     }
 
     pub fn execute_fuzzer(&self, fuzzer: &Path, corpus: Vec<&Path>, timeout: u64) -> Result<()> {
@@ -461,29 +445,31 @@ impl Executor {
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
         let len = corpus_files.len();
         let binary = fuzzer_binary.to_path_buf();
-        use rayon::prelude::*;
-        corpus_files
-            .par_iter()
-            .enumerate()
-            .for_each(|(id, corpus_file)| {
+        rayon::scope(|s| {
+            for (id, corpus_file) in corpus_files.iter().cloned().enumerate() {
                 let executor = self.clone();
-                let corpus_name = corpus_file
-                    .file_name()
-                    .expect("file name of corpus file should not be empty")
-                    .to_string_lossy()
-                    .to_string();
-                let profraw_file: PathBuf = [
-                    PathBuf::from(&profraw_dir),
-                    format!("{corpus_name}.profraw").into(),
-                ]
-                .iter()
-                .collect();
-                if let Err(e) = executor.execute_cov_fuzzer(&binary, corpus_file, &profraw_file) {
-                    log::error!("execute fuzz_cov failed for {}: {}", corpus_name, e);
-                } else {
-                    log::trace!("execute fuzz_cov on corpus finished {}/{}", id + 1, len);
-                }
-            });
+                let profraw_dir = profraw_dir.clone();
+                let binary = binary.clone();
+                s.spawn(move |_| {
+                    let corpus_name = corpus_file
+                        .file_name()
+                        .expect("file name of corpus file should not be empty")
+                        .to_string_lossy()
+                        .to_string();
+                    let profraw_file: PathBuf = [
+                        PathBuf::from(&profraw_dir),
+                        format!("{corpus_name}.profraw").into(),
+                    ]
+                    .iter()
+                    .collect();
+                    if let Err(e) = executor.execute_cov_fuzzer(&binary, &corpus_file, &profraw_file) {
+                        log::error!("execute fuzz_cov failed for {}: {}", corpus_name, e);
+                    } else {
+                        log::trace!("execute fuzz_cov on corpus finished {}/{}", id + 1, len);
+                    }
+                });
+            }
+        });
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -585,52 +571,63 @@ impl Executor {
         use_cons: bool,
         corpora: Option<&Path>,
     ) -> Result<()> {
-        let pool = ThreadPool::new(core);
-        let error_occurred = Arc::new(AtomicBool::new(false));
-
-        for program in programs {
-            let error_occurred = Arc::clone(&error_occurred);
-            let program = program.clone();
-            let corpora = corpora.as_ref().map(|corpora| corpora.to_path_buf());
-
-            // the constraints are load in harness.
-            pool.execute(move || {
-                // If an error has occurred in another thread, stop this one
-                if error_occurred.load(Ordering::SeqCst) {
-                    return;
-                }
-                let mut cmd = Command::new("cargo");
-                let cmd = cmd
-                    .arg("run")
-                    .arg("--bin")
-                    .arg("harness")
-                    .arg("--")
-                    .arg(get_library_name())
-                    .arg("transform")
-                    .arg(&program);
-                if use_cons {
-                    cmd.arg("-u");
-                    cmd.arg("-p");
-                    cmd.arg(corpora.expect("corpora must be passed when use constraint"));
-                }
-                let output = cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .expect("failed to execute the concurrent transform process");
-                if !output.status.success() {
-                    error_occurred.store(true, Ordering::SeqCst);
-                    log::error!(
-                        "Transform {program:?} to fuzzer error!\n{}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
+        let corpora_path = corpora.map(|p| p.to_path_buf());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        ThreadPoolBuilder::new()
+            .num_threads(core)
+            .build()
+            .unwrap()
+            .install(|| {
+                let stop = AtomicBool::new(false);
+                let stop_ref = &stop;
+                let first_err_ref = &first_err;
+                rayon::scope(|s| {
+                    for program in programs {
+                        let program = program.clone();
+                        let corpora_path = corpora_path.clone();
+                        s.spawn(move |_| {
+                            if stop_ref.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let mut cmd = Command::new("cargo");
+                            let cmd = cmd
+                                .arg("run")
+                                .arg("--bin")
+                                .arg("harness")
+                                .arg("--")
+                                .arg(get_library_name())
+                                .arg("transform")
+                                .arg(&program);
+                            if use_cons {
+                                let c = corpora_path
+                                    .as_ref()
+                                    .expect("corpora must be passed when use constraint");
+                                cmd.arg("-u");
+                                cmd.arg("-p");
+                                cmd.arg(c);
+                            }
+                            let output = cmd
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::piped())
+                                .output()
+                                .expect("failed to execute the concurrent transform process");
+                            if !output.status.success() {
+                                if !stop_ref.swap(true, Ordering::SeqCst) {
+                                    let mut guard = first_err_ref.lock().unwrap();
+                                    *guard = Some(format!(
+                                        "Transform {:?} to fuzzer error!\n{}",
+                                        program,
+                                        String::from_utf8_lossy(&output.stderr)
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                });
             });
-        }
-        pool.join();
-        if error_occurred.load(Ordering::SeqCst) {
-            eyre::bail!("Concurrent transform failed!");
+        if let Some(err) = first_err.into_inner().unwrap() {
+            eyre::bail!("Concurrent transform failed!\n{err}");
         }
         Ok(())
     }
@@ -924,6 +921,7 @@ pub fn max_cpu_count() -> usize {
     }
 }
 
+#[allow(unused)]
 fn get_idle_cpu_count() -> usize {
     let mut sys = System::new_all();
     sys.refresh_cpu();
