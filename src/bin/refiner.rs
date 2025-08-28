@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::vec;
 
 use async_openai::types::{
-    ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, CreateChatCompletionRequest,
-    Role,
+    ChatCompletionRequestMessage, CreateChatCompletionRequest,
 };
 use eyre::Result;
 use log::{debug, error, info, warn};
@@ -123,6 +122,7 @@ fn refine_bottlenecks(
 
 fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Program>> {
     let func_gadgets: &Vec<FuncGadget> = program::gadget::get_func_gadgets();
+    info!("func_gadgets: {:?}", func_gadgets);
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -156,13 +156,9 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .replace("{project}", &get_library_name())
                     .replace("{gadgets}", &gadget_signature_with_index)
                     .replace("{driver}", &driver_content);
-                let msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
-                    .role(Role::System)
-                    .content(prompt_str)
-                    .build()
-                    .unwrap();
+                let msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System(prompt_str.into());
                 let req: CreateChatCompletionRequest =
-                    request::openai::create_chat_request(vec![msg], None).unwrap();
+                    request::openai::create_chat_request(vec![msg], None, None).unwrap();
 
                 let llm_result = rt
                     .block_on(request::openai::get_chat_response(req))
@@ -170,7 +166,7 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
 
                 assert_eq!(llm_result.choices.len(), 1);
                 // it will answer with a list of func_gadgets' index, separated by comma. e.g., "1,3,5"
-                let content: &String = &llm_result.choices[0].message.content;
+                let content: String = llm_result.choices[0].message.content.clone().unwrap_or_default();
                 info!("content: {:?}", content);
                 let func_gadget_indices: Vec<usize> = content
                     .split(",")
@@ -426,12 +422,86 @@ fn is_valid_json(s: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(s).is_ok()
 }
 
+fn test_openai_connection() -> Result<()> {
+    info!("Starting OpenAI connection test...");
+    
+    // Check environment variable
+    let api_key = std::env::var("OPENAI_API_KEY");
+    if api_key.is_err() {
+        warn!("OPENAI_API_KEY environment variable is not set");
+        return Err(eyre::eyre!("OPENAI_API_KEY environment variable is not set"));
+    }
+    info!("OpenAI API Key is configured");
+    
+    // Check model configuration
+    let model_name = config::OPENAI_MODEL_NAME.get().unwrap();
+    info!("Using model: {}", model_name);
+    
+    // Create runtime
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Failed to create OpenAI runtime"));
+    
+    // Create test messages
+    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System("You are a helpful assistant. Please reply briefly.".to_string().into());
+    
+    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::User("Please reply 'OpenAI connection test succeeded'".to_string().into());
+    
+    // Create request
+    let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
+        vec![system_msg, user_msg], 
+        None,
+        None
+    ) {
+        Ok(req) => req,
+        Err(e) => {
+            error!("Failed to create OpenAI request: {:?}", e);
+            return Err(eyre::eyre!("Failed to create OpenAI request: {:?}", e));
+        }
+    };
+    
+    info!("Sending test request to OpenAI...");
+    
+    // Send request and get response
+    let llm_result = match rt.block_on(request::openai::get_chat_response(req)) {
+        Ok(result) => result,
+        Err(e) => {
+            error!("OpenAI request failed: {:?}", e);
+            return Err(eyre::eyre!("OpenAI request failed: {:?}", e));
+        }
+    };
+    
+    // Verify response
+    if llm_result.choices.is_empty() {
+        error!("OpenAI returned an empty response");
+        return Err(eyre::eyre!("OpenAI returned an empty response"));
+    }
+    
+    let content: String = llm_result.choices[0].message.content.clone().unwrap_or_default();
+    info!("✅ OpenAI connection test succeeded!");
+    info!("LLM response: {}", content);
+    
+    // Check if response contains expected content
+    if content.to_lowercase().contains("success") {
+        info!("✅ Response content verification passed");
+    } else {
+        warn!("⚠️  Response content may not match expectations, but connection is working");
+    }
+    
+    Ok(())
+}
+
+
 fn main() -> Result<()> {
     config::init_openai_env();
     config::parse_config()?;
     init_logger()?;
     init_gtl();
     init_some_configurations();
+    
+    // 测试 OpenAI 连接
+    test_openai_connection()?;
 
     let dir_path = config::CONFIG_INSTANCE
         .get()

@@ -609,12 +609,14 @@ pub fn respawn_libfuzzer_process(fuzzer_dir: &Path, executor: &Executor) -> Resu
         log::info!("Found an error happened in driver: {driver_id}");
 
         // if this driver error many times
+        #[allow(static_mut_refs)]
         let counter: &HashMap<u16, usize> = unsafe { ERROR_COUNT.get_or_init(HashMap::new) };
         let err_count = if let Some(value) = counter.get(&driver_id) {
             *value
         } else {
             1
         };
+        #[allow(static_mut_refs)]
         if let Some(counter) = unsafe { ERROR_COUNT.get_mut() } {
             *counter.entry(driver_id).or_default() += 1;
         }

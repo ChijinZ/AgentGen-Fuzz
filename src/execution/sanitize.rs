@@ -2,7 +2,6 @@ use crate::{
     config::{get_config, get_library_name, MAX_FUZZ_TIME},
     deopt::utils::get_file_dirname,
     feedback::clang_coverage::{
-        utils::{dump_fuzzer_coverage, sanitize_by_fuzzer_coverage},
         CorporaFeatures, GlobalFeature,
     },
     program::{serde::Serialize, transform::Transformer, Program},
@@ -133,18 +132,18 @@ impl Executor {
         )?;
 
         // Sanitize the fuzzer by its reached lines
-        // let has_err = sanitize_by_fuzzer_coverage(program_path, &self.deopt, &coverage)?;
+        let has_err = crate::feedback::clang_coverage::utils::sanitize_by_fuzzer_coverage(program_path, &self.deopt, &coverage)?;
         time_logger.log("coverage")?;
         self.evolve_corpus(program_path)?;
         // remove the profraw dir to avoid the huge disk cost.
         std::fs::remove_dir_all(corpus_dir)?;
-        return Ok(None);
+        // return Ok(None);
 
-        // if !has_err {
-        //     return Ok(None);
-        // }
-        // let err_msg = dump_fuzzer_coverage(&fuzzer_binary)?;
-        // Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
+        if !has_err {
+            return Ok(None);
+        }
+        let err_msg = crate::feedback::clang_coverage::utils::dump_fuzzer_coverage(&fuzzer_binary)?;
+        Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
     }
 
     pub fn check_program_is_correct(&self, seed_path: &Path) -> Result<Option<ProgramError>> {
@@ -230,7 +229,7 @@ impl Executor {
                 .arg(get_library_name())
                 .arg("check")
                 .arg(program)
-                // .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("failed to execute the concurrent transform process");
@@ -242,7 +241,10 @@ impl Executor {
             let output = child.wait_with_output().expect("command wasn't running");
             let program = programs.get(i).unwrap();
             if !output.status.success() {
-                let err_msg = String::from_utf8_lossy(&output.stderr).to_string();
+                let stdout_msg = String::from_utf8_lossy(&output.stdout);
+                let stderr_msg = String::from_utf8_lossy(&output.stderr);
+                let err_msg = format!("STDOUT:\n{}\n\nSTDERR:\n{}", stdout_msg, stderr_msg);
+                
                 let p_err = serde_json::from_str::<ProgramError>(&err_msg);
                 if let Ok(err) = p_err {
                     has_errs.push(Some(err));
@@ -324,7 +326,7 @@ impl Executor {
 
     // Evolving the fuzzing corpus by finding the new coverage corpus files and merge them in shared corpus.
     fn evolve_corpus(&self, program_path: &Path) -> Result<()> {
-        log::debug!("Evolve fuzzing corpus by merge new coverage corpora");
+        log::debug!("Evolve fuzzing corpus by merge new coverage corpora, program: {program_path:?}");
         let work_dir = crate::deopt::utils::get_file_dirname(program_path);
         let time_logger = TimeUsage::new(work_dir.clone());
         let fuzzer_binary = program_path.with_extension("evo.out");

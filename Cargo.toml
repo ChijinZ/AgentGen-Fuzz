@@ -6,7 +6,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-async-openai = { version = "0.10.0" }
+async-openai = { version = "0.29.0" }
 eyre = "0.6.8"
 flexi_logger = "0.25.1"
 log = "0.4.17"
@@ -19,7 +19,7 @@ strum = { version = "0.24", features = ["derive"] }
 tokio = { version = "1.25.0", features = ["full"] }
 thiserror = "1.0.38"
 clap = { version = "4.1.6", features = ["derive"] }
-reqwest = { version = "0.11.14", features = ["json", "blocking"] }
+reqwest = { version = "0.12.23", features = ["json", "default-tls", "blocking"] }
 derive_builder = "0.12.0"
 clang-ast = "0.1.16"
 serde_json = "1.0.94"

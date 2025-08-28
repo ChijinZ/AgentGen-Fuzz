@@ -398,14 +398,17 @@ impl GlobalTimeLogger {
 
 pub static mut GTL: OnceCell<GlobalTimeLogger> = OnceCell::new();
 
+#[allow(static_mut_refs)]
 pub fn init_gtl() {
     unsafe { GTL.set(GlobalTimeLogger::new()).unwrap() };
 }
 
+#[allow(static_mut_refs)]
 pub fn get_gtl() -> &'static GlobalTimeLogger {
     unsafe { GTL.get().expect("GTL should not be None") }
 }
 
+#[allow(static_mut_refs)]
 pub fn get_gtl_mut() -> &'static mut GlobalTimeLogger {
     unsafe { GTL.get_mut().expect("GTL should not be None") }
 }

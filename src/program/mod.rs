@@ -14,22 +14,22 @@ use self::gadget::FuncGadget;
 use self::serde::{Deserialize, Deserializer};
 use crate::ast::Visitor;
 use crate::config::get_library_name;
-use crate::deopt::utils::format_library_header_strings;
 use crate::deopt::{Deopt, LIBRARY_HEADERS};
 use crate::execution::Executor;
 use crate::feedback::branches::Branch;
 use eyre::Context;
 use eyre::Result;
-use log::info;
 use once_cell::sync::OnceCell;
 use regex::Regex;
 
 static mut EXEC_COUNTER: OnceCell<HashMap<String, u32>> = OnceCell::new();
 
+#[allow(static_mut_refs)]
 pub fn get_exec_counter() -> &'static HashMap<String, u32> {
     unsafe { EXEC_COUNTER.get_or_init(HashMap::new) }
 }
 
+#[allow(static_mut_refs)]
 pub fn get_exec_counter_mut() -> &'static mut HashMap<String, u32> {
     if let Some(counter) = unsafe { EXEC_COUNTER.get_mut() } {
         save_exec_counter(counter);
@@ -155,6 +155,7 @@ impl Program {
         Ok(program)
     }
 
+    #[allow(static_mut_refs)]
     fn strip_include_headers(&mut self) {
         let default_headers: Option<&Vec<String>> = unsafe { LIBRARY_HEADERS.get().clone() };
 

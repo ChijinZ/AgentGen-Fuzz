@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::{deopt::LIBRARY_HEADERS, request::prompt::combination_to_str};
 use eyre::Result;
-use log::info;
+
 use regex::Regex;
 
 use super::{
@@ -58,6 +58,7 @@ impl Deserialize for Program {
 
         let includes_str = de.eat_token_until("<ID> ")?;
         let mut other_include_headers: Vec<String> = vec![];
+        #[allow(static_mut_refs)]
         let default_headers: Option<&Vec<String>> = unsafe { LIBRARY_HEADERS.get().clone() };
         let splited: Vec<&str> = includes_str.split("\n").collect();
         for line in splited.into_iter() {

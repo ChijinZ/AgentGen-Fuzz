@@ -6,13 +6,14 @@ use crate::{
     program::Program,
     FuzzerError,
 };
-use async_openai::{
-    types::{
-        ChatCompletionRequestMessage, CreateChatCompletionRequest, CreateChatCompletionRequestArgs,
-        CreateChatCompletionResponse, CreateCompletionRequestArgs,
-    },
-    types::{CreateCompletionRequest, CreateCompletionResponse},
-    Client,
+use async_openai::{config::OpenAIConfig, types::{
+    ChatCompletionRequestMessage, CreateChatCompletionRequest, CreateChatCompletionRequestArgs,
+    CreateChatCompletionResponse, CreateCompletionRequestArgs,
+    CreateCompletionResponse, CreateCompletionRequest, 
+    // Add these for response_format
+    ResponseFormat,
+},
+Client,
 };
 use eyre::Result;
 use log::info;
@@ -74,21 +75,20 @@ impl Handler for OpenAIHanler {
 }
 
 /// Get the OpenAI interface client.
-fn get_client() -> Result<&'static Client> {
+fn get_client() -> Result<&'static Client<OpenAIConfig>> {
     // read OpenAI API key form the env var (OPENAI_API_KEY).
-    pub static CLIENT: OnceCell<Client> = OnceCell::new();
+    pub static CLIENT: OnceCell<Client<OpenAIConfig>> = OnceCell::new();
     let client = CLIENT.get_or_init(|| {
         let http_client = reqwest::ClientBuilder::new()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(60*10))
             .build()
             .unwrap();
-        let client = if let Some(proxy) = get_openai_proxy() {
-            Client::new().with_api_base(proxy)
-        } else {
-            Client::new()
+        let mut client_config = OpenAIConfig::new();
+        if let Some(proxy) = get_openai_proxy() {
+            client_config = client_config.with_api_base(proxy);
         };
-        client.with_http_client(http_client)
+        Client::with_config(client_config).with_http_client(http_client)
     });
     Ok(client)
 }
@@ -213,6 +213,7 @@ async fn get_complete_response(
 pub fn create_chat_request(
     msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
+    response_format: Option<ResponseFormat>,
 ) -> Result<CreateChatCompletionRequest> {
     let mut binding = CreateChatCompletionRequestArgs::default();
     let binding = binding.model(config::get_openai_model_name());
@@ -222,6 +223,11 @@ pub fn create_chat_request(
         .n(config::get_sample_num())
         // .temperature(config::get_config().temperature)
         .stream(false);
+    
+    if let Some(format) = response_format {
+        request = request.response_format(format);
+    }
+
     if let Some(stop) = stop {
         request = request.stop(stop);
     }
@@ -231,7 +237,7 @@ pub fn create_chat_request(
 
 /// Get a response for a chat request
 pub async fn get_chat_response(
-    request: CreateChatCompletionRequest,
+    request: CreateChatCompletionRequest, 
 ) -> Result<CreateChatCompletionResponse> {
     let client = get_client().unwrap();
     for _retry in 0..config::RETRY_N {
@@ -274,7 +280,7 @@ fn create_infill_request(prefix: &str, suffix: &str) -> Result<CreateCompletionR
 async fn generate_programs_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
 ) -> Result<Vec<Program>> {
-    let request = create_chat_request(chat_msgs, None)?;
+    let request = create_chat_request(chat_msgs, None, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");
@@ -282,7 +288,7 @@ async fn generate_programs_by_chat(
     let mut programs: Vec<Program> = Vec::new();
     for choice in respond.choices {
         let content = choice.message.content;
-        let content = strip_code_wrapper(&content);
+        let content = strip_code_wrapper(&content.unwrap_or_default());
         let program = Program::new(&content);
         programs.push(program);
     }
@@ -308,7 +314,7 @@ async fn generate_infills_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
 ) -> Result<Vec<String>> {
-    let request = create_chat_request(chat_msgs, stop)?;
+    let request = create_chat_request(chat_msgs, stop, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");
@@ -316,7 +322,7 @@ async fn generate_infills_by_chat(
     let mut infills = vec![];
     for choice in respond.choices {
         let content = choice.message.content;
-        let content = strip_code_wrapper(&content);
+        let content = strip_code_wrapper(&content.unwrap_or_default());
         infills.push(content);
     }
     Ok(infills)

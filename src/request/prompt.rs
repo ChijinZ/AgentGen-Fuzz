@@ -1,4 +1,4 @@
-use async_openai::types::{ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, Role};
+use async_openai::types::ChatCompletionRequestMessage;
 use once_cell::sync::OnceCell;
 use std::{
     collections::{HashMap, HashSet},
@@ -38,10 +38,12 @@ impl Display for Prompt {
 static mut COUNTER: OnceCell<HashMap<String, u32>> = OnceCell::new();
 
 // Count the times of functions have been prompted.
+#[allow(static_mut_refs)]
 pub fn get_prompt_counter() -> &'static HashMap<String, u32> {
     unsafe { COUNTER.get_or_init(HashMap::new) }
 }
 
+#[allow(static_mut_refs)]
 pub fn get_prompt_counter_mut() -> &'static mut HashMap<String, u32> {
     if let Some(counter) = unsafe { COUNTER.get_mut() } {
         save_prompt_counter(counter);
@@ -136,32 +138,16 @@ impl Prompt {
                 log::trace!("System role: {sys_msg}");
                 let user_msg = config::get_user_chat_template()
                     .replace("{combinations}", &combination_to_str(combination));
-                let sys_msg = ChatCompletionRequestMessageArgs::default()
-                    .role(Role::System)
-                    .content(sys_msg)
-                    .build()
-                    .unwrap();
-                let user_msg = ChatCompletionRequestMessageArgs::default()
-                    .role(Role::User)
-                    .content(user_msg)
-                    .build()
-                    .unwrap();
+                let sys_msg = ChatCompletionRequestMessage::System(sys_msg.into());
+                let user_msg = ChatCompletionRequestMessage::User(user_msg.into());
                 vec![sys_msg, user_msg]
             }
             PromptKind::Infill(prefix, suffix) => {
                 let sys_msg = config::SYSTEM_INFILL_TEMPLATE;
                 let user_msg: String =
                     [prefix.clone(), "[INSERT]".to_string(), suffix.clone()].join("");
-                let sys_msg = ChatCompletionRequestMessageArgs::default()
-                    .role(Role::System)
-                    .content(sys_msg)
-                    .build()
-                    .unwrap();
-                let user_msg = ChatCompletionRequestMessageArgs::default()
-                    .role(Role::User)
-                    .content(user_msg)
-                    .build()
-                    .unwrap();
+                let sys_msg = ChatCompletionRequestMessage::System(sys_msg.into());
+                let user_msg = ChatCompletionRequestMessage::User(user_msg.into());
                 vec![sys_msg, user_msg]
             }
             PromptKind::Others => unreachable!("ChatGPT prompt cannot be Others kind."),

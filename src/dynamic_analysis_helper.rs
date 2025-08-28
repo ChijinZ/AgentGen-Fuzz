@@ -2,19 +2,16 @@ use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::CString,
+    fmt,
     hash::{Hash, Hasher},
     io::{self, BufRead, Read},
-    fmt,
     path::PathBuf,
     // process::exit,
     sync::Mutex,
     time::Duration,
 };
 
-use async_openai::types::{
-    ChatCompletionRequestMessage, ChatCompletionRequestMessageArgs, CreateChatCompletionRequest,
-    Role,
-};
+use async_openai::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
@@ -82,7 +79,9 @@ impl fmt::Display for RefineError {
 impl std::error::Error for RefineError {}
 
 impl From<io::Error> for RefineError {
-    fn from(e: io::Error) -> Self { RefineError::Io(e) }
+    fn from(e: io::Error) -> Self {
+        RefineError::Io(e)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,29 +208,27 @@ pub fn generate_driver_for_bottleneck(
         );
     }
 
-    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
-        .role(Role::System)
-        .content(system_prompt_str)
-        .build()
-        .unwrap();
-    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
-        .role(Role::User)
-        .content(user_prompt_str)
-        .build()
-        .unwrap();
+    let system_msg: ChatCompletionRequestMessage =
+        ChatCompletionRequestMessage::System(system_prompt_str.into());
+    let user_msg: ChatCompletionRequestMessage =
+        ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
-        vec![system_msg, user_msg],
-        None,
-    )
-    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest =
+        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
         "[{}]generating driver request:\n{}\n=====\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        req.messages[0].content,
-        req.messages[1].content
+        match &req.messages[0] {
+            ChatCompletionRequestMessage::System(msg) => format!("{:?}", msg.content),
+            _ => "No content".to_string(),
+        },
+        match &req.messages[1] {
+            ChatCompletionRequestMessage::User(msg) => format!("{:?}", msg.content),
+            _ => "No content".to_string(),
+        },
     )
     .map_err(|e| {
         error!(
@@ -244,7 +241,11 @@ pub fn generate_driver_for_bottleneck(
     let llm_result = rt
         .block_on(request::openai::get_chat_response(req))
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response: &String = &llm_result.choices[0].message.content;
+    let response: String = llm_result.choices[0]
+        .message
+        .content
+        .clone()
+        .unwrap_or_default();
 
     let _ = writeln!(
         prompt_record_file,
@@ -259,10 +260,17 @@ pub fn generate_driver_for_bottleneck(
         )
     });
 
-    let driver_from_llm = serde_json::from_str::<DriverFromLLM>(response)
-        .map_err(|e| RefineError::Serde(format!("parse driver_from_llm failed: {:?}, raw: {}", e, response)))?;
+    let driver_from_llm = serde_json::from_str::<DriverFromLLM>(&response).map_err(|e| {
+        RefineError::Serde(format!(
+            "parse driver_from_llm failed: {:?}, raw: {}",
+            e, response
+        ))
+    })?;
     let raw_code: String = strip_code_wrapper(&driver_from_llm.driver);
-    Ok(DriverFromLLM { driver: raw_code, thought: driver_from_llm.thought })
+    Ok(DriverFromLLM {
+        driver: raw_code,
+        thought: driver_from_llm.thought,
+    })
 }
 
 pub fn save_bottleneck_functions(
@@ -344,10 +352,7 @@ impl MiscStorage {
             .open(self.llm_record_path())
     }
 
-    pub fn save_bottleneck_functions(
-        &self,
-        bottleneck_functions: &BinaryHeap<BottleneckFunction>,
-    ) {
+    pub fn save_bottleneck_functions(&self, bottleneck_functions: &BinaryHeap<BottleneckFunction>) {
         save_bottleneck_functions(bottleneck_functions, &self.base)
     }
 
@@ -540,28 +545,23 @@ fn is_easy_to_cover_via_llm(
         .replace("{call_site}", &caller_func_body)
         .replace("{branch_condition}", &uncovered_branch_condition_bodies_str);
 
-    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
-        .role(Role::System)
-        .content(system_prompt_str)
-        .build()
-        .unwrap();
-    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessageArgs::default()
-        .role(Role::User)
-        .content(user_prompt_str)
-        .build()
-        .unwrap();
+    let system_msg: ChatCompletionRequestMessage =
+        ChatCompletionRequestMessage::System(system_prompt_str.into());
+    let user_msg: ChatCompletionRequestMessage =
+        ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
-        vec![system_msg, user_msg],
-        None,
-    )
-    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest =
+        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
         "[{}]request:\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        req.messages[1].content
+        match &req.messages[1] {
+            ChatCompletionRequestMessage::User(msg) => format!("{:?}", msg.content),
+            _ => "No content".to_string(),
+        }
     )
     .map_err(|e| {
         error!(
@@ -574,7 +574,11 @@ fn is_easy_to_cover_via_llm(
     let llm_result = rt
         .block_on(request::openai::get_chat_response(req))
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response: &String = &llm_result.choices[0].message.content;
+    let response: String = llm_result.choices[0]
+        .message
+        .content
+        .clone()
+        .unwrap_or_default();
 
     let _ = writeln!(
         prompt_record_file,
@@ -589,8 +593,12 @@ fn is_easy_to_cover_via_llm(
         )
     });
 
-    let easy_or_not: EasyOrNotFromLLM = serde_json::from_str(response)
-        .map_err(|e| RefineError::Serde(format!("fail to deserialize easy-or-not: {:?}, raw: {}", e, response)))?;
+    let easy_or_not: EasyOrNotFromLLM = serde_json::from_str(&response).map_err(|e| {
+        RefineError::Serde(format!(
+            "fail to deserialize easy-or-not: {:?}, raw: {}",
+            e, response
+        ))
+    })?;
     Ok((easy_or_not.is_easy, easy_or_not.thought))
 }
 
@@ -740,6 +748,7 @@ pub fn find_bottleneck_functions(
     for instrumented_func_index in my_instrumented_uncovered_functions.iter() {
         uncovered_functions.insert(*instrumented_func_index);
     }
+    let mut cnt_of_covered_oss_uncovered_functions = 0;
     for (oss_func_index, _oss_function) in oss_uncovered_functions.iter().enumerate() {
         if let Some(instrumented_func_index) = function_index_map.get(&oss_func_index) {
             if dynamic_info.is_function_covered(*instrumented_func_index) {
@@ -747,11 +756,17 @@ pub fn find_bottleneck_functions(
                     "the function is covered by my fuzzer: {:?}",
                     static_info.funcs[*instrumented_func_index]
                 );
+                cnt_of_covered_oss_uncovered_functions += 1;
                 continue;
             }
             uncovered_functions.insert(*instrumented_func_index);
         }
     }
+    info!(
+        "covered {}/{} oss uncovered functions",
+        cnt_of_covered_oss_uncovered_functions,
+        oss_uncovered_functions.len()
+    );
     let mut uncovered_functions: Vec<usize> = uncovered_functions.into_iter().collect();
     uncovered_functions.sort();
 
@@ -851,10 +866,14 @@ pub fn find_bottleneck_functions(
 
             // randomly select one driver from the feasible driver and api set
             let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
-            let Some(&(relevant_driver_id, relevant_api_id)) = most_feasible_driver_and_api_set
-                .iter()
-                .choose(&mut rng) else {
-                trace!("feasible set empty for caller {} -> callee {}", caller, current_func_index);
+            let Some(&(relevant_driver_id, relevant_api_id)) =
+                most_feasible_driver_and_api_set.iter().choose(&mut rng)
+            else {
+                trace!(
+                    "feasible set empty for caller {} -> callee {}",
+                    caller,
+                    current_func_index
+                );
                 continue;
             };
 
@@ -881,14 +900,14 @@ pub fn find_bottleneck_functions(
 
     while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
         let mut bottleneck: BottleneckFunction = result.pop().unwrap();
-        let easy_check = is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
+        let easy_check =
+            is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
         let (is_easy, thought) = match easy_check {
             Ok(v) => v,
             Err(e) => {
                 warn!(
                     "LLM easy-check failed for func {}: {}",
-                    bottleneck.function.signature,
-                    e
+                    bottleneck.function.signature, e
                 );
                 continue;
             }

@@ -8,7 +8,7 @@ use crate::{
 };
 use ctype::*;
 use eyre::{Context, Result};
-use log::{info, error};
+use log::{error, info};
 use once_cell::sync::OnceCell;
 use regex::Regex;
 use std::collections::HashMap;
@@ -20,11 +20,11 @@ pub mod gadget_llm;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FuncGadget {
     pub name: String,
-    arg_idents: Vec<String>,
-    arg_types: Vec<String>,
-    alias_arg_types: Vec<String>,
-    ret_type: String,
-    alias_ret_type: String,
+    pub arg_idents: Vec<String>,
+    pub arg_types: Vec<String>,
+    pub alias_arg_types: Vec<String>,
+    pub ret_type: String,
+    pub alias_ret_type: String,
     /// Whether this API is a macro
     pub is_macro: bool,
     /// The actual function name after macro expansion (if it's a macro)
@@ -60,53 +60,76 @@ pub fn get_func_gadgets_enhanced() -> &'static Vec<FuncGadget> {
     static ENHANCED_GADGETS: OnceCell<Vec<FuncGadget>> = OnceCell::new();
     ENHANCED_GADGETS.get_or_init(|| {
         info!("Extracting function gadgets using enhanced method (AST + LLM)...");
-        
+        let deopt = Deopt::new(config::get_library_name()).unwrap();
+
+        // Load cached enhanced gadgets if present
+        if let Ok(gadgets) = load_func_gadgets(&deopt) {
+            return gadgets;
+        }
+
         // Get traditional gadgets (AST-based)
         let traditional_gadgets = get_traditional_func_gadgets();
         let traditional_count = traditional_gadgets.len();
-        info!("Found {} APIs from traditional AST parsing", traditional_count);
-        
-        // Get LLM gadgets
-        let llm_gadgets = get_func_gadget_with_llm();
-        let llm_count = llm_gadgets.len();
-        info!("Found {} APIs from LLM extraction", llm_count);
-        
-        // Merge and deduplicate gadgets
-        let mut merged_gadgets = Vec::new();
-        let mut seen_names = std::collections::HashSet::new();
-        
-        // Add traditional gadgets first
-        for gadget in traditional_gadgets {
-            if seen_names.insert(gadget.name.clone()) {
-                merged_gadgets.push(gadget);
-            }
-        }
-        
-        // Add LLM gadgets (they will override traditional ones if there's a name conflict)
-        for gadget in llm_gadgets {
-            if seen_names.insert(gadget.name.clone()) {
-                merged_gadgets.push(gadget.clone());
-            } else {
-                // Replace existing gadget with LLM version (which has more metadata)
-                if let Some(existing_index) = merged_gadgets.iter().position(|g| g.name == gadget.name) {
-                    merged_gadgets[existing_index] = gadget.clone();
+        info!(
+            "Found {} APIs from traditional AST parsing",
+            traditional_count
+        );
+        if config::OPENAI_MODEL_NAME.get().is_some() {
+            // Get LLM gadgets
+            let llm_gadgets = get_func_gadget_with_llm();
+            let llm_count = llm_gadgets.len();
+            info!("Found {} APIs from LLM extraction", llm_count);
+
+            // Merge and deduplicate gadgets
+            let mut merged_gadgets = Vec::new();
+            let mut seen_names = std::collections::HashSet::new();
+
+            // Add traditional gadgets first
+            for gadget in traditional_gadgets {
+                if seen_names.insert(gadget.name.clone()) {
+                    merged_gadgets.push(gadget);
                 }
             }
+
+            // Add LLM gadgets (they will override traditional ones if there's a name conflict)
+            for llm_extracted_gadget in llm_gadgets {
+                if seen_names.insert(llm_extracted_gadget.name.clone()) {
+                    merged_gadgets.push(llm_extracted_gadget.clone());
+                } else {
+                    // Add additional metadata to existing gadget with LLM version (which has more metadata)
+                    if let Some(existing_index) =
+                        merged_gadgets.iter().position(|g| g.name == llm_extracted_gadget.name)
+                    {
+                        let existing_gadget = merged_gadgets.get_mut(existing_index).unwrap();
+                        existing_gadget.is_macro = llm_extracted_gadget.is_macro;
+                        existing_gadget.expanded_function_name = llm_extracted_gadget.expanded_function_name.clone();
+                        existing_gadget.recommended_for_fuzzing = llm_extracted_gadget.recommended_for_fuzzing;
+                    }
+                }
+            }
+
+            info!(
+                "Merged {} total APIs ({} traditional + {} LLM)",
+                merged_gadgets.len(),
+                traditional_count,
+                llm_count
+            );
+
+            // Dump enhanced result for future runs
+            func_gadget::dump_func_gadgets(&merged_gadgets, &deopt).unwrap();
+            merged_gadgets
+        } else {
+            info!("LLM is not enabled, using traditional AST parsing only.");
+            // Dump traditional gadgets as the enhanced output for consistency
+            func_gadget::dump_func_gadgets(&traditional_gadgets, &deopt).unwrap();
+            traditional_gadgets
         }
-        
-        info!("Merged {} total APIs ({} traditional + {} LLM)", 
-              merged_gadgets.len(), traditional_count, llm_count);
-        
-        merged_gadgets
     })
 }
 
 /// Get traditional function gadgets (AST-based parsing)
 fn get_traditional_func_gadgets() -> Vec<FuncGadget> {
     let deopt = Deopt::new(config::get_library_name()).unwrap();
-    if let Ok(gadgets) = load_func_gadgets(&deopt) {
-        return gadgets;
-    }
     let mut gadgets = parse_func_gadgets(&deopt).unwrap();
     if let Some(ban_funcs) = &deopt.config.ban {
         gadgets.retain(|x| {
@@ -120,7 +143,6 @@ fn get_traditional_func_gadgets() -> Vec<FuncGadget> {
             true
         })
     }
-    func_gadget::dump_func_gadgets(&gadgets, &deopt).unwrap();
     log::debug!("Parsed {} traditional function gadgets.", gadgets.len());
     gadgets
 }
@@ -130,7 +152,8 @@ pub fn get_recommended_func_gadgets() -> &'static Vec<FuncGadget> {
     static RECOMMENDED_GADGETS: OnceCell<Vec<FuncGadget>> = OnceCell::new();
     RECOMMENDED_GADGETS.get_or_init(|| {
         let all_gadgets = get_func_gadgets_enhanced();
-        all_gadgets.iter()
+        all_gadgets
+            .iter()
             .filter(|g| g.is_recommended_for_fuzzing())
             .cloned()
             .collect()
@@ -142,7 +165,8 @@ pub fn get_macro_func_gadgets() -> &'static Vec<FuncGadget> {
     static MACRO_GADGETS: OnceCell<Vec<FuncGadget>> = OnceCell::new();
     MACRO_GADGETS.get_or_init(|| {
         let all_gadgets = get_func_gadgets_enhanced();
-        all_gadgets.iter()
+        all_gadgets
+            .iter()
             .filter(|g| g.is_macro())
             .cloned()
             .collect()

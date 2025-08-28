@@ -15,7 +15,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
-use log::{debug, info};
+use log::debug;
 use regex::Regex;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -459,16 +459,14 @@ impl Executor {
             .map(|dir| crate::deopt::utils::read_sort_dir(dir).expect("read dir should not fial"))
             .collect();
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
-        let chunk_num: usize = 20;
-
-        for (chunk_index, corpus_files_chunk) in corpus_files.chunks(chunk_num).enumerate() {
-            let idle_cpu_count = get_idle_cpu_count();
-            let pool = ThreadPool::new(idle_cpu_count);
-
-            for (inner_index, corpus_file) in corpus_files_chunk.iter().enumerate() {
-                let id = chunk_index * chunk_num + inner_index;
-                let binary = fuzzer_binary.to_path_buf();
-                let corpus_file = corpus_file.to_path_buf();
+        let len = corpus_files.len();
+        let binary = fuzzer_binary.to_path_buf();
+        use rayon::prelude::*;
+        corpus_files
+            .par_iter()
+            .enumerate()
+            .for_each(|(id, corpus_file)| {
+                let executor = self.clone();
                 let corpus_name = corpus_file
                     .file_name()
                     .expect("file name of corpus file should not be empty")
@@ -480,18 +478,12 @@ impl Executor {
                 ]
                 .iter()
                 .collect();
-                let len = corpus_files.len();
-                let executor = self.clone();
-
-                pool.execute(move || {
-                    executor
-                        .execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
-                        .unwrap();
-                    log::trace!("execute fuzz_cov on corpus finished {id}/{}", len);
-                });
-            }
-            pool.join();
-        }
+                if let Err(e) = executor.execute_cov_fuzzer(&binary, corpus_file, &profraw_file) {
+                    log::error!("execute fuzz_cov failed for {}: {}", corpus_name, e);
+                } else {
+                    log::trace!("execute fuzz_cov on corpus finished {}/{}", id + 1, len);
+                }
+            });
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -568,6 +560,18 @@ impl Executor {
         let output = child.wait_with_output()?;
         if !output.status.success() {
             eyre::bail!("Fail to merge corpus in {fuzzer_binary:?}")
+        }
+        if !control_file.exists() {
+            log::error!("control file {control_file:?} does not exist!");
+            // look at the corpus directory, if it's empty, print a error message
+            let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus)?;
+            if corpus_files.is_empty() {
+                log::error!("Corpus directory {corpus:?} is empty!");
+            } else {
+                log::debug!("The length of corpus files is {}", corpus_files.len());
+            }
+        } else {
+            log::debug!("control file {control_file:?} exists!");
         }
         std::fs::remove_dir_all(minimize_dir)?;
         Ok(())

@@ -4,7 +4,7 @@ use crate::{
     deopt::utils::get_file_dirname,
     execution::{ast::remove_duplicate_definition, logger::ProgramError, Executor},
     feedback::{clang_coverage::CodeCoverage, observer::Observer},
-    program::{serde::Deserialize as PDeserialize, serde::Serialize as PSerialize, Program},
+    program::{serde::Serialize as PSerialize, Program},
 };
 use eyre::{Context, Result};
 use once_cell::sync::OnceCell;
@@ -614,10 +614,12 @@ impl Deopt {
         Ok(names)
     }
 
+    #[allow(static_mut_refs)]
     pub fn get_pch_names() -> Result<&'static Vec<String>> {
         Ok(unsafe { crate::PCH_NAMES.get_or_init(|| Deopt::init_pch_file_names().unwrap()) })
     }
 
+    #[allow(static_mut_refs)]
     pub fn get_pch_names_mut() -> Result<&'static mut Vec<String>> {
         Ok(unsafe { crate::PCH_NAMES.get_mut().unwrap() })
     }
@@ -858,6 +860,7 @@ pub mod utils {
         })
     }
 
+    #[allow(static_mut_refs)]
     pub fn get_library_headers(deopt: &Deopt) -> Result<Vec<String>> {
         if let Some(headers) = unsafe { LIBRARY_HEADERS.get() } {
             return Ok(headers.clone());
@@ -870,7 +873,7 @@ pub mod utils {
             headers.push("fstream".to_string());
             headers.push("iostream".to_string());
             headers.push("sstream".to_string());
-            unsafe { LIBRARY_HEADERS.set(headers.clone()) };
+            unsafe { let _ = LIBRARY_HEADERS.set(headers.clone()); };
             Ok(headers)
         }
     }
