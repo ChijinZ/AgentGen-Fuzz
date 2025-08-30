@@ -1,14 +1,12 @@
 use crate::{
-    config::{get_config, get_library_name, MAX_FUZZ_TIME},
+    config::{get_config, MAX_FUZZ_TIME},
     deopt::utils::get_file_dirname,
-    feedback::clang_coverage::{
-        CorporaFeatures, GlobalFeature,
-    },
+    feedback::clang_coverage::{CorporaFeatures, GlobalFeature},
     program::{serde::Serialize, transform::Transformer, Program},
     Deopt,
 };
 use eyre::Result;
-use log::{debug, info};
+use log::{debug, error, info};
 use rayon::prelude::*;
 use std::{
     path::{Path, PathBuf},
@@ -132,8 +130,19 @@ impl Executor {
         )?;
 
         // Sanitize the fuzzer by its reached lines
-        let has_err = crate::feedback::clang_coverage::utils::sanitize_by_fuzzer_coverage(program_path, &self.deopt, &coverage)?;
+        let has_err = crate::feedback::clang_coverage::utils::sanitize_by_fuzzer_coverage(
+            program_path,
+            &self.deopt,
+            &coverage,
+        )?;
         time_logger.log("coverage")?;
+        // check if the corpus dir is empty
+        if corpus_dir.read_dir()?.next().is_none() {
+            return Ok(Some(ProgramError::Coverage(
+                "The corpus dir is empty".to_string(),
+            )));
+        }
+
         self.evolve_corpus(program_path)?;
         // remove the profraw dir to avoid the huge disk cost.
         std::fs::remove_dir_all(corpus_dir)?;
@@ -207,120 +216,62 @@ impl Executor {
         Ok(res)
     }
 
-    /// Using multi-process to run a fixed size of batch of programs, and check the program correctness.
-    pub fn concurrent_check_batch(
-        &self,
-        programs: &[PathBuf],
-        core: usize,
-    ) -> Result<Vec<Option<ProgramError>>> {
-        let mut childs = Vec::new();
-        for i in 0..core {
-            if i >= programs.len() {
-                break;
-            }
-            let max_child_thread_spawn = 2usize;
-            let program = programs.get(i).unwrap();
-            let child = Command::new("cargo")
-                .env("RUST_BACKTRACE", "full")
-                .arg("run")
-                .arg("-q")
-                .arg("--bin")
-                .arg("harness")
-                .arg("--")
-                .arg(get_library_name())
-                .arg("check")
-                .arg(program)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .env("RAYON_NUM_THREADS", max_child_thread_spawn.to_string())
-                .spawn()
-                .expect("failed to execute the concurrent transform process");
-            childs.push(child);
-        }
-        let mut has_errs: Vec<Option<ProgramError>> = Vec::new();
-        // for each child process, wait output and log the error reason.
-        for (i, child) in childs.into_iter().enumerate() {
-            let output = child.wait_with_output().expect("command wasn't running");
-            let program = programs.get(i).unwrap();
-            if !output.status.success() {
-                let stdout_msg = String::from_utf8_lossy(&output.stdout);
-                let stderr_msg = String::from_utf8_lossy(&output.stderr);
-                let err_msg = format!("STDOUT:\n{}\n\nSTDERR:\n{}", stdout_msg, stderr_msg);
-                
-                let p_err = serde_json::from_str::<ProgramError>(&err_msg);
-                if let Ok(err) = p_err {
-                    has_errs.push(Some(err));
-                } else {
-                    has_errs.push(Some(ProgramError::Fuzzer(err_msg)));
-                }
-                log::trace!("error: {program:?}");
-            } else {
-                has_errs.push(None);
-                log::trace!("correct: {program:?}");
-            }
-        }
-        Ok(has_errs)
-    }
-
     ///Utilize multi-process to check the correctness of programs concurrently.
     pub fn concurrent_check(
         &self,
         programs: &[PathBuf],
         _core: usize,
     ) -> Result<Vec<Option<ProgramError>>> {
-        // let mut has_errs = Vec::new();
-        // let mut batch = Vec::new();
-        // for (i, program) in programs.iter().enumerate() {
-        //     let i = i + 1;
-        //     batch.push(program.clone());
-        //     if i % core == 0 || i == programs.len() {
-        //         let res = self.concurrent_check_batch(&batch, core)?;
-        //         has_errs.extend(res);
-        //         batch.clear();
-        //     }
-        // }
         let has_errs: Vec<Option<ProgramError>> = programs
             .par_iter()
-            .flat_map(|program| {
+            .map(|program| {
                 info!("check program: {:?}", program);
                 let start_time = std::time::Instant::now();
-                let task = vec![program.clone()];
-                let res = self.concurrent_check_batch(&task, 1).unwrap();
+                let res = self.check_program_is_correct(program);
                 info!(
-                    "check program: {:?}; time: {:?}; no error: {}",
+                    "check program: {:?}; time: {:?}; result: {:?}",
                     program,
                     start_time.elapsed(),
-                    res[0].is_none()
+                    res
                 );
-                if let Some(err) = &res[0] {
-                    match err {
-                        ProgramError::Syntax(e) => {
-                            debug!("syntax error");
-                            debug!("{}", e);
+                let result_for_return = if let Ok(ok_result) = res {
+                    if let Some(err) = &ok_result {
+                        match err {
+                            ProgramError::Syntax(e) => {
+                                debug!("syntax error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Link(e) => {
+                                debug!("link error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Execute(e) => {
+                                debug!("execute error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Fuzzer(e) => {
+                                debug!("fuzzer error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Coverage(e) => {
+                                debug!("coverage error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Hang(e) => {
+                                debug!("hang error");
+                                debug!("{}", e);
+                            }
                         }
-                        ProgramError::Link(e) => {
-                            debug!("link error");
-                            debug!("{}", e);
-                        }
-                        ProgramError::Execute(e) => {
-                            debug!("execute error");
-                            debug!("{}", e);
-                        }
-                        ProgramError::Fuzzer(e) => {
-                            debug!("fuzzer error");
-                            debug!("{}", e);
-                        }
-                        ProgramError::Coverage(e) => {
-                            debug!("coverage error");
-                            debug!("{}", e);
-                        }
-                        ProgramError::Hang(e) => {
-                            debug!("hang error");
-                            debug!("{}", e);
-                        }
-                    }
+                    };
+                    ok_result
+                } else {
+                    error!("Failed to check program: {:?}, error: {:?}", program, res);
+                    Some(ProgramError::Syntax(
+                        "Something happened and raise error during check_program_is_correct"
+                            .to_string(),
+                    ))
                 };
-                res
+                result_for_return
             })
             .collect();
         Ok(has_errs)
@@ -328,7 +279,9 @@ impl Executor {
 
     // Evolving the fuzzing corpus by finding the new coverage corpus files and merge them in shared corpus.
     fn evolve_corpus(&self, program_path: &Path) -> Result<()> {
-        log::debug!("Evolve fuzzing corpus by merge new coverage corpora, program: {program_path:?}");
+        log::debug!(
+            "Evolve fuzzing corpus by merge new coverage corpora, program: {program_path:?}"
+        );
         let work_dir = crate::deopt::utils::get_file_dirname(program_path);
         let time_logger = TimeUsage::new(work_dir.clone());
         let fuzzer_binary = program_path.with_extension("evo.out");
