@@ -2353,3 +2353,155 @@ impl PartialOrd for BottleneckFunction {
         Some(self.cmp(other))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MinBinaryHeap, BottleneckFunction, InstrumentedFunction, ConditionalJump};
+
+    #[test]
+    fn min_heap_basic_pop_order() {
+        let mut heap: MinBinaryHeap<i32> = MinBinaryHeap::new();
+        for v in [5, 1, 3, 2, 4] {
+            heap.push(v);
+        }
+        let mut popped: Vec<i32> = Vec::new();
+        while !heap.is_empty() {
+            popped.push(heap.pop_min().unwrap());
+        }
+        assert_eq!(popped, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn min_heap_with_duplicates_and_negatives() {
+        let mut heap: MinBinaryHeap<i32> = MinBinaryHeap::new();
+        for v in [0, -2, -2, 3, 1, 1, -1] {
+            heap.push(v);
+        }
+        let mut popped: Vec<i32> = Vec::new();
+        while let Some(v) = heap.pop_min() {
+            popped.push(v);
+        }
+        assert_eq!(popped, vec![-2, -2, -1, 0, 1, 1, 3]);
+    }
+
+    #[test]
+    fn min_heap_len_and_is_empty() {
+        let mut heap: MinBinaryHeap<u32> = MinBinaryHeap::new();
+        assert!(heap.is_empty());
+        assert_eq!(heap.len(), 0);
+        heap.push(10);
+        heap.push(5);
+        assert!(!heap.is_empty());
+        assert_eq!(heap.len(), 2);
+        assert_eq!(heap.pop_min(), Some(5));
+        assert_eq!(heap.len(), 1);
+        assert_eq!(heap.pop_min(), Some(10));
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn min_heap_serde_roundtrip() {
+        let mut heap: MinBinaryHeap<i32> = MinBinaryHeap::new();
+        for v in [10, 1, 7, 3] {
+            heap.push(v);
+        }
+        let s = serde_json::to_string(&heap).unwrap();
+        let mut de_heap: MinBinaryHeap<i32> = serde_json::from_str(&s).unwrap();
+        let mut popped: Vec<i32> = Vec::new();
+        while let Some(v) = de_heap.pop_min() {
+            popped.push(v);
+        }
+        assert_eq!(popped, vec![1, 3, 7, 10]);
+    }
+
+    fn make_instrumented_function(func_index: usize, signature: &str) -> InstrumentedFunction {
+        InstrumentedFunction {
+            name: format!("func_{}", func_index),
+            signature: signature.to_string(),
+            return_type: "void".to_string(),
+            parameters: vec!["int".to_string()],
+            start_line: 1,
+            start_scope_line: 1,
+            end_line: 10,
+            file_path: "/tmp/dummy.c".to_string(),
+            func_index,
+        }
+    }
+
+    fn make_bottleneck(
+        func_index: usize,
+        distance: u64,
+        jumps_left: u64,
+        lines_inc: u64,
+    ) -> BottleneckFunction {
+        BottleneckFunction {
+            function: make_instrumented_function(func_index, &format!("sig_{}", func_index)),
+            most_relevant_driver_id: 0,
+            most_relevant_api_id: 0,
+            most_relevant_caller_id: 0,
+            most_relevant_path: Vec::<ConditionalJump>::new(),
+            number_of_uncover_jumps_along_the_path: jumps_left,
+            number_of_lines_this_func_will_increase: lines_inc,
+            thought_of_cover_it: None,
+            distance_to_main_entry: distance,
+        }
+    }
+
+    #[test]
+    fn min_heap_bottleneck_ordering() {
+        let mut heap: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
+        // Distances: B(0), D/C/A(1); tie-breaker by jumps_left then lines_inc
+        let a = make_bottleneck(1, 1, 3, 100);
+        let b = make_bottleneck(2, 0, 10, 1);
+        let c = make_bottleneck(3, 1, 2, 100);
+        let d = make_bottleneck(4, 1, 2, 50);
+
+        heap.push(a);
+        heap.push(b);
+        heap.push(c);
+        heap.push(d);
+
+        let mut popped: Vec<(u64, u64, u64)> = Vec::new();
+        while let Some(v) = heap.pop_min() {
+            popped.push((
+                v.distance_to_main_entry,
+                v.number_of_uncover_jumps_along_the_path,
+                v.number_of_lines_this_func_will_increase,
+            ));
+        }
+
+        assert_eq!(
+            popped,
+            vec![
+                (0, 10, 1),  // b
+                (1, 2, 50),  // d
+                (1, 2, 100), // c
+                (1, 3, 100), // a
+            ]
+        );
+    }
+
+    #[test]
+    fn min_heap_bottleneck_serde_roundtrip() {
+        let mut heap: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
+        let x = make_bottleneck(10, 5, 4, 30);
+        let y = make_bottleneck(11, 2, 1, 100);
+        let z = make_bottleneck(12, 2, 1, 10);
+        heap.push(x);
+        heap.push(y);
+        heap.push(z);
+
+        let s = serde_json::to_string(&heap).unwrap();
+        let mut de_heap: MinBinaryHeap<BottleneckFunction> = serde_json::from_str(&s).unwrap();
+        let mut popped: Vec<(u64, u64, u64)> = Vec::new();
+        while let Some(v) = de_heap.pop_min() {
+            popped.push((
+                v.distance_to_main_entry,
+                v.number_of_uncover_jumps_along_the_path,
+                v.number_of_lines_this_func_will_increase,
+            ));
+        }
+        // y and z tie on distance/jumps; z has fewer lines -> z first
+        assert_eq!(popped, vec![(2, 1, 10), (2, 1, 100), (5, 4, 30)]);
+    }
+}
