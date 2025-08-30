@@ -41,6 +41,7 @@ fn refine_bottlenecks(
     deopt: &mut Deopt,
     instrumention_monitor: &MyInstrumentationMonitor,
     executor: &Executor,
+    observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Vec<BottleneckAndDriver> {
     let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
@@ -77,10 +78,11 @@ fn refine_bottlenecks(
             info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
             let mut program: Program = Program::new(&driver_from_llm.driver);
             program.id = deopt.inc_seed_id();
-            let check_res: std::result::Result<(), ProgramError> =
+            let check_res: std::result::Result<(), ProgramError>  =
                 check_and_save_for_program(&program, deopt, executor);
             if check_res.is_ok() {
                 info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
                 new_drivers.push(BottleneckAndDriver {
                     bottleneck_function: bottleneck.clone(),
                     driver_id: program.id,
@@ -100,18 +102,10 @@ fn refine_bottlenecks(
                     ProgramError::Coverage(err) => err,
                 };
                 let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
-                if is_valid_json(&err_msg_str) {
-                    let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
-                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
-                    last_err_program = Some(err_program);
-                    last_err_msg = Some(err_msg_str);
-                } else {
-                    error!(
-                        "error message is not a json. full string:\n{}",
-                        err_msg_str_all
-                    );
-                    break;
-                }
+                let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
+                let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+                last_err_program = Some(err_program);
+                last_err_msg = Some(err_msg_str);
             }
         }
 
@@ -236,6 +230,7 @@ fn init_some_configurations() {
 }
 
 /// check if the driver is correct, save it to the deopt directory
+#[allow(unused)]
 fn check_and_save_for_program(
     program: &Program,
     deopt: &mut Deopt,
@@ -312,7 +307,7 @@ fn update_observer_and_queue_and_its_quality(
 /// it is check_and_save_for_program + update_observer_and_queue_and_its_quality
 #[allow(unused)]
 fn check_and_save_and_update_for_programs(
-    drivers: &[Program],
+drivers: &[Program],
     deopt: &mut Deopt,
     observer: &mut Observer,
     executor: &Executor,
@@ -422,6 +417,7 @@ fn load_deopt_monitor_observer(
     );
 }
 
+#[allow(unused)]
 fn is_valid_json(s: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(s).is_ok()
 }
@@ -605,6 +601,7 @@ fn main() -> Result<()> {
             &mut deopt,
             &instrumention_monitor,
             &executor,
+            &mut observer,
             &mut llm_record_file,
         );
         storage.save_driver_vec(&new_drivers);
