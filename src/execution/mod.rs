@@ -389,7 +389,8 @@ impl Executor {
                     if should_break {
                         child.kill()?;
                         child.wait()?;
-                        log::debug!("fuzzer {fuzzer:?} normally break after {cost_time} seconds");
+                        let real_cost_time = start_time.elapsed().as_secs();
+                        log::debug!("fuzzer {fuzzer:?} normally break after {cost_time} seconds; the real cost time is {real_cost_time} seconds");
                         return Ok(());
                     }
                 }

@@ -8,7 +8,7 @@ use async_openai::types::{
     ChatCompletionRequestMessage, CreateChatCompletionRequest,
 };
 use eyre::Result;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
@@ -74,11 +74,13 @@ fn refine_bottlenecks(
                     continue;
                 }
             };
+            info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
             let mut program: Program = Program::new(&driver_from_llm.driver);
             program.id = deopt.inc_seed_id();
             let check_res: std::result::Result<(), ProgramError> =
                 check_and_save_for_program(&program, deopt, executor);
             if check_res.is_ok() {
+                info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
                 new_drivers.push(BottleneckAndDriver {
                     bottleneck_function: bottleneck.clone(),
                     driver_id: program.id,
@@ -87,6 +89,8 @@ fn refine_bottlenecks(
                 break;
             } else {
                 let program_error: ProgramError = check_res.err().unwrap();
+                error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", 
+                bottleneck.function.signature, program_error);
                 let err_msg_str_all: String = match program_error {
                     ProgramError::Syntax(err) => err,
                     ProgramError::Link(err) => err,
@@ -96,7 +100,6 @@ fn refine_bottlenecks(
                     ProgramError::Coverage(err) => err,
                 };
                 let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
-                debug!("error message: {}", err_msg_str);
                 if is_valid_json(&err_msg_str) {
                     let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
                     let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();

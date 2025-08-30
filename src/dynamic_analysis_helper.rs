@@ -39,9 +39,9 @@ pub const MAX_FUNCS_SIZE: usize = 1 << 20;
 pub const MAX_API_SIZE: usize = 1 << 6;
 
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
-pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 20;
+pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 30;
 
-pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 3; // in seconds
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 1; // in seconds
 
 pub const MAX_REFINE_ITERATION: u64 = 20;
 
