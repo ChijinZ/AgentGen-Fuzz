@@ -1,4 +1,4 @@
-use std::collections::BinaryHeap;
+ 
 // use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use log::{debug, error, info, warn};
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
-    BottleneckFunction, DriverFromLLM, MiscStorage, MyInstrumentationMonitor,
+    BottleneckFunction, DriverFromLLM, MiscStorage, MyInstrumentationMonitor, MinBinaryHeap,
     OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION,
     USEFUL_BOTTLENECK_THRESHOLD,
 };
@@ -37,7 +37,7 @@ use prompt_fuzz::{program, request};
 use regex::Regex;
 
 fn refine_bottlenecks(
-    bottleneck_prior_queue: &mut BinaryHeap<BottleneckFunction>,
+    bottleneck_prior_queue: &mut MinBinaryHeap<BottleneckFunction>,
     deopt: &mut Deopt,
     instrumention_monitor: &MyInstrumentationMonitor,
     executor: &Executor,
@@ -45,7 +45,8 @@ fn refine_bottlenecks(
 ) -> Vec<BottleneckAndDriver> {
     let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
     while !bottleneck_prior_queue.is_empty() {
-        let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop().unwrap();
+        let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop_min().unwrap();
+        info!("refining bottleneck function: {}", bottleneck.function.signature);
         let static_info = instrumention_monitor.static_info.lock().unwrap();
 
         let mut last_err_msg: Option<String> = None;
@@ -564,8 +565,8 @@ fn main() -> Result<()> {
 
     // find the uncovered *bottleneck functions* that can largely increase
     // coverage while likely covered by existing APIs
-    let mut bottleneck_prior_queue: BinaryHeap<BottleneckFunction> = if bottleneck_path.exists() {
-        let bottleneck_prior_queue: BinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
+    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists() {
+        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
         info!("load bottleneck functions from {:?}", bottleneck_path);
         bottleneck_prior_queue
     } else {
@@ -650,7 +651,7 @@ fn main() -> Result<()> {
     );
 
     let current_cov = observer.dump_global_states();
-    info!("current coverage: {:?}", current_cov);
+    info!("coverage after refine: {:?}", current_cov);
 
     // check if the bottleneck functions are covered by the new drivers
     let mut covered_func_num: u64 = 0;

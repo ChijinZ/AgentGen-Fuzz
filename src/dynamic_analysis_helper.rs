@@ -1,5 +1,5 @@
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::CString,
     fmt,
@@ -81,6 +81,66 @@ impl std::error::Error for RefineError {}
 impl From<io::Error> for RefineError {
     fn from(e: io::Error) -> Self {
         RefineError::Io(e)
+    }
+}
+
+// A light-weight min-heap wrapper backed by BinaryHeap<Reverse<T>>
+#[derive(Clone, Default, Debug)]
+pub struct MinBinaryHeap<T: Ord>(BinaryHeap<Reverse<T>>);
+
+impl<T: Ord> MinBinaryHeap<T> {
+    pub fn new() -> Self {
+        Self(BinaryHeap::new())
+    }
+
+    pub fn push(&mut self, item: T) {
+        self.0.push(Reverse(item));
+    }
+
+    pub fn pop_min(&mut self) -> Option<T> {
+        self.0.pop().map(|Reverse(x)| x)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<T> Serialize for MinBinaryHeap<T>
+where
+    T: Serialize + Ord,
+{
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0.iter() {
+            seq.serialize_element(&item.0)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de, T> Deserialize<'de> for MinBinaryHeap<T>
+where
+    T: Deserialize<'de> + Ord,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let vec: Vec<T> = Vec::deserialize(deserializer)?;
+        let mut heap: BinaryHeap<Reverse<T>> = BinaryHeap::new();
+        for v in vec {
+            heap.push(Reverse(v));
+        }
+        Ok(MinBinaryHeap(heap))
     }
 }
 
@@ -274,7 +334,7 @@ pub fn generate_driver_for_bottleneck(
 }
 
 pub fn save_bottleneck_functions(
-    bottleneck_functions: &BinaryHeap<BottleneckFunction>,
+    bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
     misc_dir_path: &PathBuf,
 ) {
     let file_path = misc_dir_path.join("bottleneck_functions.json");
@@ -283,11 +343,11 @@ pub fn save_bottleneck_functions(
     serde_json::to_writer(writer, bottleneck_functions).unwrap();
 }
 
-pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> BinaryHeap<BottleneckFunction> {
+pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<BottleneckFunction> {
     let file_path = misc_dir_path.join("bottleneck_functions.json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
-    let bottleneck_functions: BinaryHeap<BottleneckFunction> =
+    let bottleneck_functions: MinBinaryHeap<BottleneckFunction> =
         serde_json::from_reader(reader).unwrap();
     bottleneck_functions
 }
@@ -352,11 +412,11 @@ impl MiscStorage {
             .open(self.llm_record_path())
     }
 
-    pub fn save_bottleneck_functions(&self, bottleneck_functions: &BinaryHeap<BottleneckFunction>) {
+    pub fn save_bottleneck_functions(&self, bottleneck_functions: &MinBinaryHeap<BottleneckFunction>) {
         save_bottleneck_functions(bottleneck_functions, &self.base)
     }
 
-    pub fn load_bottleneck_functions(&self) -> BinaryHeap<BottleneckFunction> {
+    pub fn load_bottleneck_functions(&self) -> MinBinaryHeap<BottleneckFunction> {
         load_bottleneck_functions(&self.base)
     }
 
@@ -693,8 +753,8 @@ pub fn find_bottleneck_functions(
     branch_distance_threshold: u64,
     useful_bottleneck_theshold: u64,
     prompt_record_file: &mut std::fs::File,
-) -> BinaryHeap<BottleneckFunction> {
-    let mut result: BinaryHeap<BottleneckFunction> = BinaryHeap::new();
+) -> MinBinaryHeap<BottleneckFunction> {
+    let mut result: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
 
     let oss_uncovered_functions: Vec<FuzzIntrospectorFunction> =
         inspector.get_uncovered_function_info();
@@ -896,10 +956,10 @@ pub fn find_bottleneck_functions(
         }
     }
 
-    let mut filter_result: BinaryHeap<BottleneckFunction> = BinaryHeap::new();
+    let mut filter_result: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
 
     while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
-        let mut bottleneck: BottleneckFunction = result.pop().unwrap();
+        let mut bottleneck: BottleneckFunction = result.pop_min().unwrap();
         let easy_check =
             is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
         let (is_easy, thought) = match easy_check {
