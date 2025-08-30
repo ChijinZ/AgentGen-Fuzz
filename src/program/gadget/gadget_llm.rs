@@ -298,14 +298,14 @@ Focus on:
 
 Be thorough but selective - only include APIs that would be useful for fuzzing.
 
-The API signature **should be complete and correct**, including **ALL parameters and ALL return type**. Otherwise, it's not a valid API and I cannot use it for fuzzing.
+The API signature should be complete and correct, including **ALL parameters and ALL return type**. Otherwise, it's not a valid API and I cannot use it for fuzzing.
 
-Some examples for macro:
+two concrete examples for judging whether a macro is recommended for fuzzing:
 ```c
-#define PREMUL_SH(m)           ((m) << 23)  // This is a macro, but recommended_for_fuzzing should be false because it's too simple
+#define PREMUL_SH(m)           ((m) << 23)  // This is a macro; the parameter type of m should be int; recommended_for_fuzzing should be false because it's too simple
 
 #define vpx_codec_dec_init(ctx, iface, cfg, flags) \
-  vpx_codec_dec_init_ver(ctx, iface, cfg, flags, VPX_DECODER_ABI_VERSION) // This is a macro, and recommended_for_fuzzing should be true because the function it expands to is worth fuzzing
+  vpx_codec_dec_init_ver(ctx, iface, cfg, flags, VPX_DECODER_ABI_VERSION) // This is a macro; the parameters' types should look at the function it expands to; recommended_for_fuzzing should be true because the function it expands to is worth fuzzing
 ```
 
 Strict formatting rules:
