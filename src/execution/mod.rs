@@ -400,6 +400,98 @@ impl Executor {
         }
     }
 
+    /// Run libFuzzer continuously until `timeout` seconds.
+    /// If the fuzzer exits before the timeout, automatically restart it and continue.
+    /// Unlike `execute_fuzzer`, this version does not use MIN_FUZZ_TIME coverage checks.
+    pub fn execute_fuzzer_until_timeout(
+        &self,
+        fuzzer: &Path,
+        corpus: Vec<&Path>,
+        timeout: u64,
+    ) -> Result<()> {
+        let dict = self.deopt.get_library_build_dict_path()?;
+
+        let work_dir = fuzzer.parent().unwrap();
+        let log_file: PathBuf = [PathBuf::from(work_dir), "fuzz.log".into()]
+            .iter()
+            .collect();
+
+        let mut base_args: Vec<OsString> = corpus
+            .iter()
+            .map(|x| x.as_os_str().to_os_string())
+            .collect();
+        if dict.exists() {
+            let dict_arg = format!("-dict={}", dict.to_string_lossy());
+            base_args.push(OsString::from(dict_arg));
+        }
+        base_args.push(OsString::from(format!("-detect_leaks=0")));
+
+        let start_time = std::time::Instant::now();
+        loop {
+            let elapsed = start_time.elapsed().as_secs();
+            if elapsed >= timeout {
+                return Ok(());
+            }
+
+            // open log in append mode to preserve history across restarts
+            let stderr_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_file)?;
+
+            let mut child = self.spawn(
+                fuzzer,
+                base_args.clone(),
+                vec![],
+                None,
+                Some(stderr_file.into()),
+                false,
+            );
+
+            // monitor this run until it exits or global timeout is reached
+            loop {
+                let cost_time = start_time.elapsed().as_secs();
+                if cost_time >= timeout {
+                    // time's up; stop this run and return
+                    child.kill().ok();
+                    child.wait().ok();
+                    return Ok(());
+                }
+
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            log::debug!(
+                                "fuzzer {:?} exited with code: {:?}",
+                                fuzzer,
+                                status.code()
+                            );
+                            if let Some(childerr) = child.stderr.take() {
+                                let err_msg = get_child_err(childerr);
+                                log::debug!("Error: {err_msg}");
+                            }
+                        }
+                        // break inner loop to restart if time remains
+                        break;
+                    }
+                    Ok(None) => {
+                        log::trace!("{:?} running.", fuzzer);
+                    }
+                    Err(e) => {
+                        log::warn!("error attempting to wait: {e}");
+                        // on error, break to restart
+                        break;
+                    }
+                }
+
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+
+            // small delay before restart to avoid tight loop
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     pub fn execute_cov_fuzzer(
         &self,
         fuzzer_binary: &Path,

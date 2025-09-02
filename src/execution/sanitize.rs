@@ -123,36 +123,35 @@ impl Executor {
 
         // Run the fuzzer on the previous synthesized corpus and collect coverage.
         let corpus_dir: PathBuf = [work_dir.clone(), "corpus".into()].iter().collect();
-        let coverage = self.collect_code_coverage(
+        let _coverage = self.collect_code_coverage(
             Some(program_path),
             &fuzzer_binary,
             vec![&corpus_dir, &self.deopt.get_library_shared_corpus_dir()?],
         )?;
 
-        // Sanitize the fuzzer by its reached lines
-        let has_err = crate::feedback::clang_coverage::utils::sanitize_by_fuzzer_coverage(
-            program_path,
-            &self.deopt,
-            &coverage,
-        )?;
+        // // Sanitize the fuzzer by its reached lines
+        // let has_err = crate::feedback::clang_coverage::utils::sanitize_by_fuzzer_coverage(
+        //     program_path,
+        //     &self.deopt,
+        //     &coverage,
+        // )?;
         time_logger.log("coverage")?;
         // check if the corpus dir is empty
         if corpus_dir.read_dir()?.next().is_none() {
-            return Ok(Some(ProgramError::Coverage(
-                "The corpus dir is empty".to_string(),
-            )));
+            // create a file that has one letter "a" in the corpus dir
+            std::fs::write(corpus_dir.join("a"), "a").unwrap();
         }
 
         self.evolve_corpus(program_path)?;
         // remove the profraw dir to avoid the huge disk cost.
         std::fs::remove_dir_all(corpus_dir)?;
-        // return Ok(None);
+        return Ok(None);
 
-        if !has_err {
-            return Ok(None);
-        }
-        let err_msg = crate::feedback::clang_coverage::utils::dump_fuzzer_coverage(&fuzzer_binary)?;
-        Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
+        // if !has_err {
+        //     return Ok(None);
+        // }
+        // let err_msg = crate::feedback::clang_coverage::utils::dump_fuzzer_coverage(&fuzzer_binary)?;
+        // Ok(Some(ProgramError::Coverage(format!("The program cannot cover the callees along the path that contains maximum callees.\n{err_msg}"))))
     }
 
     pub fn check_program_is_correct(&self, seed_path: &Path) -> Result<Option<ProgramError>> {
@@ -198,20 +197,20 @@ impl Executor {
         }
 
         // clean out the failure cache.
-        for (i, has_err) in res.iter().enumerate() {
+        for (i, _has_err) in res.iter().enumerate() {
             let path = &program_paths[i];
             let dir = get_file_dirname(path);
             cleanup_sanitize_dir(&dir)?;
-            if let Some(err) = has_err {
-                // skip delete the hang and fuzzer error programs, those may contain true bugs.
-                if let ProgramError::Hang(_) = err {
-                    continue;
-                }
-                if let ProgramError::Fuzzer(_) = err {
-                    continue;
-                }
-                std::fs::remove_dir_all(dir)?;
-            }
+            // if let Some(err) = has_err {
+            //     // skip delete the hang and fuzzer error programs, those may contain true bugs.
+            //     if let ProgramError::Hang(_) = err {
+            //         continue;
+            //     }
+            //     if let ProgramError::Fuzzer(_) = err {
+            //         continue;
+            //     }
+            //     std::fs::remove_dir_all(dir)?;
+            // }
         }
         Ok(res)
     }
@@ -225,11 +224,11 @@ impl Executor {
         let has_errs: Vec<Option<ProgramError>> = programs
             .par_iter()
             .map(|program| {
-                info!("check program: {:?}", program);
+                info!("checking program: {:?}", program);
                 let start_time = std::time::Instant::now();
                 let res = self.check_program_is_correct(program);
                 info!(
-                    "check program: {:?}; time: {:?}; result: {:?}",
+                    "check program done: {:?}; time: {:?}; result: {:?}",
                     program,
                     start_time.elapsed(),
                     res

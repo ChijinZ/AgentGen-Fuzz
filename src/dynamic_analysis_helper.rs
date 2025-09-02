@@ -41,9 +41,10 @@ pub const MAX_API_SIZE: usize = 1 << 6;
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 30;
 
-pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 1; // in seconds
+pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
+pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
 
-pub const MAX_REFINE_ITERATION: u64 = 20;
+pub const MAX_REFINE_ITERATION: u64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
@@ -169,6 +170,7 @@ pub fn generate_driver_for_bottleneck(
     prompt_record_file: &mut std::fs::File,
     last_error_msg: &Option<String>,
     last_error_program: &Option<String>,
+    last_thought: &Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
@@ -259,12 +261,26 @@ pub fn generate_driver_for_bottleneck(
             bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
         );
     if last_error_msg.is_some() {
+        let full_err_msg: &String = last_error_msg.as_ref().unwrap();
+        let truncated_err_msg: String = if full_err_msg.len() > 700 {
+            format!("{}...", &full_err_msg[..700])
+        } else {
+            full_err_msg.clone()
+        };
         user_prompt_str = format!(
             "{}\n{}",
             user_prompt_str,
             config::ADJUST_ERROR_GENERATION_TEMPLATE
-                .replace("{error_message}", last_error_msg.as_ref().unwrap())
+                .replace("{error_message}", &truncated_err_msg)
                 .replace("{error_program}", last_error_program.as_ref().unwrap())
+        );
+    }
+
+    if last_thought.is_some() {
+        user_prompt_str = format!(
+            "{}\nThe thought of your last iteration:\n----------------------\n{}\n----------------------",
+            user_prompt_str,
+            last_thought.as_ref().unwrap()
         );
     }
 
@@ -412,7 +428,10 @@ impl MiscStorage {
             .open(self.llm_record_path())
     }
 
-    pub fn save_bottleneck_functions(&self, bottleneck_functions: &MinBinaryHeap<BottleneckFunction>) {
+    pub fn save_bottleneck_functions(
+        &self,
+        bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
+    ) {
         save_bottleneck_functions(bottleneck_functions, &self.base)
     }
 
@@ -666,47 +685,89 @@ fn get_distance_from_main_entry(
     target_func_index: usize,
     static_info: &StaticInfoFromInstrumentation,
     dynamic_info: &DynamicInfoForAnalysis,
-) -> u64 {
+) -> (u64, Option<Vec<String>>) {
     // Ensure the function is covered in the dynamic info
     assert!(dynamic_info.is_function_covered(target_func_index));
 
-    // Find the entry function index
-    let entry_function_index: usize = static_info
-        .funcs
-        .iter()
-        .position(|f| f.name == "LLVMFuzzerTestOneInput")
-        .expect("LLVMFuzzerTestOneInput not found");
+    let mut best_distance: u64 = u64::MAX;
+    let mut best_path: Option<Vec<String>> = None;
 
-    // Use BFS to find the shortest **covered** path from the entry function to the given function
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back((entry_function_index, 0)); // (current function index, distance)
-
-    while let Some((current_func_index, distance)) = queue.pop_front() {
-        if current_func_index == target_func_index {
-            return distance;
-        }
-
-        if visited.contains(&current_func_index) {
+    // iterate the static info.funcs and find all the functions that have the name "LLVMFuzzerTestOneInput"
+    // this is because we have observed that in the merged static_info, there are several functions that have
+    // the name "LLVMFuzzerTestOneInput". This is not a bug, because out merge strategy is based on the name,
+    // and the file path etc. The file paths of different binaries are different, so the entry functions are
+    // not the same.
+    for func in static_info.funcs.iter() {
+        if func.name != "LLVMFuzzerTestOneInput" {
             continue;
         }
-        visited.insert(current_func_index);
+        // Find the entry function index
+        let entry_function_index: usize = func.func_index;
+        // Use BFS to find the shortest **covered** path from the entry function to the given function
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut distance_map: HashMap<usize, u64> = HashMap::new();
+        let mut predecessor: HashMap<usize, usize> = HashMap::new();
 
-        let callees = static_info.get_callees_ids(current_func_index);
-        for callee in callees {
-            if dynamic_info.is_function_covered(callee) {
-                queue.push_back((callee, distance + 1));
+        queue.push_back(entry_function_index);
+        distance_map.insert(entry_function_index, 0);
+
+        while let Some(current_func_index) = queue.pop_front() {
+            let distance: u64 = *distance_map.get(&current_func_index).unwrap();
+
+            if current_func_index == target_func_index {
+                if distance < best_distance {
+                    best_distance = distance;
+                    // reconstruct path from entry to target
+                    let mut path_rev: Vec<usize> = Vec::new();
+                    let mut node: usize = current_func_index;
+                    path_rev.push(node);
+                    while node != entry_function_index {
+                        if let Some(prev) = predecessor.get(&node) {
+                            node = *prev;
+                            path_rev.push(node);
+                        } else {
+                            break;
+                        }
+                    }
+                    path_rev.reverse();
+                    // map indices to function signatures
+                    let path_signatures: Vec<String> = path_rev
+                        .iter()
+                        .map(|idx| static_info.funcs.get(*idx).unwrap().signature.clone())
+                        .collect();
+                    best_path = Some(path_signatures);
+                }
+                break;
+            }
+
+            if visited.contains(&current_func_index) {
+                continue;
+            }
+            visited.insert(current_func_index);
+
+            let callees = static_info.get_callees_ids(current_func_index);
+            for callee in callees {
+                if !dynamic_info.is_function_covered(callee) {
+                    continue;
+                }
+                if !distance_map.contains_key(&callee) {
+                    distance_map.insert(callee, distance + 1);
+                    predecessor.insert(callee, current_func_index);
+                    queue.push_back(callee);
+                }
             }
         }
     }
-
-    // perhaps the actual dynamic path contains some indirect calls that are not captured in
-    // the static call graph. we just print a warning and return a large distance.
-    warn!(
+    if best_distance == u64::MAX {
+        // perhaps the actual dynamic path contains some indirect calls that are not captured in
+        // the static call graph. we just print a warning and return a large distance.
+        warn!(
         "No explicit path found from entry function to target function {}. Returning a large distance.",
         target_func_index
     );
-    return u64::MAX;
+    }
+    return (best_distance, best_path);
 }
 
 /// get potential lines that can be newly covered if the function is covered.
@@ -938,7 +999,7 @@ pub fn find_bottleneck_functions(
             };
 
             // find the distance from the main entry (LLVMFuzzerTestOneInput) to the caller
-            let distance_from_main_entry: u64 =
+            let (distance_from_main_entry, path_from_entry) =
                 get_distance_from_main_entry(*caller, &static_info, &dynamic_info);
 
             let bottleneck: BottleneckFunction = BottleneckFunction {
@@ -951,15 +1012,20 @@ pub fn find_bottleneck_functions(
                 number_of_lines_this_func_will_increase: line_of_code,
                 thought_of_cover_it: None,
                 distance_to_main_entry: distance_from_main_entry,
+                path_from_main_entry: path_from_entry,
             };
             result.push(bottleneck);
         }
     }
 
     let mut filter_result: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
+    let mut seen_func_indices: HashSet<usize> = HashSet::new();
 
     while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
         let mut bottleneck: BottleneckFunction = result.pop_min().unwrap();
+        if seen_func_indices.contains(&bottleneck.function.func_index) {
+            continue;
+        }
         let easy_check =
             is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
         let (is_easy, thought) = match easy_check {
@@ -976,6 +1042,7 @@ pub fn find_bottleneck_functions(
             continue;
         }
         bottleneck.thought_of_cover_it = Some(thought);
+        seen_func_indices.insert(bottleneck.function.func_index);
         filter_result.push(bottleneck);
     }
     info!("find {} bottleneck functions", filter_result.len());
@@ -1316,12 +1383,14 @@ impl MyInstrumentationMonitor {
 
     /// run each driver for a while to collect their corpus,
     /// and then use the corpus to collect dynamic information.
-    /// In this way, for each driver, we can collect the dynamic information
+    /// In this way, for each driver, we can collect the dynamic information.
+    /// Besides, we also collect the coverage for each driver.
     pub fn run_drivers_and_collect_dynamic_info(
         &mut self,
         drivers: &[Program],
         executor: &Executor,
         deopt: &Deopt,
+        fuzz_time_out: u64,
     ) {
         let mut driver_paths: Vec<PathBuf> = Vec::new();
         for program in drivers.iter() {
@@ -1353,15 +1422,28 @@ impl MyInstrumentationMonitor {
                     .unwrap();
 
                 // execute fuzzer for duration timeout.
-                let res = executor.execute_fuzzer(
+                let res = executor.execute_fuzzer_until_timeout(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
-                    NORMAL_FUZZ_TIME_OUT,
+                    fuzz_time_out,
                 );
                 if let Err(err) = res {
                     info!("id: {}, error: {:?}", driver.id, err);
                 } else {
                     info!("id: {}, normal run success", driver.id);
+                }
+                // collect coverage for this driver, store it in the profdata file
+                info!("collecting coverage for driver: {:?}", driver.id);
+                let start_time = std::time::Instant::now();
+                let cov_res = executor.collect_code_coverage(
+                    Some(driver_path),
+                    &fuzzer_binary_path,
+                    vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
+                );
+                if let Err(err) = cov_res {
+                    info!("id: {}, error: {:?}, time: {:?}", driver.id, err, start_time.elapsed());
+                } else {
+                    info!("id: {}, time: {:?}", driver.id, start_time.elapsed());
                 }
             });
         info!("normal execution has done for all drivers");
@@ -1423,24 +1505,28 @@ impl MyInstrumentationMonitor {
                         }
                     })
                     .collect();
-                let dynamic_info_collection: Vec<DynamicInfoFromInstrumentation> = input_paths
-                    .into_par_iter()
-                    .map(|input_path| {
-                        let dynamic_info: DynamicInfoFromInstrumentation =
-                            Self::run_an_input_to_collect_dynamic_info(
-                                driver.id,
-                                executor,
-                                &instrumented_binary_path,
-                                &input_path,
-                                self.get_shm_dir(),
-                            );
-                        // accumulated_dynamic_info.merge(&dynamic_info);
-                        // debug!("dynamic info: {:?}", dynamic_info);
-                        dynamic_info
-                    })
-                    .collect();
-                for dynamic_info in dynamic_info_collection.iter() {
-                    accumulated_dynamic_info.merge(dynamic_info);
+                let dynamic_info_collection: Vec<Option<DynamicInfoFromInstrumentation>> =
+                    input_paths
+                        .into_par_iter()
+                        .map(|input_path| {
+                            let dynamic_info: Option<DynamicInfoFromInstrumentation> =
+                                Self::run_an_input_to_collect_dynamic_info(
+                                    driver.id,
+                                    executor,
+                                    &instrumented_binary_path,
+                                    &input_path,
+                                    self.get_shm_dir(),
+                                );
+                            // accumulated_dynamic_info.merge(&dynamic_info);
+                            // debug!("dynamic info: {:?}", dynamic_info);
+                            dynamic_info
+                        })
+                        .collect();
+                for dynamic_info in dynamic_info_collection.into_iter() {
+                    if dynamic_info.is_some() {
+                        let dynamic_info = dynamic_info.unwrap();
+                        accumulated_dynamic_info.merge(&dynamic_info);
+                    }
                 }
 
                 // for entry in std::fs::read_dir(corpus_path).unwrap() {
@@ -1485,7 +1571,7 @@ impl MyInstrumentationMonitor {
         instrumented_binary_path: &PathBuf,
         input_path: &PathBuf,
         tmp_shm_dir_for_dynamic_info: PathBuf,
-    ) -> DynamicInfoFromInstrumentation {
+    ) -> Option<DynamicInfoFromInstrumentation> {
         assert!(
             instrumented_binary_path.exists(),
             "instrumented binary not found"
@@ -1516,7 +1602,7 @@ impl MyInstrumentationMonitor {
             None,
             false,
         );
-        match child.wait_timeout(Duration::from_secs(20)) {
+        match child.wait_timeout(Duration::from_secs(60)) {
             Ok(Some(_status)) => {}
             Ok(None) => {
                 child.kill().unwrap();
@@ -1525,7 +1611,14 @@ impl MyInstrumentationMonitor {
                 info!("id: {}, input_path: {:?}, error: {:?}", id, input_path, err);
             }
         }
-        assert!(dynamic_info_path_buf.exists(), "dynamic info not found");
+        if !dynamic_info_path_buf.exists() {
+            warn!(
+                "id: {}, input_path: {:?}, dynamic info not found",
+                id, input_path
+            );
+            return None;
+        }
+        // assert!(dynamic_info_path_buf.exists(), "dynamic info not found");
 
         let start_time = std::time::Instant::now();
         let dynamic_info: DynamicInfoFromInstrumentation =
@@ -1540,7 +1633,7 @@ impl MyInstrumentationMonitor {
         // remove the dynamic info file
         std::fs::remove_file(&dynamic_info_path_buf).unwrap();
 
-        return dynamic_info;
+        return Some(dynamic_info);
     }
 
     fn get_static_info(project_build_dir: PathBuf) -> Option<StaticInfoFromInstrumentation> {
@@ -2325,6 +2418,7 @@ pub struct BottleneckFunction {
     pub number_of_lines_this_func_will_increase: u64,
     pub thought_of_cover_it: Option<String>,
     pub distance_to_main_entry: u64,
+    pub path_from_main_entry: Option<Vec<String>>,
 }
 
 /// we should first cmp by the distance_to_main_entry,
@@ -2356,7 +2450,7 @@ impl PartialOrd for BottleneckFunction {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinBinaryHeap, BottleneckFunction, InstrumentedFunction, ConditionalJump};
+    use super::{BottleneckFunction, ConditionalJump, InstrumentedFunction, MinBinaryHeap};
 
     #[test]
     fn min_heap_basic_pop_order() {
@@ -2444,6 +2538,7 @@ mod tests {
             number_of_lines_this_func_will_increase: lines_inc,
             thought_of_cover_it: None,
             distance_to_main_entry: distance,
+            path_from_main_entry: None,
         }
     }
 

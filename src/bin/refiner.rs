@@ -1,21 +1,19 @@
- 
+use std::collections::HashSet;
 // use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::vec;
 
-use async_openai::types::{
-    ChatCompletionRequestMessage, CreateChatCompletionRequest,
-};
+use async_openai::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use eyre::Result;
 use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
-    BottleneckFunction, DriverFromLLM, MiscStorage, MyInstrumentationMonitor, MinBinaryHeap,
-    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION,
-    USEFUL_BOTTLENECK_THRESHOLD,
+    BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor,
+    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT,
+    NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::FuncGadget;
@@ -36,7 +34,7 @@ use prompt_fuzz::{program, request};
 // use rayon::prelude::*;
 use regex::Regex;
 
-fn refine_bottlenecks(
+fn generate_drivers_from_bottlenecks(
     bottleneck_prior_queue: &mut MinBinaryHeap<BottleneckFunction>,
     deopt: &mut Deopt,
     instrumention_monitor: &MyInstrumentationMonitor,
@@ -47,11 +45,15 @@ fn refine_bottlenecks(
     let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
     while !bottleneck_prior_queue.is_empty() {
         let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop_min().unwrap();
-        info!("refining bottleneck function: {}", bottleneck.function.signature);
+        info!(
+            "refining bottleneck function: {}",
+            bottleneck.function.signature
+        );
         let static_info = instrumention_monitor.static_info.lock().unwrap();
 
         let mut last_err_msg: Option<String> = None;
         let mut last_err_program: Option<String> = None;
+        let mut last_thought: Option<String> = None;
         let mut refine_iteration = 0;
         let start_time = std::time::Instant::now();
         while refine_iteration < MAX_REFINE_ITERATION {
@@ -63,32 +65,56 @@ fn refine_bottlenecks(
                 llm_record_file,
                 &last_err_msg,
                 &last_err_program,
+                &last_thought,
             );
             let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(
                         "driver generation failed for func {}: {}",
-                        bottleneck.function.signature,
-                        e
+                        bottleneck.function.signature, e
                     );
                     continue;
                 }
             };
-            info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
+            // record last thought for next iteration regardless of success
+            last_thought = Some(driver_from_llm.thought.clone());
+            info!(
+                "generated driver for bottleneck function: {} successfully",
+                bottleneck.function.signature
+            );
             let mut program: Program = Program::new(&driver_from_llm.driver);
             program.id = deopt.inc_seed_id();
-            let check_res: std::result::Result<(), ProgramError>  =
+            let check_res: std::result::Result<(), ProgramError> =
                 check_and_save_for_program(&program, deopt, executor);
             if check_res.is_ok() {
-                info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
-                update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
+                info!(
+                    "checked and saved driver for bottleneck function: {} successfully",
+                    bottleneck.function.signature
+                );
                 new_drivers.push(BottleneckAndDriver {
                     bottleneck_function: bottleneck.clone(),
                     driver_id: program.id,
                     thought: driver_from_llm.thought,
                 });
-                break;
+                let has_new_cov: bool =
+                    update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
+                if has_new_cov {
+                    info!(
+                        "driver {} compiled and fuzzed and brought new coverage; break",
+                        program.id
+                    );
+                    break;
+                } else {
+                    info!(
+                        "driver {} compiled and fuzzed but brought no new coverage; continue refining",
+                        program.id
+                    );
+                    // Provide feedback to next LLM iteration
+                    last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
+                    last_err_program = Some(driver_from_llm.driver);
+                    continue;
+                }
             } else {
                 let program_error: ProgramError = check_res.err().unwrap();
                 error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", 
@@ -154,7 +180,8 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .replace("{project}", &get_library_name())
                     .replace("{gadgets}", &gadget_signature_with_index)
                     .replace("{driver}", &driver_content);
-                let msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System(prompt_str.into());
+                let msg: ChatCompletionRequestMessage =
+                    ChatCompletionRequestMessage::System(prompt_str.into());
                 let req: CreateChatCompletionRequest =
                     request::openai::create_chat_request(vec![msg], None, None).unwrap();
 
@@ -164,7 +191,11 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
 
                 assert_eq!(llm_result.choices.len(), 1);
                 // it will answer with a list of func_gadgets' index, separated by comma. e.g., "1,3,5"
-                let content: String = llm_result.choices[0].message.content.clone().unwrap_or_default();
+                let content: String = llm_result.choices[0]
+                    .message
+                    .content
+                    .clone()
+                    .unwrap_or_default();
                 info!("content: {:?}", content);
                 let func_gadget_indices: Vec<usize> = content
                     .split(",")
@@ -270,12 +301,12 @@ fn update_observer_and_queue_and_its_quality(
     driver: &mut Program,
     deopt: &mut Deopt,
     observer: &mut Observer,
-) {
+) -> bool {
     let coverage = match deopt.get_seed_coverage(driver.id) {
         Ok(coverage) => coverage,
         Err(err) => {
             error!("get seed coverage failed: {:?}", err);
-            return;
+            return false;
         }
     };
 
@@ -287,17 +318,18 @@ fn update_observer_and_queue_and_its_quality(
         Ok(_) => {}
         Err(err) => {
             error!("update quality failed: {:?}", err);
-            return;
+            return false;
         }
     }
     match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
         Ok(_) => {}
         Err(err) => {
             error!("update seed queue failed: {:?}", err);
-            return;
+            return false;
         }
     }
     observer.merge_coverage(&coverage);
+    has_new
 }
 
 /// check if the driver is correct, save it to the deopt directory, and update the
@@ -307,7 +339,7 @@ fn update_observer_and_queue_and_its_quality(
 /// it is check_and_save_for_program + update_observer_and_queue_and_its_quality
 #[allow(unused)]
 fn check_and_save_and_update_for_programs(
-drivers: &[Program],
+    drivers: &[Program],
     deopt: &mut Deopt,
     observer: &mut Observer,
     executor: &Executor,
@@ -424,45 +456,52 @@ fn is_valid_json(s: &str) -> bool {
 
 fn test_openai_connection() -> Result<()> {
     info!("Starting OpenAI connection test...");
-    
+
     // Check environment variable
     let api_key = std::env::var("OPENAI_API_KEY");
     if api_key.is_err() {
         warn!("OPENAI_API_KEY environment variable is not set");
-        return Err(eyre::eyre!("OPENAI_API_KEY environment variable is not set"));
+        return Err(eyre::eyre!(
+            "OPENAI_API_KEY environment variable is not set"
+        ));
     }
     info!("OpenAI API Key is configured");
-    
+
     // Check model configuration
     let model_name = config::OPENAI_MODEL_NAME.get().unwrap();
     info!("Using model: {}", model_name);
-    
+
     // Create runtime
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|_| panic!("Failed to create OpenAI runtime"));
-    
+
     // Create test messages
-    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System("You are a helpful assistant. Please reply briefly.".to_string().into());
-    
-    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::User("Please reply 'OpenAI connection test succeeded'".to_string().into());
-    
+    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System(
+        "You are a helpful assistant. Please reply briefly."
+            .to_string()
+            .into(),
+    );
+
+    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::User(
+        "Please reply 'OpenAI connection test succeeded'"
+            .to_string()
+            .into(),
+    );
+
     // Create request
-    let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
-        vec![system_msg, user_msg], 
-        None,
-        None
-    ) {
-        Ok(req) => req,
-        Err(e) => {
-            error!("Failed to create OpenAI request: {:?}", e);
-            return Err(eyre::eyre!("Failed to create OpenAI request: {:?}", e));
-        }
-    };
-    
+    let req: CreateChatCompletionRequest =
+        match request::openai::create_chat_request(vec![system_msg, user_msg], None, None) {
+            Ok(req) => req,
+            Err(e) => {
+                error!("Failed to create OpenAI request: {:?}", e);
+                return Err(eyre::eyre!("Failed to create OpenAI request: {:?}", e));
+            }
+        };
+
     info!("Sending test request to OpenAI...");
-    
+
     // Send request and get response
     let llm_result = match rt.block_on(request::openai::get_chat_response(req)) {
         Ok(result) => result,
@@ -471,27 +510,30 @@ fn test_openai_connection() -> Result<()> {
             return Err(eyre::eyre!("OpenAI request failed: {:?}", e));
         }
     };
-    
+
     // Verify response
     if llm_result.choices.is_empty() {
         error!("OpenAI returned an empty response");
         return Err(eyre::eyre!("OpenAI returned an empty response"));
     }
-    
-    let content: String = llm_result.choices[0].message.content.clone().unwrap_or_default();
+
+    let content: String = llm_result.choices[0]
+        .message
+        .content
+        .clone()
+        .unwrap_or_default();
     info!("✅ OpenAI connection test succeeded!");
     info!("LLM response: {}", content);
-    
+
     // Check if response contains expected content
     if content.to_lowercase().contains("success") {
         info!("✅ Response content verification passed");
     } else {
         warn!("⚠️  Response content may not match expectations, but connection is working");
     }
-    
+
     Ok(())
 }
-
 
 fn main() -> Result<()> {
     config::init_openai_env();
@@ -499,8 +541,8 @@ fn main() -> Result<()> {
     init_logger()?;
     init_gtl();
     init_some_configurations();
-    
-    // 测试 OpenAI 连接
+
+    // test OpenAI connection
     test_openai_connection()?;
 
     let dir_path = config::CONFIG_INSTANCE
@@ -539,7 +581,7 @@ fn main() -> Result<()> {
         info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
 
         // compile and run each driver to make sure they are correct, and collect their coverage
-        let usable_drivers: Vec<Program> =
+        let mut usable_drivers: Vec<Program> =
             check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
 
         info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
@@ -550,7 +592,13 @@ fn main() -> Result<()> {
             &usable_drivers,
             &executor,
             &deopt,
+            NORMAL_FUZZ_TIME_OUT,
         );
+
+        // update the observer with the new coverage
+        for driver in usable_drivers.iter_mut() {
+            update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
+        }
 
         save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
     } else {
@@ -564,11 +612,14 @@ fn main() -> Result<()> {
 
     // find the uncovered *bottleneck functions* that can largely increase
     // coverage while likely covered by existing APIs
-    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists() {
-        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
+    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
+    {
+        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
+            storage.load_bottleneck_functions();
         info!("load bottleneck functions from {:?}", bottleneck_path);
         bottleneck_prior_queue
     } else {
+        let start_time = std::time::Instant::now();
         let bottleneck_prior_queue = find_bottleneck_functions(
             &introspector,
             &instrumention_monitor,
@@ -577,12 +628,16 @@ fn main() -> Result<()> {
             &mut llm_record_file,
         );
         storage.save_bottleneck_functions(&bottleneck_prior_queue);
+        info!(
+            "collected bottleneck functions. spent time: {}",
+            start_time.elapsed().as_secs()
+        );
         info!("save bottleneck functions to {:?}", bottleneck_path);
         bottleneck_prior_queue
     };
 
     let current_cov = observer.dump_global_states();
-    info!("current coverage: {:?}", current_cov);
+    info!("coverage before refine: {:?}", current_cov);
 
     assert!(
         !bottleneck_prior_queue.is_empty(),
@@ -596,7 +651,8 @@ fn main() -> Result<()> {
         info!("load new drivers from {:?}", new_driver_vec_path);
         new_drivers
     } else {
-        let new_drivers: Vec<BottleneckAndDriver> = refine_bottlenecks(
+        let start_time = std::time::Instant::now();
+        let new_drivers: Vec<BottleneckAndDriver> = generate_drivers_from_bottlenecks(
             &mut bottleneck_prior_queue,
             &mut deopt,
             &instrumention_monitor,
@@ -605,42 +661,37 @@ fn main() -> Result<()> {
             &mut llm_record_file,
         );
         storage.save_driver_vec(&new_drivers);
+        info!(
+            "collected new drivers. spent time: {}",
+            start_time.elapsed().as_secs()
+        );
         info!("save new drivers to {:?}", new_driver_vec_path);
         new_drivers
     };
 
-    // info!("new drivers:");
-    // for bottleneck_and_driver in new_drivers.iter() {
-    //     let driver_str: &String = &bottleneck_and_driver.driver_str;
-    //     info!("{}", driver_str);
-    //     info!("================");
-    // }
+    let mut refined_driver_programs: Vec<Program> = new_drivers
+        .iter()
+        .map(|bottleneck_and_driver| {
+            // get program from driver_id
+            let succ_path = deopt
+                .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+                .unwrap();
+            Program::load_from_path(&succ_path).unwrap()
+        })
+        .collect();
 
-    // let new_driver_programs: Vec<Program> = new_drivers
-    //     .iter()
-    //     .map(|bottleneck_and_driver| {
-    //         info!("{}", bottleneck_and_driver.driver_str);
-    //         info!("================");
-    //         let mut program = Program::new(&bottleneck_and_driver.driver_str);
-    //         info!("{}", program.serialize());
-    //         info!("================");
-    //         program.id = deopt.inc_seed_id();
-    //         program
-    //     })
-    //     .collect();
+    // run drivers for a while to collect their coverage
+    instrumention_monitor.run_drivers_and_collect_dynamic_info(
+        &refined_driver_programs,
+        &executor,
+        &deopt,
+        NEW_DRIVER_FUZZ_TIME_OUT,
+    );
 
-    // let new_usable_driver_program: Vec<Program> = check_and_save_and_update_for_programs(
-    //     &new_driver_programs,
-    //     &mut deopt,
-    //     &mut observer,
-    //     &executor,
-    // );
-
-    // info!(
-    //     "new usable drivers: {}/{}",
-    //     new_usable_driver_program.len(),
-    //     new_driver_programs.len()
-    // );
+    // update the observer with the new coverage
+    for driver in refined_driver_programs.iter_mut() {
+        update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
+    }
 
     let _ = find_bottleneck_functions(
         &introspector,
@@ -655,12 +706,14 @@ fn main() -> Result<()> {
 
     // check if the bottleneck functions are covered by the new drivers
     let mut covered_func_num: u64 = 0;
+    let mut unique_covered_func: HashSet<usize> = HashSet::new();
     for bottleneck_and_driver in new_drivers.iter() {
         let bottlneck_function: &BottleneckFunction = &bottleneck_and_driver.bottleneck_function;
         let is_covered = instrumention_monitor
             .check_if_a_function_covered(bottlneck_function.function.func_index);
         if is_covered {
             covered_func_num += 1;
+            unique_covered_func.insert(bottlneck_function.function.func_index);
         }
     }
     info!(
@@ -668,6 +721,16 @@ fn main() -> Result<()> {
         covered_func_num,
         new_drivers.len()
     );
+    info!(
+        "unique covered bottleneck functions: {}/{}",
+        unique_covered_func.len(),
+        USEFUL_BOTTLENECK_THRESHOLD
+    );
+
+    // save the final observer snapshot to a new file under misc
+    let final_observer_path: PathBuf = misc_path.join(format!("observer_final.json"));
+    observer.save_to_path(&final_observer_path).unwrap();
+    info!("save final observer to {:?}", final_observer_path);
 
     Ok(())
 }

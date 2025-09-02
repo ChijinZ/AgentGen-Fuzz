@@ -17,6 +17,8 @@ use super::{rand::random_sample, Deserialize, Deserializer};
 
 pub mod gadget_llm;
 
+pub const USE_LLM_TO_EXTRACT_GADGETS: bool = false;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FuncGadget {
     pub name: String,
@@ -74,7 +76,7 @@ pub fn get_func_gadgets_enhanced() -> &'static Vec<FuncGadget> {
             "Found {} APIs from traditional AST parsing",
             traditional_count
         );
-        if config::OPENAI_MODEL_NAME.get().is_some() {
+        if USE_LLM_TO_EXTRACT_GADGETS && config::OPENAI_MODEL_NAME.get().is_some() {
             // Get LLM gadgets
             let llm_gadgets = get_func_gadget_with_llm();
             let llm_count = llm_gadgets.len();
@@ -97,13 +99,16 @@ pub fn get_func_gadgets_enhanced() -> &'static Vec<FuncGadget> {
                     merged_gadgets.push(llm_extracted_gadget.clone());
                 } else {
                     // Add additional metadata to existing gadget with LLM version (which has more metadata)
-                    if let Some(existing_index) =
-                        merged_gadgets.iter().position(|g| g.name == llm_extracted_gadget.name)
+                    if let Some(existing_index) = merged_gadgets
+                        .iter()
+                        .position(|g| g.name == llm_extracted_gadget.name)
                     {
                         let existing_gadget = merged_gadgets.get_mut(existing_index).unwrap();
                         existing_gadget.is_macro = llm_extracted_gadget.is_macro;
-                        existing_gadget.expanded_function_name = llm_extracted_gadget.expanded_function_name.clone();
-                        existing_gadget.recommended_for_fuzzing = llm_extracted_gadget.recommended_for_fuzzing;
+                        existing_gadget.expanded_function_name =
+                            llm_extracted_gadget.expanded_function_name.clone();
+                        existing_gadget.recommended_for_fuzzing =
+                            llm_extracted_gadget.recommended_for_fuzzing;
                     }
                 }
             }
