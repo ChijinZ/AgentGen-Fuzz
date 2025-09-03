@@ -5,9 +5,12 @@ NC='\033[0m' # No Color
 set -Eeo pipefail
 set -x
 
-export MY_LLVM_BIN="/home/jin/disk/llvm/llvm-17/release/INSTALL/bin"
-export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
+#export MY_LLVM_BIN="/home/jin/disk/llvm/llvm-17/release/INSTALL/bin"
+#export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
 
+
+export MY_LLVM_BIN="/root/llvm-17/release/INSTALL/bin/"
+export AFLPP_PATH=""
 export PATH="$MY_LLVM_BIN:$AFLPP_PATH:$PATH"
 
 function blue_echo() {
