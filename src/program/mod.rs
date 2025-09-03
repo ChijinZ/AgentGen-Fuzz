@@ -236,7 +236,13 @@ impl Program {
         unique_branches: HashMap<String, Vec<Branch>>,
         deopt: &Deopt,
     ) -> Result<()> {
-        let mut quality = self.compute_quality(deopt)?;
+        let mut quality = match self.compute_quality(deopt) {
+            Ok(quality) => quality,
+            Err(err) => {
+                log::error!("compute quality failed: {}", err);
+                Quality::default()
+            }
+        };
         quality.set_unique_branches(unique_branches);
         self.set_quality(quality.clone());
         Ok(())

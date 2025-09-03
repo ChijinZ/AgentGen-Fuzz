@@ -846,7 +846,9 @@ impl CFGBuilder {
                     }
                     block = new_block;
                 }
-                _ => todo!("{:#?} is unimplemented", curr),
+                _ => {
+                    return Err(eyre::eyre!("{:#?} is unimplemented", curr));
+                }
             }
         }
 

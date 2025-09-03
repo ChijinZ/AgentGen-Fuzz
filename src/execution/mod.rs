@@ -333,6 +333,8 @@ impl Executor {
             let dict_arg = format!("-dict={}", dict.to_string_lossy());
             extra_args.push(OsString::from(dict_arg));
         }
+        
+        extra_args.push(OsString::from(format!("-detect_leaks=0")));
 
         let mut child = self.spawn(
             fuzzer,

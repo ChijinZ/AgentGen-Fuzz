@@ -542,6 +542,18 @@ fn main() -> Result<()> {
     init_gtl();
     init_some_configurations();
 
+    // record timings for each step
+    let mut time_initial_driver_read_secs: u64 = 0;
+    let mut time_initial_dynamic_collection_secs: u64 = 0;
+    let mut time_find_bottleneck_secs: u64 = 0;
+    let mut time_generate_new_drivers_secs: u64 = 0;
+    let time_run_new_drivers_secs: u64;
+
+    // record coverage counts
+    let covered_branches_before_refine: u64;
+    let covered_branches_after_refine: u64;
+    let total_branches: u64;
+
     // test OpenAI connection
     test_openai_connection()?;
 
@@ -577,7 +589,9 @@ fn main() -> Result<()> {
     );
 
     if !instrumention_monitor.get_monitor_file_path().exists() {
+        let _timer_start = std::time::Instant::now();
         let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
+        time_initial_driver_read_secs = _timer_start.elapsed().as_secs();
         info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
 
         // compile and run each driver to make sure they are correct, and collect their coverage
@@ -588,12 +602,14 @@ fn main() -> Result<()> {
         // run each driver for a while to collect their corpus,
         // and then use the corpus to collect dynamic information.
         // In this way, for each driver, we can collect the dynamic information
+        let _timer_start = std::time::Instant::now();
         instrumention_monitor.run_drivers_and_collect_dynamic_info(
             &usable_drivers,
             &executor,
             &deopt,
             NORMAL_FUZZ_TIME_OUT,
         );
+        time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
 
         // update the observer with the new coverage
         for driver in usable_drivers.iter_mut() {
@@ -632,12 +648,17 @@ fn main() -> Result<()> {
             "collected bottleneck functions. spent time: {}",
             start_time.elapsed().as_secs()
         );
+        time_find_bottleneck_secs = start_time.elapsed().as_secs();
         info!("save bottleneck functions to {:?}", bottleneck_path);
         bottleneck_prior_queue
     };
 
     let current_cov = observer.dump_global_states();
     info!("coverage before refine: {:?}", current_cov);
+    {
+        let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
+        covered_branches_before_refine = covered as u64;
+    }
 
     assert!(
         !bottleneck_prior_queue.is_empty(),
@@ -665,6 +686,7 @@ fn main() -> Result<()> {
             "collected new drivers. spent time: {}",
             start_time.elapsed().as_secs()
         );
+        time_generate_new_drivers_secs = start_time.elapsed().as_secs();
         info!("save new drivers to {:?}", new_driver_vec_path);
         new_drivers
     };
@@ -681,12 +703,14 @@ fn main() -> Result<()> {
         .collect();
 
     // run drivers for a while to collect their coverage
+    let _timer_start = std::time::Instant::now();
     instrumention_monitor.run_drivers_and_collect_dynamic_info(
         &refined_driver_programs,
         &executor,
         &deopt,
         NEW_DRIVER_FUZZ_TIME_OUT,
     );
+    time_run_new_drivers_secs = _timer_start.elapsed().as_secs();
 
     // update the observer with the new coverage
     for driver in refined_driver_programs.iter_mut() {
@@ -703,6 +727,11 @@ fn main() -> Result<()> {
 
     let current_cov = observer.dump_global_states();
     info!("coverage after refine: {:?}", current_cov);
+    {
+        let (covered, total) = observer.get_global_branches().compute_branch_coverage();
+        covered_branches_after_refine = covered as u64;
+        total_branches = total as u64;
+    }
 
     // check if the bottleneck functions are covered by the new drivers
     let mut covered_func_num: u64 = 0;
@@ -727,10 +756,59 @@ fn main() -> Result<()> {
         USEFUL_BOTTLENECK_THRESHOLD
     );
 
+    // compute introspector uncovered coverage after refine
+    let oss_uncovered_functions = introspector.get_uncovered_function_info();
+    let total_oss_uncovered: u64 = oss_uncovered_functions.len() as u64;
+    let mut covered_oss_uncovered: u64 = 0;
+    {
+        let static_info = instrumention_monitor.static_info.lock().unwrap();
+        for oss_func in oss_uncovered_functions.iter() {
+            for instr_func in static_info.funcs.iter() {
+                if prompt_fuzz::dynamic_analysis_helper::is_same_function(instr_func, oss_func) {
+                    if instrumention_monitor
+                        .check_if_a_function_covered(instr_func.func_index)
+                    {
+                        covered_oss_uncovered += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // persist summary to misc directory
+    let summary_path: PathBuf = misc_path.join("refiner_summary.json");
+    let summary_json = serde_json::json!({
+        "timings_secs": {
+            "initial_driver_read": time_initial_driver_read_secs,
+            "initial_dynamic_collection": time_initial_dynamic_collection_secs,
+            "bottleneck_discovery": time_find_bottleneck_secs,
+            "driver_generation": time_generate_new_drivers_secs,
+            "refined_driver_run": time_run_new_drivers_secs
+        },
+        "coverage": {
+            "covered_before_refine": covered_branches_before_refine,
+            "covered_after_refine": covered_branches_after_refine,
+            "total_branches": total_branches
+        },
+        "bottlenecks": {
+            "covered_count": covered_func_num,
+            "unique_covered_count": unique_covered_func.len(),
+            "new_drivers_count": new_drivers.len(),
+            "useful_bottleneck_threshold": USEFUL_BOTTLENECK_THRESHOLD
+        },
+        "introspector_uncovered": {
+            "covered_count": covered_oss_uncovered,
+            "total_count": total_oss_uncovered
+        }
+    });
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&summary_json).unwrap()).unwrap();
+    info!("save refiner summary to {:?}", summary_path);
+
     // save the final observer snapshot to a new file under misc
     let final_observer_path: PathBuf = misc_path.join(format!("observer_final.json"));
     observer.save_to_path(&final_observer_path).unwrap();
     info!("save final observer to {:?}", final_observer_path);
-
+    
     Ok(())
 }

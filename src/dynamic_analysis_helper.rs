@@ -39,7 +39,7 @@ pub const MAX_FUNCS_SIZE: usize = 1 << 20;
 pub const MAX_API_SIZE: usize = 1 << 6;
 
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
-pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 30;
+pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 40;
 
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
 pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
@@ -843,7 +843,7 @@ pub fn find_bottleneck_functions(
             }
         }
         if !is_found {
-            trace!("cannot find function: {:?}", oss_function);
+            warn!("cannot find function: {:?}", oss_function);
         }
     }
 
@@ -909,9 +909,20 @@ pub fn find_bottleneck_functions(
         "number of uncovered functions: {}",
         uncovered_functions.len()
     );
+    if uncovered_functions.is_empty() {
+        warn!(
+            "no uncovered functions remain after union of introspector and instrumentation; return empty bottleneck set"
+        );
+    }
     info!("number of all functions: {}", static_info.funcs.len());
 
     // for each uncovered function, we need to check if it is covered in the dynamic info
+    let initial_uncovered_len: usize = uncovered_functions.len();
+    let mut cnt_skip_target_by_is_skip: u64 = 0;
+    let mut cnt_skip_caller_by_is_skip: u64 = 0;
+    let mut cnt_caller_never_covered: u64 = 0;
+    let mut cnt_no_feasible_path: u64 = 0;
+
     for current_func_index in uncovered_functions.into_iter() {
         let is_cover = dynamic_info.is_function_covered(current_func_index);
         if is_cover {
@@ -922,11 +933,15 @@ pub fn find_bottleneck_functions(
             continue;
         }
         if is_skip_func(current_func_index, &static_info) {
+            cnt_skip_target_by_is_skip += 1;
             continue;
         }
         let caller_indices: HashSet<usize> = static_info.get_callers_ids(current_func_index);
+        let mut any_caller_has_dynamic: bool = false;
+        let mut any_caller_has_feasible_path: bool = false;
         for caller in caller_indices.iter() {
             if is_skip_func(*caller, &static_info) {
+                cnt_skip_caller_by_is_skip += 1;
                 continue;
             }
 
@@ -949,6 +964,7 @@ pub fn find_bottleneck_functions(
                 continue;
             }
 
+            any_caller_has_dynamic = true;
             let dynamic_jump_set_map: &JumpSetMappingToDriver = dynamic_jump_set_map.unwrap();
 
             let (
@@ -959,10 +975,12 @@ pub fn find_bottleneck_functions(
             ) = dynamic_jump_set_map
                 .find_the_most_feasible_path(&static_paths_list, branch_distance_threshold);
             if least_uncvoered_jump_count == u64::MAX {
-                // no feasible path
+                // no feasible path for this caller
                 info!("no feasible path");
                 continue;
             }
+
+            any_caller_has_feasible_path = true;
             info!(
                 "the most feasible path info: {:?}",
                 most_feasible_conditional_path
@@ -1016,14 +1034,37 @@ pub fn find_bottleneck_functions(
             };
             result.push(bottleneck);
         }
+
+        if !any_caller_has_dynamic {
+            cnt_caller_never_covered += 1;
+        }
+        else if !any_caller_has_feasible_path {
+            cnt_no_feasible_path += 1;
+        }
+    }
+
+    if result.is_empty() {
+        warn!(
+            "no bottleneck candidates found: initial_uncovered={}, skipped_target_by_is_skip={}, skipped_caller_by_is_skip={}, callers_never_covered={}, no_feasible_path={}",
+            initial_uncovered_len,
+            cnt_skip_target_by_is_skip,
+            cnt_skip_caller_by_is_skip,
+            cnt_caller_never_covered,
+            cnt_no_feasible_path
+        );
     }
 
     let mut filter_result: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
+    let initial_candidate_count: usize = result.len();
     let mut seen_func_indices: HashSet<usize> = HashSet::new();
+    let mut cnt_seen_duplicates: u64 = 0;
+    let mut cnt_easy_check_err: u64 = 0;
+    let mut cnt_easy_check_false: u64 = 0;
 
     while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
         let mut bottleneck: BottleneckFunction = result.pop_min().unwrap();
         if seen_func_indices.contains(&bottleneck.function.func_index) {
+            cnt_seen_duplicates += 1;
             continue;
         }
         let easy_check =
@@ -1035,10 +1076,12 @@ pub fn find_bottleneck_functions(
                     "LLM easy-check failed for func {}: {}",
                     bottleneck.function.signature, e
                 );
+                cnt_easy_check_err += 1;
                 continue;
             }
         };
         if !is_easy {
+            cnt_easy_check_false += 1;
             continue;
         }
         bottleneck.thought_of_cover_it = Some(thought);
@@ -1046,6 +1089,15 @@ pub fn find_bottleneck_functions(
         filter_result.push(bottleneck);
     }
     info!("find {} bottleneck functions", filter_result.len());
+    if filter_result.len() == 0 && initial_candidate_count > 0 {
+        warn!(
+            "all bottleneck candidates filtered out: initial_candidates={}, duplicates_filtered={}, easy_check_errors={}, easy_check_not_easy={}",
+            initial_candidate_count,
+            cnt_seen_duplicates,
+            cnt_easy_check_err,
+            cnt_easy_check_false
+        );
+    }
 
     return filter_result;
 }
@@ -1057,19 +1109,28 @@ pub fn is_same_function(
     if !function1.file_path.ends_with(&function2.source_file) {
         return false;
     }
-    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len
-    {
+    // Fast path: exact name match and parameter count match within the same file
+    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len {
         return true;
     }
 
-    // let signature_similarity = calculate_edit_distance_rate_of_two_names(
-    //     &func1_sig_removed_space,
-    //     &func2_sig_removed_space,
-    // );
-    // if signature_similarity > 0.9 {
-    //     return true;
-    // }
+    if function1.signature == function2.function_signature {
+        return true;
+    }
+
+    // Normalize signatures to be robust to whitespace (e.g., void* vs void *)
+    let sig1 = normalize_signature(&function1.signature);
+    let sig2 = normalize_signature(&function2.function_signature);
+    if sig1 == sig2 {
+        return true;
+    }
+
     return false;
+}
+
+fn normalize_signature(sig: &str) -> String {
+    // Remove all whitespace characters to canonicalize spacing differences
+    sig.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 #[allow(unused)]
@@ -1123,44 +1184,61 @@ impl OSSFuzzIntrospector {
 
     pub fn get_all_functions_info(&self) -> Vec<FuzzIntrospectorFunction> {
         let file_path = self.get_all_functions_info_path();
-        let file = std::fs::File::open(file_path).unwrap();
+        let file = match std::fs::File::open(file_path) {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
         let reader = std::io::BufReader::new(file);
-        let json: serde_json::Value = serde_json::from_reader(reader).unwrap();
-        let functions = json["functions"].as_array().unwrap();
+        let json: serde_json::Value = match serde_json::from_reader(reader) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        let functions = match json.get("functions").and_then(|v| v.as_array()) {
+            Some(arr) => arr,
+            None => return Vec::new(),
+        };
         let mut result = Vec::new();
         for function in functions {
-            let source_file = function["debug_summary"]["source"]["source_file"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let source_line = function["debug_summary"]["source"]["source_line"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            let function_name = function["function_name"].as_str().unwrap().to_string();
-            let raw_function_name = function["raw_function_name"].as_str().unwrap().to_string();
-            let function_signature = function["function_signature"].as_str().unwrap().to_string();
-            let runtime_coverage_percent = function["runtime_coverage_percent"].as_f64().unwrap();
-            let accummulated_complexity = function["accummulated_complexity"].as_u64().unwrap();
-            let is_public = function["debug_summary"]["is_public"].as_u64().unwrap();
-            let is_private = function["debug_summary"]["is_private"].as_u64().unwrap();
-            let para_len = function["debug_summary"]["func_signature_elems"]["params"]
-                .as_array()
-                .unwrap()
-                .len();
-            result.push(FuzzIntrospectorFunction {
-                source_file,
-                source_line,
-                function_name,
-                raw_function_name,
-                function_signature,
-                runtime_coverage_percent,
-                accummulated_complexity,
-                para_len,
-                is_public,
-                is_private,
-            });
+            let item = (|| -> Option<FuzzIntrospectorFunction> {
+                let debug_summary = function.get("debug_summary")?;
+                let source = debug_summary.get("source")?;
+                let func_signature_elems = debug_summary.get("func_signature_elems")?;
+                let params = func_signature_elems.get("params")?.as_array()?;
+
+                let source_file = source.get("source_file")?.as_str()?.to_string();
+                let source_line = source
+                    .get("source_line")?
+                    .as_str()?
+                    .parse::<u64>()
+                    .ok()?;
+                let function_name = function.get("function_name")?.as_str()?.to_string();
+                let raw_function_name = function.get("raw_function_name")?.as_str()?.to_string();
+                let function_signature = function.get("function_signature")?.as_str()?.to_string();
+                let runtime_coverage_percent = function.get("runtime_coverage_percent")?.as_f64()?;
+                let accummulated_complexity = function.get("accummulated_complexity")?.as_u64()?;
+                let is_public = debug_summary.get("is_public")?.as_u64()?;
+                let is_private = debug_summary.get("is_private")?.as_u64()?;
+                let para_len = params.len();
+
+                Some(FuzzIntrospectorFunction {
+                    source_file,
+                    source_line,
+                    function_name,
+                    raw_function_name,
+                    function_signature,
+                    runtime_coverage_percent,
+                    accummulated_complexity,
+                    para_len,
+                    is_public,
+                    is_private,
+                })
+            })();
+
+            if let Some(f) = item {
+                result.push(f);
+            } else {
+                continue;
+            }
         }
         result
     }
@@ -1441,7 +1519,12 @@ impl MyInstrumentationMonitor {
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 );
                 if let Err(err) = cov_res {
-                    info!("id: {}, error: {:?}, time: {:?}", driver.id, err, start_time.elapsed());
+                    info!(
+                        "id: {}, error: {:?}, time: {:?}",
+                        driver.id,
+                        err,
+                        start_time.elapsed()
+                    );
                 } else {
                     info!("id: {}, time: {:?}", driver.id, start_time.elapsed());
                 }
