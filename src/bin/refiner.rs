@@ -623,7 +623,7 @@ fn main() -> Result<()> {
     );
 
     if !instrumention_monitor.get_monitor_file_path().exists() {
-        let _t_stage = stage_begin("Initial driver extraction + dynamic collection");
+        let _t_stage = stage_begin("Initial driver extraction");
         let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
         time_initial_driver_read_secs = _t_stage.elapsed().as_secs();
         info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
@@ -631,7 +631,8 @@ fn main() -> Result<()> {
         // compile and run each driver to make sure they are correct, and collect their coverage
         let mut usable_drivers: Vec<Program> =
             check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
-
+        stage_end("Initial driver extraction", _t_stage);
+        let _t_stage = stage_begin("dynamic collection");
         info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
         // run each driver for a while to collect their corpus,
         // and then use the corpus to collect dynamic information.
@@ -644,7 +645,7 @@ fn main() -> Result<()> {
             NORMAL_FUZZ_TIME_OUT,
         );
         time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
-        stage_end("Initial driver extraction + dynamic collection", _t_stage);
+        stage_end("dynamic collection", _t_stage);
 
         // update the observer with the new coverage
         for driver in usable_drivers.iter_mut() {
