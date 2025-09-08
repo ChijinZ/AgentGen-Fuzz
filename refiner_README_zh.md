@@ -45,6 +45,14 @@ bash build.sh
 
 #### 运行
 
+如果有上次的运行，可以删除 `output/lcms/` 来删除上次的运行产物。
+
+```
+rm -r output/lcms/
+```
+
+运行命令：
+
 ```
 ./target/release/refiner lcms --refine-drivers-dir="./drivers_to_be_refined/lcms/" -c=122
 ```
@@ -53,7 +61,7 @@ bash build.sh
 - `--refine-drivers-dir`：已有 drivers 的目录（每个 driver 内包含 `LLVMFuzzerTestOneInput`）。
 - `-c, --cores`：并发使用的 CPU 核数（如 `-c=122`，按机器资源调整）。
 
-一次完整运行通常约 6 小时。生成的待精炼 drivers 路径：`misc/new_driver_vec.json`；精炼前后覆盖率汇总：`misc/refiner_summary.json`。
+一次完整运行通常约 6 小时。生成的所有东西在`output/lcms/`下。生成的待精炼 drivers 路径：`misc/new_driver_vec.json`；精炼前后覆盖率汇总：`misc/refiner_summary.json`。
 
 ### 技术细节
 

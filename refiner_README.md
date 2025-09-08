@@ -49,7 +49,13 @@ After that, the built target will appear under `output/build`. In the provided D
 
 #### Run
 
-From the repo root:
+To reset from a previous run, remove the target's output directory:
+
+```
+rm -r output/lcms/
+```
+
+Run from the repo root:
 
 ```
 ./target/release/refiner lcms --refine-drivers-dir="./drivers_to_be_refined/lcms/" -c=122
@@ -59,9 +65,9 @@ From the repo root:
 - `--refine-drivers-dir`: directory containing existing drivers (each includes `LLVMFuzzerTestOneInput`).
 - `-c, --cores`: number of CPU cores to utilize (e.g., `-c=122`). Tune per your machine.
 
-Typical end-to-end runtime is about 6 hours. See “Tuning knobs” to shorten/extend phases.
-
-After that, the drivers to be refined will appear under `misc/new_driver_vec.json`, and the coverage before and after refinement will appear under `misc/refiner_summary.json`.
+Typical end-to-end runtime is about 6 hours. All artifacts are written under `output/lcms/`.
+Key results: `misc/new_driver_vec.json` (newly generated drivers and their bottlenecks) and
+`misc/refiner_summary.json` (coverage before/after and timings).
 
 #### What refiner produces
 
