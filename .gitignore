@@ -30,3 +30,6 @@
 venv
 
 /drivers_to_be_refined
+env.sh 
+**/log
+*.log
