@@ -174,7 +174,7 @@ pub fn generate_driver_for_bottleneck(
 ) -> Result<DriverFromLLM, RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
-
+    
     let mut driver_path: PathBuf = monitor
         .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
     if !driver_path.exists() {
@@ -685,12 +685,13 @@ fn get_distance_from_main_entry(
     target_func_index: usize,
     static_info: &StaticInfoFromInstrumentation,
     dynamic_info: &DynamicInfoForAnalysis,
-) -> (u64, Option<Vec<String>>) {
+) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {  // Added return type for source code
     // Ensure the function is covered in the dynamic info
     assert!(dynamic_info.is_function_covered(target_func_index));
 
     let mut best_distance: u64 = u64::MAX;
     let mut best_path: Option<Vec<String>> = None;
+    let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None;  // Added for source code
 
     // iterate the static info.funcs and find all the functions that have the name "LLVMFuzzerTestOneInput"
     // this is because we have observed that in the merged static_info, there are several functions that have
@@ -731,12 +732,38 @@ fn get_distance_from_main_entry(
                         }
                     }
                     path_rev.reverse();
+                    
                     // map indices to function signatures
                     let path_signatures: Vec<String> = path_rev
                         .iter()
                         .map(|idx| static_info.funcs.get(*idx).unwrap().signature.clone())
                         .collect();
                     best_path = Some(path_signatures);
+
+                    // Collect source code for each function in the path
+                    let mut sources = Vec::new();
+                    for func_idx in path_rev {
+                        let func = &static_info.funcs[func_idx];
+                        // Read the source file
+                        if let Ok(content) = std::fs::read_to_string(&func.file_path) {
+                            // Split into lines
+                            let all_lines: Vec<String> = content.lines().map(String::from).collect();
+                            
+                            // Extract the function's lines using start_line and end_line
+                            // Note: Converting from 1-based to 0-based indexing
+                            let start_idx = (func.start_line - 1) as usize;
+                            let end_idx = func.end_line as usize;
+                            
+                            if start_idx < all_lines.len() && end_idx <= all_lines.len() {
+                                let func_lines = all_lines[start_idx..end_idx].to_vec();
+                                sources.push((func.signature.clone(), func_lines));
+                            }
+                        }
+                    }
+                    
+                    if !sources.is_empty() {
+                        best_source_code = Some(sources);
+                    }
                 }
                 break;
             }
@@ -767,7 +794,7 @@ fn get_distance_from_main_entry(
         target_func_index
     );
     }
-    return (best_distance, best_path);
+    return (best_distance, best_path, best_source_code);
 }
 
 /// get potential lines that can be newly covered if the function is covered.
@@ -1017,7 +1044,7 @@ pub fn find_bottleneck_functions(
             };
 
             // find the distance from the main entry (LLVMFuzzerTestOneInput) to the caller
-            let (distance_from_main_entry, path_from_entry) =
+            let (distance_from_main_entry, path_from_entry, source_code) =
                 get_distance_from_main_entry(*caller, &static_info, &dynamic_info);
 
             let bottleneck: BottleneckFunction = BottleneckFunction {
@@ -1031,6 +1058,7 @@ pub fn find_bottleneck_functions(
                 thought_of_cover_it: None,
                 distance_to_main_entry: distance_from_main_entry,
                 path_from_main_entry: path_from_entry,
+                function_source_code: source_code,
             };
             result.push(bottleneck);
         }
@@ -2502,6 +2530,7 @@ pub struct BottleneckFunction {
     pub thought_of_cover_it: Option<String>,
     pub distance_to_main_entry: u64,
     pub path_from_main_entry: Option<Vec<String>>,
+    pub function_source_code: Option<Vec<(String, Vec<String>)>>,  // (function_name, source_lines)
 }
 
 /// we should first cmp by the distance_to_main_entry,
@@ -2622,6 +2651,7 @@ mod tests {
             thought_of_cover_it: None,
             distance_to_main_entry: distance,
             path_from_main_entry: None,
+            function_source_code: None,
         }
     }
 
