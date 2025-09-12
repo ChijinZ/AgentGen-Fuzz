@@ -198,9 +198,9 @@ pub fn generate_driver_for_bottleneck(
         .read_to_string(&mut original_driver_content)
         .unwrap();
 
-    let (original_driver_content, _removed_lines) =
-        clean_comments_from_string(&original_driver_content);
-    // debug!("removed lines: {}", removed_lines);
+    // let (original_driver_content, _removed_lines) =
+    //     clean_comments_from_string(&original_driver_content);
+    // // debug!("removed lines: {}", removed_lines);
 
     let caller = static_info
         .funcs
@@ -232,15 +232,29 @@ pub fn generate_driver_for_bottleneck(
     let uncovered_branch_condition_bodies_str: String =
         uncovered_branch_condition_bodies.join("\n");
 
-    let certain_api = static_info
-        .funcs
-        .get(bottleneck_function.most_relevant_api_id)
-        .unwrap();
-
-    let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
+    // let certain_api = static_info
+    //     .funcs
+    //     .get(bottleneck_function.most_relevant_api_id)
+    //     .unwrap();
+    let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
+    let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
-        .replace("{APIs}", &dump_func_gadgets_tostr());
-    let mut user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE
+        .replace("{APIs}", &dump_func_gadgets_tostr())
+        .replace("{EXAMPLES}", &examples);
+    // Format source code from bottleneck function
+    let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
+        sources
+            .iter()
+            .map(|(_, lines)| {  // Only use lines since they already start with function name
+                lines.join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")  // Add double newline between functions
+    } else {
+        "".to_string()
+    };
+
+    let mut user_prompt_str: String = config::REFINED_DRIVER_GENERATION_TEMPLATE2
         .replace("{project}", &project_name)
         .replace(
             "{branch_count}",
@@ -252,14 +266,13 @@ pub fn generate_driver_for_bottleneck(
             "{bottleneck_function_signature}",
             &bottleneck_func_signature,
         )
-        .replace("{reference_driver}", &original_driver_content)
-        .replace("{call_site}", &caller_func_body)
         .replace("{branch_condition}", &uncovered_branch_condition_bodies_str)
-        .replace("{certain_api}", &certain_api.signature)
-        .replace(
-            "{thoughts}",
-            bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
-        );
+        // .replace(
+        //     "{thoughts}",
+        //     bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
+        // )
+        .replace("{source_code}", &source_code_str);  // Add the source code to the template
+    
     if last_error_msg.is_some() {
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
         let truncated_err_msg: String = if full_err_msg.len() > 700 {
