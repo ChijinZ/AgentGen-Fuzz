@@ -418,7 +418,6 @@ You are a C++ expert and know how to write a fuzz driver for a ``{project}`` pro
 ----------------------
 {APIs}
 ----------------------
-
 8. You can refer below output examples for this task.
 {EXAMPLES}
 ";
@@ -440,11 +439,27 @@ you can follow below steps :
 
 ### NOTE
 1. The generated driver should be as different as possible from the reference driver.
-2. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
+2. The answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
 {\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
 
 ";
+pub const ADJUST_ERROR_GENERATION_TEMPLATE2: &str = "Last time you generate a fuzz driver for me, but it has some errors during fuzzing. I will provide you the error message and the driver you generated. You can adjust the driver or generate a new one that can cover the function ``{bottleneck_function_signature}``. 
 
+The error program is:
+----------------------
+{error_program}
+----------------------
+
+The error message is:
+----------------------
+{error_message}
+----------------------
+
+### NOTE
+1. The answer should be a JSON format, including the generated driver program that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process. The JSON format should be like this:
+{\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
+
+";
 pub const REFINED_DRIVER_GENERATION_TEMPLATE: &str = "Please help me to generate a fuzz driver of the {project} library that can definitely cover ``{bottleneck_function_signature}`` function. I will provide a reference driver that almost covers this function, but just {branch_count} branch to go. I will provide the call site context of this target function, and the branch condition that we want to bypass in the context. I will also provide the API in which the target function is almost covered. 
 Please help me to generate a fuzz driver that can definitely cover this function by modifying the driver. The instruction is provided below:
 1. The reference driver

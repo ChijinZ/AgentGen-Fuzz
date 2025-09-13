@@ -140,11 +140,12 @@ fn generate_drivers_from_bottlenecks(
                     ProgramError::Execute(err) => err,
                     ProgramError::Coverage(err) => err,
                 };
-                let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
+                info!("err_msg_str_all: {:?}", err_msg_str_all);
+                // let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
                 let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
                 let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
                 last_err_program = Some(err_program);
-                last_err_msg = Some(err_msg_str);
+                last_err_msg = Some(err_msg_str_all);
             }
         }
 
@@ -599,9 +600,10 @@ fn main() -> Result<()> {
         .refine_drivers_dir
         .clone();
     assert!(dir_path.is_some());
+    info!("dir_path: {:?}", dir_path);
     let dir_path: PathBuf = dir_path.unwrap();
     let target_library: String = get_library_name();
-
+    info!("target_library: {:?}", target_library);
     let mut deopt: Deopt = Deopt::new(target_library.clone())?;
     let all_headers = get_library_headers(&deopt)?;
     info!("all headers: {:?}", all_headers);
@@ -851,4 +853,209 @@ fn main() -> Result<()> {
     stage_end("Persist artifacts", _t_stage);
     stage_end("Refiner main", _t_main);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prompt_fuzz::execution::Executor;
+    use prompt_fuzz::execution::logger::ProgramError;
+    use prompt_fuzz::program::Program;
+    use prompt_fuzz::deopt::Deopt;
+    use prompt_fuzz::config;
+
+    const TEST_PROJECT: &str = "lcms_tests";
+
+    // Copy the real config to a test-only data dir so Deopt can initialize
+    fn ensure_test_data_dir() -> eyre::Result<()> {
+        let crate_dir = prompt_fuzz::deopt::Deopt::get_crate_dir()?;
+        let src = std::path::Path::new(crate_dir).join("data/lcms/config.yaml");
+        let dst_dir = std::path::Path::new(crate_dir).join(format!("data/{}", TEST_PROJECT));
+        std::fs::create_dir_all(&dst_dir)?;
+        let dst = dst_dir.join("config.yaml");
+        if !dst.exists() {
+            std::fs::copy(src, &dst)?;
+        }
+        Ok(())
+    }
+
+    // Helper function to create test program
+    fn create_test_program(content: &str, id: usize) -> Program {
+        let mut program = Program::new(content);
+        program.id = id;
+        program
+    }
+
+    fn setup_test_env() -> Result<(Deopt, Executor), Box<dyn std::error::Error>> {
+        // make clang++ visible (no source changes)
+        let llvm_bin = "/root/llvm-17/release/INSTALL/bin";
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        if !old_path.split(':').any(|p| p == llvm_bin) {
+            std::env::set_var("PATH", format!("{llvm_bin}:{old_path}"));
+        }
+
+        // config and runtime init
+        config::Config::init_test(TEST_PROJECT);
+        init_gtl();
+        init_some_configurations();
+
+        // ensure test-only data dir exists with a proper config.yaml
+        ensure_test_data_dir()?;
+
+        // use the test-only project name so output goes to output/lcms_tests/...
+        let mut deopt = Deopt::new(TEST_PROJECT.to_string())?;
+
+        // make required dirs and minimal toolchain scaffold for compile/link
+        std::fs::create_dir_all(deopt.get_library_output_dir()?)?;
+        std::fs::create_dir_all(deopt.get_library_seed_dir()?)?;
+        std::fs::create_dir_all(deopt.get_library_succ_seed_dir()?)?;
+        std::fs::create_dir_all(deopt.get_library_misc_dir()?)?;
+        std::fs::create_dir_all(deopt.get_library_build_dir()?)?;
+        let include_dir = deopt.get_library_build_header_path()?;
+        std::fs::create_dir_all(&include_dir)?;
+        let hdr = include_dir.join("lcms2.h");
+        if !hdr.exists() { std::fs::write(&hdr, "// stub lcms2.h\n")?; }
+        let lib_dir = deopt.get_library_build_lib_path()?;
+        std::fs::create_dir_all(&lib_dir)?;
+        for name in ["liblcms2_fuzzer.a", "liblcms2_san.a", "liblcms2_cov.a"] {
+            let lib = lib_dir.join(name);
+            if !lib.exists() {
+                let _ = std::process::Command::new("ar").args(["rcs", lib.to_str().unwrap()]).status()?;
+            }
+        }
+
+        // start seed ids from 1 so you get work/id_000001
+        deopt.seed_id = 1;
+
+        let executor = Executor::new(&deopt)?;
+        Ok((deopt, executor))
+    }
+
+    #[test]
+    fn test_check_and_save_for_program() {
+        // Setup test environment
+        let (mut deopt, executor) = setup_test_env().expect("setup failed");
+
+        // Test Case 1: Valid program that should succeed
+        let valid_program = create_test_program(
+            r#"
+            #include <lcms2.h>
+            extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+                if(size<0) return 0;
+            }
+            "#,
+            1
+        );
+        
+        let result = check_and_save_for_program(&valid_program, &mut deopt, &executor);
+        let program_error: ProgramError = result.err().unwrap();
+        println!("error message: {:?}", program_error);
+        let err_msg_str_all: String = match program_error {
+            ProgramError::Syntax(err) => err,
+            ProgramError::Link(err) => err,
+            ProgramError::Hang(err) => err,
+            ProgramError::Fuzzer(err) => err,
+            ProgramError::Execute(err) => err,
+            ProgramError::Coverage(err) => err,
+        };
+        println!("err_msg_str_all: {:?}", err_msg_str_all);
+        let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
+        println!("err_msg_str: {:?}", err_msg_str);
+        let err_program_path: PathBuf = deopt.get_work_seed_by_id(valid_program.id).unwrap();
+        println!("err_program_path: {:?}", err_program_path);
+        let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+        println!("err_program: {:?}", err_program);
+        let last_err_program = Some(err_program);
+        let last_err_msg = Some(err_msg_str);
+        println!("last_err_program: {:?}", last_err_program);
+        println!("last_err_msg: {:?}", last_err_msg);
+        // assert!(result.is_ok(), "Valid program should be accepted");
+
+        // Cleanup test files
+        let _ = std::fs::remove_dir_all(deopt.get_library_output_dir().unwrap());
+    }
+
+    // #[test]
+    // fn test_error_message_extraction() {
+    //     // Ensure env and dirs are set up exactly like the working test
+    //     let (mut deopt, executor) = setup_test_env().expect("Failed to setup test environment");
+
+    //     // Helper: mimic production extraction (take last line from ProgramError payload)
+    //     fn extract_final_line(e: &ProgramError) -> String {
+    //         let raw = match e {
+    //             ProgramError::Syntax(m)
+    //             | ProgramError::Link(m)
+    //             | ProgramError::Execute(m)
+    //             | ProgramError::Fuzzer(m)
+    //             | ProgramError::Coverage(m)
+    //             | ProgramError::Hang(m) => m,
+    //         };
+    //         raw.lines().last().unwrap_or("").to_string()
+    //     }
+
+    //     // Case 1: Syntax error (missing semicolon)
+    //     let prog_syntax = create_test_program(
+    //         r#"
+    //         #include <lcms2.h>
+    //         int main() {
+    //             return 0   // <- missing semicolon
+    //         }
+    //         "#,
+    //         1001,
+    //     );
+    //     let res = check_and_save_for_program(&prog_syntax, &mut deopt, &executor);
+    //     match res {
+    //         Err(e @ ProgramError::Syntax(_)) => {
+    //             let last = extract_final_line(&e);
+    //             println!("[syntax] final line: {}", last);
+    //             assert!(!last.is_empty());
+    //         }
+    //         _ => panic!("Expected a Syntax error"),
+    //     }
+
+    //     // Case 2: Link error (undefined symbol)
+    //     let prog_link = create_test_program(
+    //         r#"
+    //         #include <lcms2.h>
+    //         extern "C" void undefined_function();
+    //         int main() { undefined_function(); return 0; }
+    //         "#,
+    //         1002,
+    //     );
+    //     let res = check_and_save_for_program(&prog_link, &mut deopt, &executor);
+    //     match res {
+    //         Err(e @ ProgramError::Link(_)) => {
+    //             let last = extract_final_line(&e);
+    //             println!("[link] final line: {}", last);
+    //             assert!(!last.is_empty());
+    //             // often contains "undefined reference" on lld/gnu ld
+    //             // (don't hard assert; toolchains differ)
+    //         }
+    //         _ => panic!("Expected a Link error"),
+    //     }
+
+    //     // Case 3: Execute error (ASan crash)
+    //     let prog_exec = create_test_program(
+    //         r#"
+    //         #include <stdint.h>
+    //         extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    //             int *p = (int*)0;
+    //             *p = 1;  // crash
+    //             return 0;
+    //         }
+    //         int main(int argc, char** argv) { return LLVMFuzzerTestOneInput((const uint8_t*)"A", 1); }
+    //         "#,
+    //         1003,
+    //     );
+    //     let res = check_and_save_for_program(&prog_exec, &mut deopt, &executor);
+    //     match res {
+    //         Err(e @ ProgramError::Execute(_)) => {
+    //             let last = extract_final_line(&e);
+    //             println!("[execute] final line: {}", last);
+    //             assert!(!last.is_empty());
+    //             // ASan often ends with a SUMMARY line; not hard asserting to keep it portable
+    //         }
+    //         _ => panic!("Expected an Execute error"),
+    //     }
+    // }
 }
