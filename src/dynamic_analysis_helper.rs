@@ -163,6 +163,16 @@ fn get_shared_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+fn extract_useful_error_message(s: &str) -> Option<String> {
+    let start = s.find("ERROR:")?;
+    let rest = &s[start..];
+    if let Some(end_rel) = rest.find("SUMMARY") {
+        Some(rest[..end_rel].to_string())
+    } else {
+        Some(rest.to_string())
+    }
+}
+
 pub fn generate_driver_for_bottleneck(
     bottleneck_function: &BottleneckFunction,
     static_info: &StaticInfoFromInstrumentation,
@@ -206,8 +216,8 @@ pub fn generate_driver_for_bottleneck(
         .funcs
         .get(bottleneck_function.most_relevant_caller_id)
         .unwrap();
-    let caller_func_body: String =
-        get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
+    // let caller_func_body: String =
+    //     get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
     let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
         - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
@@ -236,11 +246,11 @@ pub fn generate_driver_for_bottleneck(
     //     .funcs
     //     .get(bottleneck_function.most_relevant_api_id)
     //     .unwrap();
-    let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
+    // let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
-        .replace("{APIs}", &dump_func_gadgets_tostr())
-        .replace("{EXAMPLES}", &examples);
+        .replace("{APIs}", &dump_func_gadgets_tostr());
+        // .replace("{EXAMPLES}", &examples);
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
@@ -274,17 +284,23 @@ pub fn generate_driver_for_bottleneck(
         .replace("{source_code}", &source_code_str);  // Add the source code to the template
     
     if last_error_msg.is_some() {
+        info!("last_error_msg: {:?}", last_error_msg);
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
-        let truncated_err_msg: String = if full_err_msg.len() > 700 {
-            format!("{}...", &full_err_msg[..700])
-        } else {
-            full_err_msg.clone()
-        };
+        let concise_err_msg: String = extract_useful_error_message(full_err_msg)
+            .unwrap_or_else(|| full_err_msg.clone());
+        // let truncated_err_msg: String = if full_err_msg.len() > 700 {
+        //     format!("{}...", &full_err_msg[..700])
+        // } else {
+        //     full_err_msg.clone()
+        // };
+        info!("concise_err_msg: {:?}", concise_err_msg);
         user_prompt_str = format!(
-            "{}\n{}",
-            user_prompt_str,
-            config::ADJUST_ERROR_GENERATION_TEMPLATE
-                .replace("{error_message}", &truncated_err_msg)
+            "{}",
+            // "{}\n{}",
+            // user_prompt_str, remove the user prompt, only keep the error message and the error program
+            config::ADJUST_ERROR_GENERATION_TEMPLATE2
+                .replace("{bottleneck_function_signature}", &bottleneck_func_signature)
+                .replace("{error_message}", &concise_err_msg)
                 .replace("{error_program}", last_error_program.as_ref().unwrap())
         );
     }
@@ -2724,5 +2740,56 @@ mod tests {
         }
         // y and z tie on distance/jumps; z has fewer lines -> z first
         assert_eq!(popped, vec![(2, 1, 10), (2, 1, 100), (5, 4, 30)]);
+    }
+
+    #[test]
+    fn test_bottleneck_function_source_code() {
+        // Create a bottleneck function with source code
+        let mut bottleneck = make_bottleneck(1, 10, 5, 20);
+        
+        // Initially source code should be None
+        assert!(bottleneck.function_source_code.is_none());
+
+        // Create some sample source code
+        let function_name = "test_function".to_string();
+        let source_lines = vec![
+            "fn test_function() {".to_string(),
+            "    println!(\"Hello, world!\");".to_string(),
+            "}".to_string(),
+        ];
+        let source_code = vec![(function_name.clone(), source_lines.clone())];
+        
+        // Set the source code
+        bottleneck.function_source_code = Some(source_code.clone());
+
+        // Verify the source code is set correctly
+        if let Some(code) = bottleneck.function_source_code {
+            assert_eq!(code.len(), 1);
+            let (fname, lines) = &code[0];
+            assert_eq!(fname, &function_name);
+            assert_eq!(lines, &source_lines);
+        } else {
+            panic!("Source code should be Some but was None");
+        }
+
+        // Test with multiple functions in source code
+        let multiple_source_code = vec![
+            (function_name.clone(), source_lines.clone()),
+            ("another_function".to_string(), vec![
+                "fn another_function() {".to_string(),
+                "    // some code".to_string(),
+                "}".to_string(),
+            ]),
+        ];
+        
+        bottleneck.function_source_code = Some(multiple_source_code.clone());
+
+        // Verify multiple functions are stored correctly
+        if let Some(code) = bottleneck.function_source_code {
+            assert_eq!(code.len(), 2);
+            assert_eq!(code, multiple_source_code);
+        } else {
+            panic!("Source code should be Some but was None");
+        }
     }
 }
