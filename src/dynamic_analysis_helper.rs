@@ -236,11 +236,10 @@ pub fn generate_driver_for_bottleneck(
     //     .funcs
     //     .get(bottleneck_function.most_relevant_api_id)
     //     .unwrap();
-    let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
+    // let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
-        .replace("{APIs}", &dump_func_gadgets_tostr())
-        .replace("{EXAMPLES}", &examples);
+        .replace("{APIs}", &dump_func_gadgets_tostr());
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources

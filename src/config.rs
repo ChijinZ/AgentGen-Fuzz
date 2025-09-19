@@ -418,9 +418,6 @@ You are a C++ expert and know how to write a fuzz driver for a ``{project}`` pro
 ----------------------
 {APIs}
 ----------------------
-
-8. You can refer below output examples for this task.
-{EXAMPLES}
 ";
 
 pub const REFINED_DRIVER_GENERATION_TEMPLATE2: &str = "Please help me to Refine or Generate a fuzz driver `LLVMFuzzerTestOneInput` of the `{project}` library that can definitely cover ``{bottleneck_function_signature}`` function. 
