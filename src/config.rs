@@ -405,6 +405,43 @@ Please note that the answer should be a JSON format, including the true or false
 {\"is_easy\": true,\"thought\": \"The function is easy to cover because ...\"} or {\"is_easy\": false,\"thought\": \"The function is not easy to cover because ...\"}. Please do not add any other information in the response. 
 ";
 
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE2: &str =" 
+You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project. Your task is to write a fuzz driver. When writing a fuzz driver, note below rules:
+1. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
+   Once you need a `FILE *` variable to write output data, using `FILE * out_file = fopen(\"output_file\", \"wb\")` to produce a `FILE *` variable.
+2. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
+3. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
+4. Release all allocated resources before return.
+5. Do not use any namespace in the fuzz driver.
+6. The driver should use the exported APIs in the list I provided, and should not use internal functions of the project.
+7. Here are the APIs exported from {project}. You can use the APIs in this list to write the fuzz driver. 
+----------------------
+{APIs}
+----------------------
+";
+
+pub const REFINED_DRIVER_GENERATION_TEMPLATE2: &str = "Please help me to Refine or Generate a fuzz driver `LLVMFuzzerTestOneInput` of the `{project}` library that can definitely cover ``{bottleneck_function_signature}`` function. 
+To cover ``{bottleneck_function_signature}``, 
+you can follow below steps : 
+1. Understand the given branch condition:
+----------------------
+{branch_condition}
+----------------------
+
+2. Analyze given driver, call stack to explore where to add or modify to cover the given branch condition.
+----------------------
+{source_code}
+----------------------
+
+3. Generate a fuzz driver that can cover the given branch condition. You can generate fuzz driver from the scratch, or modify the given driver function above `LLVMFuzzerTestOneInput`.
+
+### NOTE
+1. The generated driver should be as different as possible from the reference driver.
+2. Please note that the answer should be a JSON format, including the generated driver that can cover the ``{bottleneck_function_signature}`` function, and the detailed thought process about why you think so. The JSON format should be like this:
+{\"driver\": \"...\", \"thought\": \"The function can be covered by this driver because ...\"}.
+
+";
+
 pub const REFINED_DRIVER_GENERATION_TEMPLATE: &str = "Please help me to generate a fuzz driver of the {project} library that can definitely cover ``{bottleneck_function_signature}`` function. I will provide a reference driver that almost covers this function, but just {branch_count} branch to go. I will provide the call site context of this target function, and the branch condition that we want to bypass in the context. I will also provide the API in which the target function is almost covered. 
 Please help me to generate a fuzz driver that can definitely cover this function by modifying the driver. The instruction is provided below:
 1. The reference driver
@@ -453,6 +490,163 @@ The error message is:
 ----------------------
 {error_message}
 ----------------------
+";
+
+pub const EXAMPLES_OF_GEN_DRIVER: &str = "
+1. Given branch condition:
+----------------------
+if (iField < 0) {// this branch need to be false
+----------------------
+
+2. Given Context:
+----------------------
+// Create lcms context
+cmsContext context = cmsCreateContext(NULL, NULL);
+
+// Open the profile from memory
+cmsHPROFILE profile = cmsOpenProfileFromMem(data, size);
+
+if (profile == NULL) {
+    // Error handling
+    cmsCloseProfile(profile);
+    cmsDeleteContext(context);
+    return 0;
+}
+
+// Detect TAC
+cmsFloat64Number tac = cmsDetectTAC(profile);
+
+// Create an IT8 handle
+cmsHANDLE it8Handle = cmsIT8Alloc(context);
+
+// Set a property for the IT8 handle
+cmsIT8SetPropertyStr(it8Handle, \"PropName\", \"PropValue\");
+
+// Set the profile ID
+cmsUInt8Number profileID[16];
+memset(profileID, 0, sizeof(profileID));
+cmsSetHeaderProfileID(profile, profileID);
+
+// Get data from the IT8 handle
+const char *it8Data = cmsIT8GetData(it8Handle, \"Patch\", \"Sample\");
+
+// Duplicate profile sequence description
+cmsSEQ *seq = cmsDupProfileSequenceDescription(NULL);
+
+// Clean up
+cmsCloseProfile(profile);
+cmsDeleteContext(context);
+cmsIT8Free(it8Handle);
+cmsFreeProfileSequenceDescription(seq);
+
+return 0;
+}
+
+const char* CMSEXPORT cmsIT8GetData(cmsHANDLE hIT8, const char* cPatch, const char* cSample)
+{
+cmsIT8* it8 = (cmsIT8*) hIT8;
+int iField, iSet;
+_cmsAssert(hIT8 != NULL);
+
+iField = LocateSample(it8, cSample);
+if (iField < 0) {
+    return NULL;
+}
+
+iSet = LocatePatch(it8, cPatch);
+if (iSet < 0) {
+        return NULL;
+}
+
+return GetData(it8, iSet, iField);
+}
+----------------------
+{\"thought\": \"
+### Generate Driver that can cover the given branch condition
+#### Analysis of the branch condition and call stack
+- Target Function: int LocatePatch(cmsIT8* it8, const char* cPatch)
+- Call Stack: The provided code shows that LocatePatch is called from within cmsIT8GetData.
+- Controlling Branch: To execute the line iSet = LocatePatch(it8, cPatch), the preceding condition if (iField < 0) must evaluate to false.
+- Root Cause: iField is the return value of LocateSample(it8, cSample). This function searches for a sample (a column) named cSample within the IT8 data structure. The original fuzzer creates an empty IT8 handle using cmsIT8Alloc but never populates it with any tables, columns, or data. As a result, LocateSample will never find the requested sample, will always return -1, and the if (iField < 0) branch will always be true, preventing LocatePatch from ever being called.
+#### Strategy to Cover the Target Function
+To ensure LocatePatch is called, we must construct the input in a way that satisfies the prerequisite condition:
+1. Create an IT8 handle.
+2. Populate it with valid IT8 data that defines at least one data column (a 'Sample') and one data row (a 'Patch'). A robust way to do this is to parse a memory buffer containing a valid IT8 file structure.
+3. Call cmsIT8GetData with the names of the 'Sample' and 'Patch' that we know exist in the data.
+4. This will cause LocateSample to succeed (returning iField >= 0), which in turn allows the program to proceed to call LocatePatch.
+#### Output Result following the format:
+\",
+\"driver\": \"
+#include <lcms2.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+// Fuzz driver for lcms that targets the LocatePatch function.
+extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // We need a minimum amount of data to form a patch value.
+    if (size == 0) {
+        return 0;
+    }
+
+    // --- Step 1: Construct a valid in-memory IT8 file ---
+    // This header defines the necessary structure: one column (sample) named \"MySample\"
+    // and one row (patch) which we will name \"MyPatch\".
+    const char* header = \"NUMBER_OF_FIELDS 1\n\"
+                         \"BEGIN_DATA_FORMAT\n\"
+                         \"MySample\n\"
+                         \"END_DATA_FORMAT\n\"
+                         \"NUMBER_OF_SETS 1\n\"
+                         \"BEGIN_DATA\n\"
+                         \"MyPatch\t\"; // The patch name, followed by a tab.
+
+    // The fuzzer data will be used as the value for our single patch and sample.
+    const char* footer = \"\nEND_DATA\n\";
+
+    // --- Step 2: Allocate memory and combine the parts ---
+    size_t header_len = strlen(header);
+    size_t footer_len = strlen(footer);
+    size_t total_size = header_len + size + footer_len;
+
+    // Use a dynamically allocated buffer to hold the IT8 content.
+    char* it8_content = (char*)malloc(total_size + 1);
+    if (!it8_content) {
+        return 0; // Out of memory
+    }
+
+    // Build the full IT8 string.
+    memcpy(it8_content, header, header_len);
+    memcpy(it8_content + header_len, data, size);
+    memcpy(it8_content + header_len + size, footer, footer_len);
+    it8_content[total_size] = '\0';
+
+    // --- Step 3: Parse the IT8 data and call the target function ---
+    cmsHANDLE it8Handle = cmsIT8Alloc(NULL);
+    if (!it8Handle) {
+        free(it8_content);
+        return 0;
+    }
+
+    // Parse the IT8 data from our constructed memory buffer.
+    // This function populates the internal tables of the IT8 handle.
+    if (cmsIT8LoadFromMem(it8Handle, (const uint8_t*)it8_content, total_size)) {
+        
+        // With the handle now populated, call cmsIT8GetData.
+        // 1. We look for the sample \"MySample\", which we defined in the header.
+        //    This causes LocateSample() to return a valid index (iField >= 0).
+        // 2. The branch condition `if (iField < 0)` is now FALSE.
+        // 3. Execution proceeds, and LocatePatch() is called with \"MyPatch\".
+        //    This successfully covers the target function.
+        cmsIT8GetData(it8Handle, \"MyPatch\", \"MySample\");
+    }
+
+    // --- Step 4: Cleanup ---
+    cmsIT8Free(it8Handle);
+    free(it8_content);
+
+    return 0;
+}\"
+}
 ";
 
 pub fn get_sys_gen_template() -> &'static str {
