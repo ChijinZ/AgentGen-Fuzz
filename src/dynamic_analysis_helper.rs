@@ -46,6 +46,9 @@ pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
 
 pub const MAX_REFINE_ITERATION: u64 = 10;
 
+pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
+pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
@@ -206,7 +209,7 @@ pub fn generate_driver_for_bottleneck(
         .funcs
         .get(bottleneck_function.most_relevant_caller_id)
         .unwrap();
-    let caller_func_body: String =
+    let _caller_func_body: String =
         get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
     let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
