@@ -91,7 +91,7 @@ fn select_apis_from_uncovered(
             )
         };
         let selection_user: String = format!(
-            "From the UNcovered API list below (subset of the `{project}` library), choose up to {k} APIs that are easiest to successfully invoke with a small fuzz driver and give a short reason to explain how to invoke it. Return JSON only as {{\"selected\":[{{\"api_signature\":\"...\",\"reason\":\"...\"}},...]}}.\nUncovered APIs:\n----------------------\n{apis}\n----------------------\nNote that the API signature you generated should be exactly the same as I listed above.{invalid}",
+            "From the UNcovered API list below (subset of the `{project}` library), choose up to {k} APIs that can largely increase coverage while easy to invoke with a small fuzz driver, and give a short reason to explain why it is important and how to invoke it. Return JSON only as {{\"selected\":[{{\"api_signature\":\"...\",\"reason\":\"...\"}},...]}}.\nUncovered APIs:\n----------------------\n{apis}\n----------------------\nNote that the API signature you generated should be exactly the same as I listed above.{invalid}",
             project = project_name,
             k = need,
             apis = uncovered_block,
