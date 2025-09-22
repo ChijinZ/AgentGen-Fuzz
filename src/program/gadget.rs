@@ -1134,7 +1134,12 @@ pub fn is_library_api(func: &str) -> bool {
 }
 
 pub fn get_func_gadget(func: &str) -> Option<&'static FuncGadget> {
-    get_func_gadgets().iter().find(|x| x.name == func)
+    let tmp = get_func_gadgets().iter().find(|x| x.name == func);
+    if tmp.is_none() {
+        error!("Cannot find func gadget: {func}");
+        error!("All func gadgets: {:?}", get_func_gadgets().iter().map(|x| x.name.clone()).collect::<Vec<String>>());
+    }
+    tmp
 }
 
 pub fn dump_func_gadgets_tostr() -> String {
