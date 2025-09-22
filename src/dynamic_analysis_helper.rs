@@ -46,6 +46,9 @@ pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
 
 pub const MAX_REFINE_ITERATION: u64 = 10;
 
+pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
+pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
@@ -218,6 +221,8 @@ pub fn generate_driver_for_bottleneck(
         .unwrap();
     // let caller_func_body: String =
     //     get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
+    let _caller_func_body: String =
+        get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
     let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
         - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
@@ -246,11 +251,12 @@ pub fn generate_driver_for_bottleneck(
     //     .funcs
     //     .get(bottleneck_function.most_relevant_api_id)
     //     .unwrap();
-    let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
+    // let examples: String = config::EXAMPLES_OF_GEN_DRIVER.to_string();
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
         .replace("{APIs}", &dump_func_gadgets_tostr());
         // .replace("{EXAMPLES}", &examples);
+        .replace("{APIs}", &dump_func_gadgets_tostr());
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources

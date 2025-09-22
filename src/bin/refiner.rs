@@ -1,10 +1,13 @@
 use std::collections::HashSet;
 // use std::collections::HashMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::vec;
 
-use async_openai::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
+use async_openai::types::{
+    ChatCompletionRequestMessage, CreateChatCompletionRequest, ResponseFormat,
+};
 use eyre::Result;
 use log::{error, info, warn};
 
@@ -12,11 +15,12 @@ use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
     find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
     BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor,
-    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT,
-    NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD,
+    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
+    MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
+    USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::execution::logger::ProgramError;
-use prompt_fuzz::program::gadget::FuncGadget;
+use prompt_fuzz::program::gadget::{dump_func_gadgets_tostr, FuncGadget};
 // use prompt_fuzz::program::serde::Serialize;
 use prompt_fuzz::program::Quality;
 use prompt_fuzz::{
@@ -33,6 +37,151 @@ use prompt_fuzz::{
 use prompt_fuzz::{program, request};
 // use rayon::prelude::*;
 use regex::Regex;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, Clone)]
+struct ApiPick {
+    api_signature: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPickResp {
+    selected: Vec<ApiPick>,
+}
+
+fn select_apis_from_uncovered(
+    uncovered_apis: &[&String],
+    max_select: usize,
+    rt: &tokio::runtime::Runtime,
+    llm_record_file: &mut File,
+    project_name: &str,
+    _full_api_list: &str,
+) -> Vec<ApiPick> {
+    use std::collections::HashSet;
+
+    let mut results: Vec<ApiPick> = Vec::new();
+    if max_select == 0 || uncovered_apis.is_empty() {
+        return results;
+    }
+
+    let mut remaining: HashSet<String> = uncovered_apis.iter().map(|s| (*s).clone()).collect();
+    let mut attempts: usize = 0;
+    let max_attempts: usize = 8;
+    let mut prev_invalid: Vec<String> = Vec::new();
+
+    while results.len() < max_select && !remaining.is_empty() && attempts < max_attempts {
+        attempts += 1;
+        let need = std::cmp::min(max_select - results.len(), remaining.len());
+        let uncovered_block: String = remaining
+            .iter()
+            .cloned()
+            .collect::<Vec<String>>()
+            .join("\n");
+
+        // let selection_system: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
+        //     .replace("{project}", project_name)
+        //     .replace("{APIs}", full_api_list);
+        let invalid_note: String = if prev_invalid.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nPreviously, you generated some invalid API signatures which are not in the list, they are: ===\n{}\n===. You must **AVOID** them.",
+                prev_invalid.join("\n")
+            )
+        };
+        let selection_user: String = format!(
+            "From the UNcovered API list below (subset of the `{project}` library), choose up to {k} APIs that can largely increase coverage while easy to invoke with a small fuzz driver, and give a short reason to explain why it is important and how to invoke it. Return JSON only as {{\"selected\":[{{\"api_signature\":\"...\",\"reason\":\"...\"}},...]}}.\nUncovered APIs:\n----------------------\n{apis}\n----------------------\nNote that the API signature you generated should be exactly the same as I listed above.{invalid}",
+            project = project_name,
+            k = need,
+            apis = uncovered_block,
+            invalid = invalid_note,
+        );
+
+        let req = match request::openai::create_chat_request(
+            vec![
+                // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                ChatCompletionRequestMessage::User(selection_user.clone().into()),
+            ],
+            None,
+            Some(ResponseFormat::JsonObject),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                error!("failed to create selection request: {:?}", e);
+                break;
+            }
+        };
+
+        let _ = writeln!(
+            llm_record_file,
+            "[{}]api selection request:\nsystem:\nuser:\n{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            // selection_system,
+            selection_user
+        );
+
+        let selection_resp_str: String = match rt.block_on(request::openai::get_chat_response(req))
+        {
+            Ok(v) => v.choices[0].message.content.clone().unwrap_or_default(),
+            Err(e) => {
+                error!("failed to get selection response: {:?}", e);
+                String::new()
+            }
+        };
+
+        let _ = writeln!(
+            llm_record_file,
+            "[{}]api selection response:\n{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            selection_resp_str
+        );
+
+        // If not JSON, retry the entire batch
+        let parsed: ApiPickResp = match serde_json::from_str::<ApiPickResp>(&selection_resp_str) {
+            Ok(r) => r,
+            Err(_) => {
+                warn!("selection not JSON; retry whole selection batch");
+                continue;
+            }
+        };
+
+        // Validate membership; keep valid, count invalid, dedup
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut valid_new: Vec<ApiPick> = Vec::new();
+        let mut invalid_names: Vec<String> = Vec::new();
+        for item in parsed.selected.into_iter() {
+            if !remaining.contains(&item.api_signature) {
+                invalid_names.push(item.api_signature.clone());
+                warn!("invalid api: {}", item.api_signature);
+                continue;
+            }
+            if seen.insert(item.api_signature.clone()) {
+                valid_new.push(item);
+            }
+        }
+
+        // Truncate to needed amount in case the model returned more
+        if valid_new.len() > need {
+            valid_new.truncate(need);
+        }
+
+        // Merge into results and update remaining
+        for v in valid_new.into_iter() {
+            remaining.remove(&v.api_signature);
+            results.push(v);
+            if results.len() >= max_select {
+                break;
+            }
+        }
+
+        // If invalids exist, loop continues and asks for exactly invalid_count more automatically
+        // by recomputing `need` in next iteration.
+        prev_invalid = invalid_names;
+    }
+
+    results
+}
 
 fn stage_begin(label: &str) -> std::time::Instant {
     info!("✅ [{}] START", label);
@@ -40,11 +189,7 @@ fn stage_begin(label: &str) -> std::time::Instant {
 }
 
 fn stage_end(label: &str, start: std::time::Instant) {
-    info!(
-        "✅ [{}] END ({}s)",
-        label,
-        start.elapsed().as_secs()
-    );
+    info!("✅ [{}] END ({}s)", label, start.elapsed().as_secs());
 }
 
 fn generate_drivers_from_bottlenecks(
@@ -155,6 +300,190 @@ fn generate_drivers_from_bottlenecks(
             start_time.elapsed()
         );
     }
+    new_drivers
+}
+
+fn generate_drivers_from_uncovered_apis(
+    uncovered_apis: Vec<&String>,
+    deopt: &mut Deopt,
+    instrumention_monitor: &MyInstrumentationMonitor,
+    executor: &Executor,
+    observer: &mut Observer,
+    llm_record_file: &mut File,
+) -> Vec<BottleneckAndDriver> {
+    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+    if uncovered_apis.is_empty() {
+        warn!("no uncovered apis provided");
+        return new_drivers;
+    }
+
+    let project_name = get_library_name();
+    let full_api_list: String = dump_func_gadgets_tostr();
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+
+    let max_select: usize = std::cmp::min(
+        MAX_NEW_DRIVER_FOR_UNCOVERED_APIS as usize,
+        uncovered_apis.len(),
+    );
+    let selected_items: Vec<ApiPick> = select_apis_from_uncovered(
+        &uncovered_apis,
+        max_select,
+        &rt,
+        llm_record_file,
+        &project_name,
+        &full_api_list,
+    );
+
+    info!(
+        "selected APIs: {:?}",
+        selected_items
+            .iter()
+            .map(|s| s.api_signature.clone())
+            .collect::<Vec<String>>()
+    );
+
+    // 2) For each selected API, generate driver using system (all APIs) and user (single API + reason)
+    let per_api_system_prompt: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
+        .replace("{project}", &project_name)
+        .replace("{APIs}", &full_api_list);
+
+    let mut selected_items = selected_items;
+    for pick in selected_items.drain(..) {
+        let mut last_err_msg: Option<String> = None;
+        let mut last_err_program: Option<String> = None;
+        let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
+        let mut attempts: usize = 0;
+        while attempts < per_api_max_retry {
+            attempts += 1;
+            let mut user_prompt = format!(
+                "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
+                project = project_name,
+                api = pick.api_signature,
+                reason = pick.reason,
+            );
+            if let (Some(err_msg), Some(err_prog)) = (&last_err_msg, &last_err_program) {
+                let adjust = config::ADJUST_ERROR_GENERATION_TEMPLATE
+                    .replace("{bottleneck_function_signature}", &pick.api_signature)
+                    .replace("{error_message}", err_msg)
+                    .replace("{error_program}", err_prog);
+                user_prompt = format!("{}\n{}", user_prompt, adjust);
+            }
+            let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
+                vec![
+                    ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                    ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                ],
+                None,
+                Some(ResponseFormat::JsonObject),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to create per-api request: {:?}", e);
+                    break;
+                }
+            };
+            let _ = writeln!(
+                llm_record_file,
+                "[{}]per-api driver request for {}:\nsystem:\n{}\nuser:\n{}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                pick.api_signature,
+                per_api_system_prompt,
+                user_prompt
+            );
+            let resp = match rt.block_on(request::openai::get_chat_response(req)) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to get per-api response: {:?}", e);
+                    break;
+                }
+            };
+            let response: String = resp.choices[0].message.content.clone().unwrap_or_default();
+            let _ = writeln!(
+                llm_record_file,
+                "[{}]per-api driver response for {}:\n{}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                pick.api_signature,
+                response
+            );
+            let driver_from_llm: DriverFromLLM =
+                match serde_json::from_str::<DriverFromLLM>(&response) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response);
+                        continue;
+                    }
+                };
+            let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
+            let mut program: Program = Program::new(&raw_code);
+            program.id = deopt.inc_seed_id();
+            let check_res: std::result::Result<(), ProgramError> =
+                check_and_save_for_program(&program, deopt, executor);
+            if let Err(err) = check_res {
+                let err_msg_str_all = match err {
+                    ProgramError::Syntax(s) => s,
+                    ProgramError::Link(s) => s,
+                    ProgramError::Hang(s) => s,
+                    ProgramError::Fuzzer(s) => s,
+                    ProgramError::Execute(s) => s,
+                    ProgramError::Coverage(s) => s,
+                };
+                last_err_program = Some(raw_code);
+                last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                continue;
+            }
+            let has_new_cov: bool =
+                update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
+            if !has_new_cov {
+                last_err_program = Some(raw_code);
+                last_err_msg =
+                    Some("Driver compiled and ran but did not bring new coverage".to_string());
+                continue;
+            }
+
+            // Map API to instrumented function metadata
+            let static_info = instrumention_monitor.static_info.lock().unwrap();
+            let mut chosen_func_index: Option<usize> = None;
+            let mut chosen_func =
+                prompt_fuzz::dynamic_analysis_helper::InstrumentedFunction::default();
+            if let Some((idx, func)) = static_info
+                .funcs
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.signature == pick.api_signature)
+            {
+                chosen_func_index = Some(idx);
+                chosen_func = func.clone();
+            }
+            drop(static_info);
+
+            let bottleneck = BottleneckFunction {
+                function: chosen_func,
+                most_relevant_driver_id: program.id,
+                most_relevant_api_id: chosen_func_index.unwrap_or(0),
+                most_relevant_caller_id: chosen_func_index.unwrap_or(0),
+                most_relevant_path: Vec::new(),
+                number_of_uncover_jumps_along_the_path: 0,
+                number_of_lines_this_func_will_increase: 0,
+                thought_of_cover_it: Some(pick.reason.clone()),
+                distance_to_main_entry: 0,
+                path_from_main_entry: None,
+                function_source_code: None,
+            };
+            new_drivers.push(BottleneckAndDriver {
+                bottleneck_function: bottleneck,
+                driver_id: program.id,
+                thought: driver_from_llm.thought,
+            });
+
+            // Success for this API; move to next
+            info!("generated driver for {} with new coverage", pick.api_signature);
+            break;
+        }
+    }
+
     new_drivers
 }
 
@@ -275,7 +604,6 @@ fn init_some_configurations() {
 }
 
 fn persist_new_drivers(new_drivers: &Vec<BottleneckAndDriver>, deopt: &Deopt, misc_path: &PathBuf) {
-    
     // persist each driver file under misc/new_drivers
     let new_drivers_dir: PathBuf = misc_path.join("new_drivers");
     std::fs::create_dir_all(&new_drivers_dir).unwrap();
@@ -287,8 +615,8 @@ fn persist_new_drivers(new_drivers: &Vec<BottleneckAndDriver>, deopt: &Deopt, mi
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("cc");
-        let dest_path = new_drivers_dir
-            .join(format!("id_{:06}.", bottleneck_and_driver.driver_id) + ext);
+        let dest_path =
+            new_drivers_dir.join(format!("id_{:06}.", bottleneck_and_driver.driver_id) + ext);
         std::fs::copy(&succ_path, &dest_path).unwrap();
     }
 }
@@ -697,10 +1025,10 @@ fn main() -> Result<()> {
         covered_branches_before_refine = covered as u64;
     }
 
-    assert!(
-        !bottleneck_prior_queue.is_empty(),
-        "no bottleneck functions found"
-    );
+    // assert!(
+    //     !bottleneck_prior_queue.is_empty(),
+    //     "no bottleneck functions found"
+    // );
 
     let new_driver_vec_path: PathBuf = storage.driver_vec_path();
 
@@ -712,14 +1040,37 @@ fn main() -> Result<()> {
         new_drivers
     } else {
         let _t_stage = stage_begin("Generate new drivers");
-        let new_drivers: Vec<BottleneckAndDriver> = generate_drivers_from_bottlenecks(
-            &mut bottleneck_prior_queue,
-            &mut deopt,
-            &instrumention_monitor,
-            &executor,
-            &mut observer,
-            &mut llm_record_file,
-        );
+        let new_drivers: Vec<BottleneckAndDriver> = if !bottleneck_prior_queue.is_empty() {
+            info!("discovered {} bottleneck functions, generate new drivers from bottleneck functions", bottleneck_prior_queue.len());
+            generate_drivers_from_bottlenecks(
+                &mut bottleneck_prior_queue,
+                &mut deopt,
+                &instrumention_monitor,
+                &executor,
+                &mut observer,
+                &mut llm_record_file,
+            )
+        } else {
+            warn!("no bottleneck functions found, use api coverage to generate new drivers");
+            let api_coverage = observer.get_api_covered_status();
+            info!("api coverage: {:?}", api_coverage);
+            let uncovered_apis_owned: Vec<String> = api_coverage
+                .iter()
+                .filter(|(_, covered)| !*covered)
+                .map(|(api, _)| api.clone())
+                .collect();
+            let uncovered_apis: Vec<&String> = uncovered_apis_owned.iter().collect();
+            info!("uncovered APIs: {:?}", uncovered_apis);
+            generate_drivers_from_uncovered_apis(
+                uncovered_apis,
+                &mut deopt,
+                &instrumention_monitor,
+                &executor,
+                &mut observer,
+                &mut llm_record_file,
+            )
+        };
+
         storage.save_driver_vec(&new_drivers);
         time_generate_new_drivers_secs = _t_stage.elapsed().as_secs();
         stage_end("Generate new drivers", _t_stage);
@@ -727,7 +1078,10 @@ fn main() -> Result<()> {
         new_drivers
     };
 
-    info!("persist new drivers to {:?} for better presentation", misc_path.join("new_drivers"));
+    info!(
+        "persist new drivers to {:?} for better presentation",
+        misc_path.join("new_drivers")
+    );
     persist_new_drivers(&new_drivers, &deopt, &misc_path);
 
     let mut refined_driver_programs: Vec<Program> = new_drivers
@@ -805,9 +1159,7 @@ fn main() -> Result<()> {
         for oss_func in oss_uncovered_functions.iter() {
             for instr_func in static_info.funcs.iter() {
                 if prompt_fuzz::dynamic_analysis_helper::is_same_function(instr_func, oss_func) {
-                    if instrumention_monitor
-                        .check_if_a_function_covered(instr_func.func_index)
-                    {
+                    if instrumention_monitor.check_if_a_function_covered(instr_func.func_index) {
                         covered_oss_uncovered += 1;
                     }
                     break;
@@ -843,7 +1195,11 @@ fn main() -> Result<()> {
         }
     });
     let _t_stage = stage_begin("Persist artifacts");
-    std::fs::write(&summary_path, serde_json::to_string_pretty(&summary_json).unwrap()).unwrap();
+    std::fs::write(
+        &summary_path,
+        serde_json::to_string_pretty(&summary_json).unwrap(),
+    )
+    .unwrap();
     info!("save refiner summary to {:?}", summary_path);
 
     // save the final observer snapshot to a new file under misc

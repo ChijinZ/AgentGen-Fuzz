@@ -198,6 +198,19 @@ impl Observer {
         (minimal_api.to_string(), minimal_cov)
     }
 
+
+    pub fn get_api_covered_status(&self) -> HashMap<String, bool> {
+        let mut flags: HashMap<String, bool> = HashMap::new();
+        for gadget in get_func_gadgets() {
+            let func = gadget.get_func_name();
+            let (covered, _total) = self
+                .get_global_branches()
+                .compute_func_branch_status(func);
+            flags.insert(gadget.gen_signature(), covered > 0);
+        }
+        flags
+    }
+
     pub fn update_quality(
         &self,
         program: &mut Program,
