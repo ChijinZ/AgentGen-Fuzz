@@ -1776,7 +1776,7 @@ impl MyInstrumentationMonitor {
                 }
             }
         }
-        return None;
+        return Some(StaticInfoFromInstrumentation::default());
     }
 
     pub fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
@@ -2261,7 +2261,7 @@ type ConditionalJumpPath = Vec<ConditionalJump>;
 // caller -> {callee -> paths}
 type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, HashSet<ConditionalJumpPath>>>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StaticInfoFromInstrumentation {
     #[serde(rename = "APIs")]
     pub apis: Vec<usize>,
