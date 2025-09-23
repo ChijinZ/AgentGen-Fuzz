@@ -343,19 +343,25 @@ Here are the custom types declared in {project}. Ensure that the variables you u
 ----------------------
 ";
 
-pub const SYSTEM_EXTRACT_GADGET_TEMPLATE: &str = "You are a C++ expert. Please help me to identify the invoked function gadgets in this fuzz driver. I will give you a fuzz driver of the {project} library, and a list of function gadgets, which are the APIs of the {project} library. You should give me a list of indexes of the function gadgets that are invoked in this fuzz driver. The indexes are separated by commas. For example, if the fuzz driver invokes 0th, 1st, and 2nd function gadgets successively, you should give me ``0,1,2``. 
+pub const SYSTEM_EXTRACT_GADGET_TEMPLATE: &str = "You are a C++ expert. Please help me identify the invoked function gadgets in this fuzz driver for the {project} library. I will provide a list of function gadgets (each line is an API signature) and the fuzz driver source code.
 
-Here are function gadgets and their indexes:
+Your task: Return ONLY the list of API signatures that are actually invoked in the driver.
+
+STRICT REQUIREMENTS:
+1. The returned signatures MUST exactly match one of the signatures provided in the list. Any mismatch means we cannot parse your answer.
+2. Output ONE signature per line. Do NOT add numbering, bullets, commas, quotes, code fences, or any extra text.
+3. If none match, return an empty response.
+
+Here are the function gadgets (signatures):
 ----------------------
 {gadgets}
 ----------------------
 
-Here are the fuzz driver:
+Here is the fuzz driver:
 ----------------------
 {driver}
 ----------------------
-Please make sure your answer is reliable. You should only give me the indexes. Do not include any other information and symbols in your response.
-";
+Remember: output EXACT signatures from the list above, one per line, and nothing else.";
 
 /// Template of infill prompt in user role.
 pub const USER_GEN_TEMPLATE: &str = "Create a C++ fuzz driver step by step by using {project} library APIs and following the instructions below:

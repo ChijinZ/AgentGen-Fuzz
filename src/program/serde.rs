@@ -87,6 +87,10 @@ impl Deserialize for Program {
         de.consume_token_until("//<Prompt> ")?;
         let combination = de.eat_token_until("\n")?;
         let combination: Vec<String> = serde_json::from_str(combination)?;
+
+        if combination.iter().any(|func| get_func_gadget(func).is_none()) {
+            return Err(eyre::eyre!("deserialize error, cannot find func gadget: {:?}", combination));
+        }
         let combination: Vec<&'static FuncGadget> = combination
             .iter()
             .map(|func| get_func_gadget(func).unwrap())

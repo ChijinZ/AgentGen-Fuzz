@@ -478,7 +478,10 @@ fn generate_drivers_from_uncovered_apis(
             });
 
             // Success for this API; move to next
-            info!("generated driver for {} with new coverage", pick.api_signature);
+            info!(
+                "generated driver for {} with new coverage",
+                pick.api_signature
+            );
             break;
         }
     }
@@ -499,28 +502,40 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
         let entry: std::fs::DirEntry = entry?;
         let path: PathBuf = entry.path();
         if path.is_file() {
+            let content: String = std::fs::read_to_string(&path).unwrap();
             let ext: Option<&std::ffi::OsStr> = path.extension();
-            if let Ok(mut program) = Program::load_from_path(&path) {
-                info!("load program from {:?} with promptfuzz builtin", path);
-                program.set_ext(ext);
-                programs.push(program);
+
+            if content.contains("//<Prompt>")
+                && content.contains("/*<Combination>:")
+                && content.contains("<Quality>")
+            {
+                // it is a promptfuzz generated program
+                match Program::load_from_path(&path) {
+                    Ok(mut program) => {
+                        info!("load program from {:?} with promptfuzz builtin", path);
+                        program.set_ext(ext);
+                        programs.push(program);
+                    }
+                    Err(e) => {
+                        error!("load program from {:?} failed: {:?}", path, e);
+                    }
+                }
             } else {
+                // it is a manually generated program
                 // we need to use LLM to extract its funcgadgets combination
                 let driver_content: String = std::fs::read_to_string(&path).unwrap();
                 let re = Regex::new(r"(LLVMFuzzerTestOneInput)_\d+").unwrap();
                 let driver_content = re.replace_all(&driver_content, "$1");
 
-                let gadget_signature_with_index: String = func_gadgets
+                let gadget_signatures: String = func_gadgets
                     .iter()
-                    .enumerate()
-                    .map(|(index, gadget)| (index, gadget.gen_signature()))
-                    .map(|(index, signature)| format!("{}: {}", index, signature))
+                    .map(|gadget| gadget.gen_signature())
                     .collect::<Vec<String>>()
                     .join("\n");
 
                 let prompt_str: String = config::SYSTEM_EXTRACT_GADGET_TEMPLATE
                     .replace("{project}", &get_library_name())
-                    .replace("{gadgets}", &gadget_signature_with_index)
+                    .replace("{gadgets}", &gadget_signatures)
                     .replace("{driver}", &driver_content);
                 let msg: ChatCompletionRequestMessage =
                     ChatCompletionRequestMessage::System(prompt_str.into());
@@ -532,50 +547,43 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .unwrap();
 
                 assert_eq!(llm_result.choices.len(), 1);
-                // it will answer with a list of func_gadgets' index, separated by comma. e.g., "1,3,5"
+                // It will answer with a list of exact signatures, one per line
                 let content: String = llm_result.choices[0]
                     .message
                     .content
                     .clone()
                     .unwrap_or_default();
                 info!("content: {:?}", content);
-                let func_gadget_indices: Vec<usize> = content
-                    .split(",")
-                    .map(|x| {
-                        if let Ok(index) = x.parse::<usize>() {
-                            index
-                        } else {
-                            usize::MAX
-                        }
-                    })
+                let returned_signatures: Vec<String> = content
+                    .lines()
+                    .map(|line| line.trim())
+                    .filter(|line| !line.is_empty())
+                    .map(|line| line.trim_matches('`'))
+                    .map(|line| line.trim_matches('"'))
+                    .map(|line| line.to_string())
                     .collect();
-                info!(
-                    "LLM extracted func_gadget_indices: {:?}",
-                    func_gadget_indices
-                );
-                // info!("func_gadgets length: {:?}", func_gadgets.len());
+
+                info!("LLM returned signatures (raw): {:?}", returned_signatures);
+
+                // Build a lookup from signature to gadget
+                use std::collections::HashMap;
+                let sig_to_gadget: HashMap<String, &FuncGadget> = func_gadgets
+                    .iter()
+                    .map(|g| (g.gen_signature(), g))
+                    .collect();
 
                 let mut program = Program::new(&driver_content);
-                program.combination = func_gadget_indices
+                program.combination = returned_signatures
                     .iter()
-                    .filter_map(|&index| {
-                        if index < func_gadgets.len() {
-                            let func_gadget = func_gadgets.get(index).unwrap();
-                            if driver_content.contains(&func_gadget.name) {
-                                Some(func_gadget)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
+                    .filter_map(|sig| sig_to_gadget.get(sig))
+                    .copied()
+                    .filter(|func_gadget| driver_content.contains(&func_gadget.name))
                     .collect();
                 program.set_ext(ext);
                 info!(
-                    "LLM  extracted func_gadgets length: {:?},
+                    "LLM extracted signatures count: {:?},
                     verified func_gadgets length: {:?}",
-                    func_gadget_indices.len(),
+                    returned_signatures.len(),
                     program.combination.len()
                 );
                 // info!("program combination: {:?}", program.combination);
