@@ -13,7 +13,7 @@ use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
-    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
+    extract_useful_error_message, find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
     BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor,
     OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
     MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
@@ -422,7 +422,7 @@ fn generate_drivers_from_uncovered_apis(
             let check_res: std::result::Result<(), ProgramError> =
                 check_and_save_for_program(&program, deopt, executor);
             if let Err(err) = check_res {
-                let err_msg_str_all = match err {
+                let err_msg_str_all: String = match err {
                     ProgramError::Syntax(s) => s,
                     ProgramError::Link(s) => s,
                     ProgramError::Hang(s) => s,
@@ -431,7 +431,11 @@ fn generate_drivers_from_uncovered_apis(
                     ProgramError::Coverage(s) => s,
                 };
                 last_err_program = Some(raw_code);
-                last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                let full_err_msg: &String = &err_msg_str_all;
+                let concise_err_msg: String = extract_useful_error_message(full_err_msg)
+                    .unwrap_or_else(|| full_err_msg.clone());
+                last_err_msg = Some(concise_err_msg);
+                // last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
                 continue;
             }
             let has_new_cov: bool =

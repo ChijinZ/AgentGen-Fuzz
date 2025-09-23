@@ -166,7 +166,7 @@ fn get_shared_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn extract_useful_error_message(s: &str) -> Option<String> {
+pub fn extract_useful_error_message(s: &str) -> Option<String> {
     let start = s.find("ERROR:")?;
     let rest = &s[start..];
     if let Some(end_rel) = rest.find("SUMMARY") {
@@ -256,7 +256,7 @@ pub fn generate_driver_for_bottleneck(
         .replace("{project}", &project_name)
         .replace("{APIs}", &dump_func_gadgets_tostr());
         // .replace("{EXAMPLES}", &examples);
-        .replace("{APIs}", &dump_func_gadgets_tostr());
+        // .replace("{APIs}", &dump_func_gadgets_tostr());
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
