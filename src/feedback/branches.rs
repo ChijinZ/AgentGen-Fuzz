@@ -189,10 +189,15 @@ impl GlobalBranches {
             }
             visited.insert(func_name);
             let func_states = llvm_branches_to_internal(&func.branches);
-            let global_states = self
-                .branches
-                .get(func_name)
-                .unwrap_or_else(|| panic!("cannot found {func_name} in branch"));
+            let tmp = self
+            .branches
+            .get(func_name);
+            if tmp.is_none() {
+                log::error!("cannot found {func_name} in branch");
+                log::error!("All func names: {:?}", self.branches.keys().collect::<Vec<&String>>());
+                continue;
+            }
+            let global_states = tmp.unwrap();
             let has_new = Self::check_branch_states(global_states, &func_states);
             if !has_new.is_empty() {
                 new_branches.insert(func_name.to_string(), has_new);
