@@ -17,8 +17,9 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/Little-CMS.tar.gz Little-CMS.tar.gz
         tar -xvf Little-CMS.tar.gz && rm Little-CMS.tar.gz
     else
-        git clone --depth 1 https://github.com/mm2/Little-CMS.git
+        git clone  https://github.com/mm2/Little-CMS.git
         pushd Little-CMS
+	git checkout lcms2.15
         wget https://raw.githubusercontent.com/google/oss-fuzz/master/projects/lcms/cmsIT8_load_fuzzer.c
         wget https://raw.githubusercontent.com/google/oss-fuzz/master/projects/lcms/cms_transform_fuzzer.c
         wget https://raw.githubusercontent.com/google/oss-fuzz/master/projects/lcms/cms_overwrite_transform_fuzzer.c

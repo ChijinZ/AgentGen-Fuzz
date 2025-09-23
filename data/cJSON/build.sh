@@ -14,7 +14,10 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/cJSON.tar.gz cJSON.tar.gz
         tar -xvf cJSON.tar.gz && rm cJSON.tar.gz
     else
-        git clone --depth 1 https://github.com/DaveGamble/cJSON.git
+        git clone  https://github.com/DaveGamble/cJSON.git
+	pushd cJSON
+	git checkout v1.7.16
+	popd
     fi
     mv cJSON $PROJECT_NAME
 }

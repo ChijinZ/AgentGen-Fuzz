@@ -19,7 +19,9 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/tcpdump.tar.gz tcpdump.tar.gz
         tar -xvf tcpdump.tar.gz && rm tcpdump.tar.gz
     else
-        git clone --depth 1 https://github.com/the-tcpdump-group/libpcap.git libpcap
+        git clone  https://github.com/the-tcpdump-group/libpcap.git libpcap
+	pushd libpcap && git checkout libpcap-1.10.4
+	popd
         git clone --depth=1 https://github.com/the-tcpdump-group/tcpdump.git tcpdump
     fi
 }

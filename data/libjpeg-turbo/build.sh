@@ -17,8 +17,11 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/${PROJECT_NAME}.tar.gz ${PROJECT_NAME}.tar.gz
         tar -xvf ${PROJECT_NAME}.tar.gz && rm ${PROJECT_NAME}.tar.gz
     else
-        git clone --depth 1 https://github.com/libjpeg-turbo/libjpeg-turbo.git
+        git clone  https://github.com/libjpeg-turbo/libjpeg-turbo.git
         git clone --depth 1 https://github.com/libjpeg-turbo/seed-corpora
+	pushd libjpeg-turbo
+	git checkout 3.0.1
+	popd
         mv libjpeg-turbo ${PROJECT_NAME}
         mv seed-corpora ${PROJECT_NAME}
     fi

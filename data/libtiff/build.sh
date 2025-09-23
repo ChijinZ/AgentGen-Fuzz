@@ -33,7 +33,10 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/zstd.tar.gz zstd.tar.gz
         tar -xvf zstd.tar.gz && rm zstd.tar.gz
     else
-        git clone --depth 1 https://gitlab.com/libtiff/libtiff
+        git clone  https://gitlab.com/libtiff/libtiff
+	pushd libtiff
+	git checkout v4.6.0
+	popd
         git clone --depth 1 https://github.com/madler/zlib
         git clone --depth 1 https://github.com/libjpeg-turbo/libjpeg-turbo
         git clone https://www.cl.cam.ac.uk/~mgk25/git/jbigkit

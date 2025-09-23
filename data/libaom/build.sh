@@ -17,7 +17,10 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/aom.tar.gz aom.tar.gz
         tar -xvf aom.tar.gz && rm aom.tar.gz
     else
-        git clone --depth 1 https://aomedia.googlesource.com/aom
+        git clone https://aomedia.googlesource.com/aom
+	pushd aom
+	git checkout v3.7.0
+	popd
     fi
     mv aom ${PROJECT_NAME}
 }
