@@ -2337,6 +2337,24 @@ impl StaticInfoFromInstrumentation {
         let mut functions_in_other_but_not_in_current_self: HashSet<usize> = HashSet::new();
 
         // first, we need to match the functions
+
+        let mut old_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (old_jump_id, old_jump) in other.jumps.iter().enumerate() {
+            let old_func_id = old_jump.func_index;
+            old_func_to_jumps_map
+                .entry(old_func_id)
+                .or_insert_with(Vec::new)
+                .push(old_jump_id);
+        }
+        let mut new_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (new_jump_id, new_jump) in self.jumps.iter().enumerate() {
+            let new_func_id = new_jump.func_index;
+            new_func_to_jumps_map
+                .entry(new_func_id)
+                .or_insert_with(Vec::new)
+                .push(new_jump_id);
+        }
+
         for (old_func_id, old_func) in other.funcs.iter().enumerate() {
             let mut matched = false;
             for (new_func_id, new_func) in self.funcs.iter().enumerate() {
@@ -2345,6 +2363,35 @@ impl StaticInfoFromInstrumentation {
                     && new_func.start_line == old_func.start_line
                     && new_func.end_line == old_func.end_line
                 {
+                    // check the jumps inside the functions are the same
+                    let old_jump_ids: &Vec<usize> =
+                        old_func_to_jumps_map.get(&old_func_id).unwrap();
+                    let new_jump_ids: &Vec<usize> =
+                        new_func_to_jumps_map.get(&new_func_id).unwrap();
+                    if old_jump_ids.len() != new_jump_ids.len() {
+                        error!(
+                            "although the functions are the same, the jumps inside are different\n
+                        old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
+                            old_jump_ids,
+                            new_jump_ids,
+                            other.funcs[old_func_id],
+                            self.funcs[new_func_id]
+                        );
+                        for old_jump_id in old_jump_ids {
+                            error!(
+                                "{} old_jump_info: {:?}",
+                                *old_jump_id, other.jumps[*old_jump_id]
+                            );
+                        }
+                        for new_jump_id in new_jump_ids {
+                            error!(
+                                "{} new_jump_info: {:?}",
+                                *new_jump_id, self.jumps[*new_jump_id]
+                            );
+                        }
+                        continue;
+                    }
+
                     old_new_func_id_map.insert(old_func_id, new_func_id);
                     matched = true;
                     break;
@@ -2364,23 +2411,6 @@ impl StaticInfoFromInstrumentation {
         // second, we need to match the jumps.
         // we can only match the jumps by their functions. The basic idea is that
         // the jumps in the same function should be the same and in the same order.
-        let mut old_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (old_jump_id, old_jump) in other.jumps.iter().enumerate() {
-            let old_func_id = old_jump.func_index;
-            old_func_to_jumps_map
-                .entry(old_func_id)
-                .or_insert_with(Vec::new)
-                .push(old_jump_id);
-        }
-        let mut new_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (new_jump_id, new_jump) in self.jumps.iter().enumerate() {
-            let new_func_id = new_jump.func_index;
-            new_func_to_jumps_map
-                .entry(new_func_id)
-                .or_insert_with(Vec::new)
-                .push(new_jump_id);
-        }
-
         for (old_func_id, old_jump_ids) in old_func_to_jumps_map.iter() {
             let new_func_id = *old_new_func_id_map.get(old_func_id).unwrap();
 
@@ -2406,42 +2436,28 @@ impl StaticInfoFromInstrumentation {
                 }
             } else {
                 // we just need to match the jumps by their order
-                if old_jump_ids.len() != new_jump_ids.len() {
-                    error!(
-                        "although the functions are the same, the jumps inside are different\n
-                        old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
-                        old_jump_ids,
-                        new_jump_ids,
-                        other.funcs[*old_func_id],
-                        self.funcs[new_func_id]
+                assert!(
+                    old_jump_ids.len() == new_jump_ids.len(),
+                    "old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
+                    old_jump_ids,
+                    new_jump_ids,
+                    other.funcs[*old_func_id],
+                    self.funcs[new_func_id]
+                );
+
+                for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
+                    assert!(
+                        other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
+                            && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
+                            && other.jumps[*old_jump_id].jump_type
+                                == self.jumps[*new_jump_id].jump_type,
+                        "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
+                        old_jump_id,
+                        new_jump_id,
+                        other.jumps[*old_jump_id],
+                        self.jumps[*new_jump_id]
                     );
-                    for old_jump_id in old_jump_ids {
-                        error!(
-                            "{} old_jump_info: {:?}",
-                            *old_jump_id, other.jumps[*old_jump_id]
-                        );
-                    }
-                    for new_jump_id in new_jump_ids {
-                        error!(
-                            "{} new_jump_info: {:?}",
-                            *new_jump_id, self.jumps[*new_jump_id]
-                        );
-                    }
-                } else {
-                    for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
-                        assert!(
-                            other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
-                                && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
-                                && other.jumps[*old_jump_id].jump_type
-                                    == self.jumps[*new_jump_id].jump_type,
-                            "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
-                            old_jump_id,
-                            new_jump_id,
-                            other.jumps[*old_jump_id],
-                            self.jumps[*new_jump_id]
-                        );
-                        old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
-                    }
+                    old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
                 }
             }
         }
