@@ -177,7 +177,7 @@ pub fn generate_driver_for_bottleneck(
 ) -> Result<DriverFromLLM, RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
-    
+
     let mut driver_path: PathBuf = monitor
         .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
     if !driver_path.exists() {
@@ -247,11 +247,12 @@ pub fn generate_driver_for_bottleneck(
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
             .iter()
-            .map(|(_, lines)| {  // Only use lines since they already start with function name
+            .map(|(_, lines)| {
+                // Only use lines since they already start with function name
                 lines.join("\n")
             })
             .collect::<Vec<_>>()
-            .join("\n\n")  // Add double newline between functions
+            .join("\n\n") // Add double newline between functions
     } else {
         "".to_string()
     };
@@ -273,8 +274,8 @@ pub fn generate_driver_for_bottleneck(
         //     "{thoughts}",
         //     bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
         // )
-        .replace("{source_code}", &source_code_str);  // Add the source code to the template
-    
+        .replace("{source_code}", &source_code_str); // Add the source code to the template
+
     if last_error_msg.is_some() {
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
         let truncated_err_msg: String = if full_err_msg.len() > 700 {
@@ -700,13 +701,14 @@ fn get_distance_from_main_entry(
     target_func_index: usize,
     static_info: &StaticInfoFromInstrumentation,
     dynamic_info: &DynamicInfoForAnalysis,
-) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {  // Added return type for source code
+) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {
+    // Added return type for source code
     // Ensure the function is covered in the dynamic info
     assert!(dynamic_info.is_function_covered(target_func_index));
 
     let mut best_distance: u64 = u64::MAX;
     let mut best_path: Option<Vec<String>> = None;
-    let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None;  // Added for source code
+    let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None; // Added for source code
 
     // iterate the static info.funcs and find all the functions that have the name "LLVMFuzzerTestOneInput"
     // this is because we have observed that in the merged static_info, there are several functions that have
@@ -747,7 +749,7 @@ fn get_distance_from_main_entry(
                         }
                     }
                     path_rev.reverse();
-                    
+
                     // map indices to function signatures
                     let path_signatures: Vec<String> = path_rev
                         .iter()
@@ -762,20 +764,21 @@ fn get_distance_from_main_entry(
                         // Read the source file
                         if let Ok(content) = std::fs::read_to_string(&func.file_path) {
                             // Split into lines
-                            let all_lines: Vec<String> = content.lines().map(String::from).collect();
-                            
+                            let all_lines: Vec<String> =
+                                content.lines().map(String::from).collect();
+
                             // Extract the function's lines using start_line and end_line
                             // Note: Converting from 1-based to 0-based indexing
                             let start_idx = (func.start_line - 1) as usize;
                             let end_idx = func.end_line as usize;
-                            
+
                             if start_idx < all_lines.len() && end_idx <= all_lines.len() {
                                 let func_lines = all_lines[start_idx..end_idx].to_vec();
                                 sources.push((func.signature.clone(), func_lines));
                             }
                         }
                     }
-                    
+
                     if !sources.is_empty() {
                         best_source_code = Some(sources);
                     }
@@ -1080,8 +1083,7 @@ pub fn find_bottleneck_functions(
 
         if !any_caller_has_dynamic {
             cnt_caller_never_covered += 1;
-        }
-        else if !any_caller_has_feasible_path {
+        } else if !any_caller_has_feasible_path {
             cnt_no_feasible_path += 1;
         }
     }
@@ -1153,7 +1155,8 @@ pub fn is_same_function(
         return false;
     }
     // Fast path: exact name match and parameter count match within the same file
-    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len {
+    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len
+    {
         return true;
     }
 
@@ -1249,15 +1252,12 @@ impl OSSFuzzIntrospector {
                 let params = func_signature_elems.get("params")?.as_array()?;
 
                 let source_file = source.get("source_file")?.as_str()?.to_string();
-                let source_line = source
-                    .get("source_line")?
-                    .as_str()?
-                    .parse::<u64>()
-                    .ok()?;
+                let source_line = source.get("source_line")?.as_str()?.parse::<u64>().ok()?;
                 let function_name = function.get("function_name")?.as_str()?.to_string();
                 let raw_function_name = function.get("raw_function_name")?.as_str()?.to_string();
                 let function_signature = function.get("function_signature")?.as_str()?.to_string();
-                let runtime_coverage_percent = function.get("runtime_coverage_percent")?.as_f64()?;
+                let runtime_coverage_percent =
+                    function.get("runtime_coverage_percent")?.as_f64()?;
                 let accummulated_complexity = function.get("accummulated_complexity")?.as_u64()?;
                 let is_public = debug_summary.get("is_public")?.as_u64()?;
                 let is_private = debug_summary.get("is_private")?.as_u64()?;
@@ -2406,28 +2406,42 @@ impl StaticInfoFromInstrumentation {
                 }
             } else {
                 // we just need to match the jumps by their order
-                assert_eq!(
-                    old_jump_ids.len(),
-                    new_jump_ids.len(),
-                    "old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
-                    old_jump_ids,
-                    new_jump_ids,
-                    other.funcs[*old_func_id],
-                    self.funcs[new_func_id]
-                );
-                for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
-                    assert!(
-                        other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
-                            && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
-                            && other.jumps[*old_jump_id].jump_type
-                                == self.jumps[*new_jump_id].jump_type,
-                        "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
-                        old_jump_id,
-                        new_jump_id,
-                        other.jumps[*old_jump_id],
-                        self.jumps[*new_jump_id]
+                if old_jump_ids.len() != new_jump_ids.len() {
+                    error!(
+                        "although the functions are the same, the jumps inside are different\n
+                        old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
+                        old_jump_ids,
+                        new_jump_ids,
+                        other.funcs[*old_func_id],
+                        self.funcs[new_func_id]
                     );
-                    old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
+                    for old_jump_id in old_jump_ids {
+                        error!(
+                            "{} old_jump_info: {:?}",
+                            *old_jump_id, other.jumps[*old_jump_id]
+                        );
+                    }
+                    for new_jump_id in new_jump_ids {
+                        error!(
+                            "{} new_jump_info: {:?}",
+                            *new_jump_id, self.jumps[*new_jump_id]
+                        );
+                    }
+                } else {
+                    for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
+                        assert!(
+                            other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
+                                && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
+                                && other.jumps[*old_jump_id].jump_type
+                                    == self.jumps[*new_jump_id].jump_type,
+                            "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
+                            old_jump_id,
+                            new_jump_id,
+                            other.jumps[*old_jump_id],
+                            self.jumps[*new_jump_id]
+                        );
+                        old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
+                    }
                 }
             }
         }
@@ -2545,7 +2559,7 @@ pub struct BottleneckFunction {
     pub thought_of_cover_it: Option<String>,
     pub distance_to_main_entry: u64,
     pub path_from_main_entry: Option<Vec<String>>,
-    pub function_source_code: Option<Vec<(String, Vec<String>)>>,  // (function_name, source_lines)
+    pub function_source_code: Option<Vec<(String, Vec<String>)>>, // (function_name, source_lines)
 }
 
 /// we should first cmp by the distance_to_main_entry,
