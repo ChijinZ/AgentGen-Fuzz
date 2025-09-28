@@ -2364,10 +2364,11 @@ impl StaticInfoFromInstrumentation {
                     && new_func.end_line == old_func.end_line
                 {
                     // check the jumps inside the functions are the same
+                    let empty_vec: Vec<usize> = Vec::new();
                     let old_jump_ids: &Vec<usize> =
-                        old_func_to_jumps_map.get(&old_func_id).unwrap();
+                        old_func_to_jumps_map.get(&old_func_id).unwrap_or(&empty_vec);
                     let new_jump_ids: &Vec<usize> =
-                        new_func_to_jumps_map.get(&new_func_id).unwrap();
+                        new_func_to_jumps_map.get(&new_func_id).unwrap_or(&empty_vec);
                     if old_jump_ids.len() != new_jump_ids.len() {
                         error!(
                             "although the functions are the same, the jumps inside are different\n
