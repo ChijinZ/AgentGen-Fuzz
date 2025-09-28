@@ -25,6 +25,14 @@ pub const INCODER_PATH: &str = "src/extern/incoder.py";
 pub const INCODER_MODEL: i32 = 0;
 
 // General model configure options.
+pub const NEW_DRIVERS_DIR_NAME: &str = "new_drivers";
+
+pub const NEW_DRIVERS_VEC: &str = "new_drivers_vec";
+
+pub const BOTTLENECK_FUNCTIONS: &str = "bottleneck_functions";
+
+pub const REFINE_MAX_ITERS: usize = 3;
+
 pub const MUTATE_LINE: usize = 3;
 
 pub const MAX_TOKENS: u16 = 2048_u16;
