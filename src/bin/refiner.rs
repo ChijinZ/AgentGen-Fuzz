@@ -98,18 +98,36 @@ fn select_apis_from_uncovered(
             invalid = invalid_note,
         );
 
-        let req = match request::openai::create_chat_request(
-            vec![
-                // ChatCompletionRequestMessage::System(selection_system.clone().into()),
-                ChatCompletionRequestMessage::User(selection_user.clone().into()),
-            ],
-            None,
-            Some(ResponseFormat::JsonObject),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                error!("failed to create selection request: {:?}", e);
-                break;
+        let req = if let Some(model) = config::get_model_for_api_gen() {
+            match request::openai::create_chat_request_with_model(
+                vec![
+                    // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                    ChatCompletionRequestMessage::User(selection_user.clone().into()),
+                ],
+                None,
+                Some(ResponseFormat::JsonObject),
+                model,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to create selection request: {:?}", e);
+                    break;
+                }
+            }
+        } else {
+            match request::openai::create_chat_request(
+                vec![
+                    // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                    ChatCompletionRequestMessage::User(selection_user.clone().into()),
+                ],
+                None,
+                Some(ResponseFormat::JsonObject),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to create selection request: {:?}", e);
+                    break;
+                }
             }
         };
 
@@ -370,18 +388,36 @@ fn generate_drivers_from_uncovered_apis(
                     .replace("{error_program}", err_prog);
                 user_prompt = format!("{}\n{}", user_prompt, adjust);
             }
-            let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
-                vec![
-                    ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
-                    ChatCompletionRequestMessage::User(user_prompt.clone().into()),
-                ],
-                None,
-                Some(ResponseFormat::JsonObject),
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("failed to create per-api request: {:?}", e);
-                    break;
+            let req: CreateChatCompletionRequest = if let Some(model) = config::get_model_for_api_gen() {
+                match request::openai::create_chat_request_with_model(
+                    vec![
+                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                    model,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to create per-api request: {:?}", e);
+                        break;
+                    }
+                }
+            } else {
+                match request::openai::create_chat_request(
+                    vec![
+                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to create per-api request: {:?}", e);
+                        break;
+                    }
                 }
             };
             let _ = writeln!(
@@ -1110,17 +1146,35 @@ fn main() -> Result<()> {
 
         let new_driver_vec_path: PathBuf = storage.driver_vec_path();
 
-        let new_drivers: Vec<BottleneckAndDriver> = {
-            if new_driver_vec_path.exists() {
-                if let Ok(bk) = backup_with_iteration(&new_driver_vec_path, iteration) {
-                    info!("(iter {}) backed up previous new_driver_vec.json to {:?}", iteration + 1, bk);
-                } else {
-                    warn!("(iter {}) failed to back up previous new_driver_vec.json", iteration + 1);
-                }
+        if new_driver_vec_path.exists() {
+            if let Ok(bk) = backup_with_iteration(&new_driver_vec_path, iteration) {
+                info!("(iter {}) backed up previous new_driver_vec.json to {:?}", iteration + 1, bk);
+            } else {
+                warn!("(iter {}) failed to back up previous new_driver_vec.json", iteration + 1);
             }
+        }
 
-            let _t_stage = stage_begin(&format!("(iter {}) Generate new drivers", iteration + 1));
-            let new_drivers: Vec<BottleneckAndDriver> = if !bottleneck_prior_queue.is_empty() {
+        let _t_stage = stage_begin(&format!("(iter {}) Generate new drivers", iteration + 1));
+        let new_drivers: Vec<BottleneckAndDriver> = if iteration == 0 {
+            let api_coverage = observer.get_api_covered_status();
+            info!("(iter {}) api coverage: {:?}", iteration + 1, api_coverage);
+            let uncovered_apis_owned: Vec<String> = api_coverage
+                .iter()
+                .filter(|(_, covered)| !*covered)
+                .map(|(api, _)| api.clone())
+                .collect();
+            let uncovered_apis: Vec<&String> = uncovered_apis_owned.iter().collect();
+            info!("(iter {}) uncovered APIs: {:?}", iteration + 1, uncovered_apis);
+            generate_drivers_from_uncovered_apis(
+                uncovered_apis,
+                &mut deopt,
+                &instrumention_monitor,
+                &executor,
+                &mut observer,
+                &mut llm_record_file,
+            )
+        } else {
+            if !bottleneck_prior_queue.is_empty() {
                 info!(
                     "(iter {}) discovered {} bottleneck functions, generate new drivers from bottleneck functions",
                     iteration + 1,
@@ -1135,37 +1189,16 @@ fn main() -> Result<()> {
                     &mut llm_record_file,
                 )
             } else {
-                if iteration == 0 {
-                    warn!("no bottleneck functions found, use api coverage to generate new drivers");
-                    let api_coverage = observer.get_api_covered_status();
-                    info!("(iter {}) api coverage: {:?}", iteration + 1, api_coverage);
-                    let uncovered_apis_owned: Vec<String> = api_coverage
-                        .iter()
-                        .filter(|(_, covered)| !*covered)
-                        .map(|(api, _)| api.clone())
-                        .collect();
-                    let uncovered_apis: Vec<&String> = uncovered_apis_owned.iter().collect();
-                    info!("(iter {}) uncovered APIs: {:?}", iteration + 1, uncovered_apis);
-                    generate_drivers_from_uncovered_apis(
-                        uncovered_apis,
-                        &mut deopt,
-                        &instrumention_monitor,
-                        &executor,
-                        &mut observer,
-                        &mut llm_record_file,
-                    )
-                } else {
-                    warn!("no bottleneck functions found, skip driver generation");
-                    vec![]
-                }
-            };
-
-            storage.save_driver_vec(&new_drivers);
-            time_generate_new_drivers_secs = _t_stage.elapsed().as_secs();
-            stage_end(&format!("(iter {}) Generate new drivers", iteration + 1), _t_stage);
-            info!("save new driver statuses to {:?}", new_driver_vec_path);
-            new_drivers
+                warn!("no bottleneck functions found, skip driver generation");
+                vec![]
+            }
         };
+
+        storage.save_driver_vec(&new_drivers);
+        time_generate_new_drivers_secs = _t_stage.elapsed().as_secs();
+        stage_end(&format!("(iter {}) Generate new drivers", iteration + 1), _t_stage);
+        info!("save new driver statuses to {:?}", new_driver_vec_path);
+
 
         info!(
             "persist new drivers to {:?} for better presentation",
