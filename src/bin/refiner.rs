@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::vec;
+use std::sync::{Arc, Mutex};
 
 use async_openai::types::{
     ChatCompletionRequestMessage, CreateChatCompletionRequest, ResponseFormat,
@@ -35,6 +36,29 @@ use prompt_fuzz::{program, request};
 use regex::Regex;
 use serde::Deserialize;
 
+// Shared wrappers for safe cross-task access
+struct SharedMut<'a, T> {
+    ptr: *mut T,
+    lock: Arc<Mutex<()>>,
+    _marker: std::marker::PhantomData<&'a mut T>,
+}
+unsafe impl<'a, T> Send for SharedMut<'a, T> {}
+unsafe impl<'a, T> Sync for SharedMut<'a, T> {}
+impl<'a, T> SharedMut<'a, T> {
+    fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self { Self { ptr, lock, _marker: std::marker::PhantomData } }
+    fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { let _g = self.lock.lock().unwrap(); let r = unsafe { &mut *self.ptr }; f(r) }
+}
+
+struct SharedRef<'a, T> {
+    ptr: *const T,
+    _marker: std::marker::PhantomData<&'a T>,
+}
+unsafe impl<'a, T> Send for SharedRef<'a, T> {}
+unsafe impl<'a, T> Sync for SharedRef<'a, T> {}
+impl<'a, T> SharedRef<'a, T> {
+    fn new(ptr: *const T) -> Self { Self { ptr, _marker: std::marker::PhantomData } }
+    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R { let r = unsafe { &*self.ptr }; f(r) }
+}
 #[derive(Debug, Deserialize, Clone)]
 struct ApiPick {
     api_signature: String,
@@ -94,7 +118,6 @@ fn select_apis_from_uncovered(
             invalid = invalid_note,
         );
 
-        use std::sync::{Arc, Mutex};
         let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
         let rt_handle = rt.handle().clone();
 
@@ -420,18 +443,7 @@ fn generate_drivers_from_uncovered_apis(
         .replace("{APIs}", &full_api_list);
 
     // Concurrency: pure parallel per-pick tasks (attempts+compile+coverage within)
-    use std::sync::{Arc, Mutex};
     let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
-
-    // Shared wrappers (same pattern as bottlenecks)
-    struct SharedMut<'a, T> { ptr: *mut T, lock: Arc<Mutex<()>>, _marker: std::marker::PhantomData<&'a mut T> }
-    unsafe impl<'a, T> Send for SharedMut<'a, T> {}
-    unsafe impl<'a, T> Sync for SharedMut<'a, T> {}
-    impl<'a, T> SharedMut<'a, T> { fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self { Self { ptr, lock, _marker: std::marker::PhantomData } } fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { let _g = self.lock.lock().unwrap(); let r = unsafe { &mut *self.ptr }; f(r) } }
-    struct SharedRef<'a, T> { ptr: *const T, _marker: std::marker::PhantomData<&'a T> }
-    unsafe impl<'a, T> Send for SharedRef<'a, T> {}
-    unsafe impl<'a, T> Sync for SharedRef<'a, T> {}
-    impl<'a, T> SharedRef<'a, T> { fn new(ptr: *const T) -> Self { Self { ptr, _marker: std::marker::PhantomData } } fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R { let r = unsafe { &*self.ptr }; f(r) } }
 
     let deopt_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let observer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -1065,7 +1077,7 @@ fn main() -> Result<()> {
         deopt.get_library_build_dir().unwrap(),
     );
 
-    
+    // llm record file is already cloned and shared above; nothing else to import here
     let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
     let storage: MiscStorage = MiscStorage::new(misc_path.clone());
     let bottleneck_path: PathBuf = storage.bottleneck_path();
