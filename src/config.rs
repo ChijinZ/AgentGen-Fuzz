@@ -48,7 +48,7 @@ pub const EXECUTION_TIMEOUT: u64 = 180;
 
 pub const SANITIZATION_TIMEOUT: u64 = 1200;
 
-pub const MIN_FUZZ_TIME: u64 = 60;
+pub const MIN_FUZZ_TIME: u64 = 60 * 8;
 
 pub const MAX_FUZZ_TIME: u64 = 600;
 

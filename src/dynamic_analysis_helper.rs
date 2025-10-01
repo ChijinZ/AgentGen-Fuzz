@@ -1543,7 +1543,12 @@ impl MyInstrumentationMonitor {
                     .unwrap();
 
                 // execute fuzzer for duration timeout.
-                let res = executor.execute_fuzzer_until_timeout(
+                // let res = executor.execute_fuzzer_until_timeout(
+                //     &fuzzer_binary_path,
+                //     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
+                //     fuzz_time_out,
+                // );
+                let res = executor.execute_fuzzer(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                     fuzz_time_out,
