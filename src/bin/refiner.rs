@@ -94,66 +94,96 @@ fn select_apis_from_uncovered(
             invalid = invalid_note,
         );
 
-        let req = match request::openai::create_chat_request(
-            vec![
-                // ChatCompletionRequestMessage::System(selection_system.clone().into()),
-                ChatCompletionRequestMessage::User(selection_user.clone().into()),
-            ],
-            None,
-            Some(ResponseFormat::JsonObject),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                error!("failed to create selection request: {:?}", e);
-                break;
-            }
-        };
+        use std::sync::{Arc, Mutex};
+        let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
+        let rt_handle = rt.handle().clone();
 
-        let _ = writeln!(
-            llm_record_file,
-            "[{}]api selection request:\nsystem:\nuser:\n{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            // selection_system,
-            selection_user
-        );
+        // issue multiple parallel selection requests, then merge results
+        let par_n: usize = prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N;
+        let mut handles: Vec<tokio::task::JoinHandle<Option<String>>> = Vec::new();
+        for _ in 0..par_n {
+            let selection_user_cloned = selection_user.clone();
+            let llm_file_arc = Arc::clone(&llm_file_arc);
+            let h = rt_handle.spawn(async move {
+                let req = match request::openai::create_chat_request(
+                    vec![
+                        // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                        ChatCompletionRequestMessage::User(selection_user_cloned.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to create selection request: {:?}", e);
+                        return None;
+                    }
+                };
 
-        let selection_resp_str: String = match rt.block_on(request::openai::get_chat_response(req))
-        {
-            Ok(v) => v.choices[0].message.content.clone().unwrap_or_default(),
-            Err(e) => {
-                error!("failed to get selection response: {:?}", e);
-                String::new()
-            }
-        };
+                {
+                    let mut f = llm_file_arc.lock().unwrap();
+                    let _ = writeln!(
+                        &mut *f,
+                        "[{}]api selection request:\nsystem:\nuser:\n{}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        selection_user_cloned
+                    );
+                }
 
-        let _ = writeln!(
-            llm_record_file,
-            "[{}]api selection response:\n{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            selection_resp_str
-        );
+                let selection_resp_str = match request::openai::get_chat_response(req).await {
+                    Ok(v) => v.choices[0].message.content.clone().unwrap_or_default(),
+                    Err(e) => {
+                        error!("failed to get selection response: {:?}", e);
+                        String::new()
+                    }
+                };
 
-        // If not JSON, retry the entire batch
-        let parsed: ApiPickResp = match serde_json::from_str::<ApiPickResp>(&selection_resp_str) {
-            Ok(r) => r,
-            Err(_) => {
-                warn!("selection not JSON; retry whole selection batch");
-                continue;
-            }
-        };
+                {
+                    let mut f = llm_file_arc.lock().unwrap();
+                    let _ = writeln!(
+                        &mut *f,
+                        "[{}]api selection response:\n{}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        selection_resp_str
+                    );
+                }
 
-        // Validate membership; keep valid, count invalid, dedup
+                if selection_resp_str.is_empty() { return None; }
+                Some(selection_resp_str)
+            });
+            handles.push(h);
+        }
+
+        // Merge results from all tasks
         let mut seen: HashSet<String> = HashSet::new();
         let mut valid_new: Vec<ApiPick> = Vec::new();
         let mut invalid_names: Vec<String> = Vec::new();
-        for item in parsed.selected.into_iter() {
-            if !remaining.contains(&item.api_signature) {
-                invalid_names.push(item.api_signature.clone());
-                warn!("invalid api: {}", item.api_signature);
-                continue;
-            }
-            if seen.insert(item.api_signature.clone()) {
-                valid_new.push(item);
+        for h in handles {
+            if results.len() + valid_new.len() >= max_select { break; }
+            match rt.block_on(h) {
+                Ok(Some(selection_resp_str)) => {
+                    match serde_json::from_str::<ApiPickResp>(&selection_resp_str) {
+                        Ok(parsed) => {
+                            for item in parsed.selected.into_iter() {
+                                if !remaining.contains(&item.api_signature) {
+                                    invalid_names.push(item.api_signature.clone());
+                                    warn!("invalid api: {}", item.api_signature);
+                                    continue;
+                                }
+                                if seen.insert(item.api_signature.clone()) {
+                                    valid_new.push(item);
+                                }
+                                if results.len() + valid_new.len() >= max_select { break; }
+                            }
+                        },
+                        Err(_) => {
+                            warn!("selection not JSON; retry whole selection batch");
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => { /* skip */ }
+                Err(e) => { error!("join error: {:?}", e); }
             }
         }
 
