@@ -18,6 +18,9 @@ pub static OPENAI_CONTEXT_LIMIT: OnceCell<Option<u32>> = OnceCell::new();
 
 pub static OPENAI_PROXY_BASE: OnceCell<Option<String>> = OnceCell::new();
 
+// Optional model override for API generation only
+pub static MODEL_FOR_API_GEN: OnceCell<Option<String>> = OnceCell::new();
+
 // Incoder configure options
 
 pub const INCODER_PATH: &str = "src/extern/incoder.py";
@@ -25,6 +28,14 @@ pub const INCODER_PATH: &str = "src/extern/incoder.py";
 pub const INCODER_MODEL: i32 = 0;
 
 // General model configure options.
+pub const NEW_DRIVERS_DIR_NAME: &str = "new_drivers";
+
+pub const NEW_DRIVERS_VEC: &str = "new_drivers_vec";
+
+pub const BOTTLENECK_FUNCTIONS: &str = "bottleneck_functions";
+
+pub const REFINE_MAX_ITERS: usize = 3; // first time : api-coverage, afterall : bottleneck-fun
+
 pub const MUTATE_LINE: usize = 3;
 
 pub const MAX_TOKENS: u16 = 2048_u16;
@@ -136,6 +147,10 @@ pub fn get_openai_proxy() -> &'static Option<String> {
     OPENAI_PROXY_BASE.get().unwrap()
 }
 
+pub fn get_model_for_api_gen() -> &'static Option<String> {
+    MODEL_FOR_API_GEN.get().unwrap()
+}
+
 pub fn init_openai_env() {
     let model =
         std::env::var("OPENAI_MODEL_NAME").unwrap_or_else(|_| panic!("OPENAI_MODEL not set"));
@@ -161,6 +176,10 @@ pub fn init_openai_env() {
     OPENAI_OUTPUT_PRICE.set(output_price).unwrap();
     OPENAI_CONTEXT_LIMIT.set(context_limit).unwrap();
     OPENAI_PROXY_BASE.set(proxy_base).unwrap();
+    // MODEL_FOR_API_GEN is optional
+    MODEL_FOR_API_GEN
+        .set(std::env::var("MODEL_FOR_API_GEN").ok())
+        .unwrap();
 }
 
 pub fn get_config() -> RwLockReadGuard<'static, Config> {

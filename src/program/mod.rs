@@ -292,4 +292,28 @@ impl Program {
     pub fn increase_visited(&mut self) {
         self.quality.visited += 1
     }
+
+    pub fn fingerprint(&self) -> u64 {
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+
+        let mut buf = String::new();
+        for inc in &self.other_includes {
+            buf.push_str(inc);
+            buf.push('\n');
+        }
+        for g in &self.combination {
+            buf.push_str(g.get_func_name());
+            buf.push('|');
+        }
+        buf.push('\n');
+        buf.push_str(&self.statements);
+        fnv1a64(buf.as_bytes())
+    }
 }

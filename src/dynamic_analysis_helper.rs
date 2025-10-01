@@ -373,14 +373,14 @@ pub fn save_bottleneck_functions(
     bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
     misc_dir_path: &PathBuf,
 ) {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, bottleneck_functions).unwrap();
 }
 
 pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<BottleneckFunction> {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let bottleneck_functions: MinBinaryHeap<BottleneckFunction> =
@@ -389,14 +389,14 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<Bottl
 }
 
 pub fn save_driver_vec(driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, driver_vec).unwrap();
 }
 
 pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
@@ -404,12 +404,12 @@ pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
 }
 
 pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     return file_path;
 }
 
 pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     return file_path;
 }
 
@@ -1330,6 +1330,10 @@ pub struct MyInstrumentationMonitor {
     pub project_name: String,
     pub misc_dir: PathBuf,
     pub shm_tmp_dir: PathBuf,
+    /// Track which drivers we've already processed (by content fingerprint).
+    /// Old `monitor.json` files load fine due to serde default.
+    #[serde(default)]
+    pub known_driver_fingerprints: HashSet<u64>,
     /// global static information. Initially, it is from the default driver's
     /// binary. Then, it will be updated by other drivers' binaries.
     // #[serde(
@@ -1396,6 +1400,7 @@ impl MyInstrumentationMonitor {
             project_name,
             misc_dir,
             shm_tmp_dir,
+            known_driver_fingerprints: HashSet::new(),
             static_info,
             dynamic_info,
         }
@@ -2373,10 +2378,11 @@ impl StaticInfoFromInstrumentation {
                     && new_func.end_line == old_func.end_line
                 {
                     // check the jumps inside the functions are the same
+                    let empty_vec: Vec<usize> = Vec::new();
                     let old_jump_ids: &Vec<usize> =
-                        old_func_to_jumps_map.get(&old_func_id).unwrap();
+                        old_func_to_jumps_map.get(&old_func_id).unwrap_or(&empty_vec);
                     let new_jump_ids: &Vec<usize> =
-                        new_func_to_jumps_map.get(&new_func_id).unwrap();
+                        new_func_to_jumps_map.get(&new_func_id).unwrap_or(&empty_vec);
                     if old_jump_ids.len() != new_jump_ids.len() {
                         error!(
                             "although the functions are the same, the jumps inside are different\n
