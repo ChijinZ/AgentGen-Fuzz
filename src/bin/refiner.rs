@@ -13,11 +13,7 @@ use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
-    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver,
-    BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor,
-    OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
-    MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
-    USEFUL_BOTTLENECK_THRESHOLD,
+    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver, BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD
 };
 use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::{dump_func_gadgets_tostr, FuncGadget};
@@ -318,7 +314,8 @@ fn generate_drivers_from_uncovered_apis(
 
     let project_name = get_library_name();
     let full_api_list: String = dump_func_gadgets_tostr();
-    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(std::cmp::max(1, std::cmp::min(MAX_LLM_REQUEST_PAR_N, num_cpus::get())))
         .enable_all()
         .build()
         .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
@@ -349,72 +346,127 @@ fn generate_drivers_from_uncovered_apis(
         .replace("{project}", &project_name)
         .replace("{APIs}", &full_api_list);
 
-    let mut selected_items = selected_items;
-    for pick in selected_items.drain(..) {
-        let mut last_err_msg: Option<String> = None;
-        let mut last_err_program: Option<String> = None;
-        let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
-        let mut attempts: usize = 0;
-        while attempts < per_api_max_retry {
-            attempts += 1;
-            let mut user_prompt = format!(
-                "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
-                project = project_name,
-                api = pick.api_signature,
-                reason = pick.reason,
-            );
-            if let (Some(err_msg), Some(err_prog)) = (&last_err_msg, &last_err_program) {
-                let adjust = config::ADJUST_ERROR_GENERATION_TEMPLATE
-                    .replace("{bottleneck_function_signature}", &pick.api_signature)
-                    .replace("{error_message}", err_msg)
-                    .replace("{error_program}", err_prog);
-                user_prompt = format!("{}\n{}", user_prompt, adjust);
-            }
-            let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
-                vec![
-                    ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
-                    ChatCompletionRequestMessage::User(user_prompt.clone().into()),
-                ],
-                None,
-                Some(ResponseFormat::JsonObject),
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("failed to create per-api request: {:?}", e);
-                    break;
+    use std::sync::{Arc, Mutex};
+    let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
+    let mut pending: Vec<(usize, ApiPick, Option<String>, Option<String>)> = selected_items
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (i, p, None, None))
+        .collect();
+
+    let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
+    let mut attempt: usize = 0;
+    while attempt < per_api_max_retry && !pending.is_empty() {
+        attempt += 1;
+
+        // Launch OpenAI requests in parallel with a semaphore
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_LLM_REQUEST_PAR_N));
+        let mut handles: Vec<tokio::task::JoinHandle<(usize, Option<DriverFromLLM>, Option<String>, Option<String>)>> = Vec::new();
+
+        for (idx, pick, last_err_msg, last_err_program) in pending.iter().cloned() {
+            let per_api_system_prompt = per_api_system_prompt.clone();
+            let project_name = project_name.clone();
+            let llm_file_arc = Arc::clone(&llm_file_arc);
+            let permit = Arc::clone(&semaphore);
+            let rt_handle = rt.handle().clone();
+
+            let h = rt_handle.spawn(async move {
+                let _p = permit.acquire_owned().await.unwrap();
+                let mut user_prompt = format!(
+                    "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
+                    project = project_name,
+                    api = pick.api_signature,
+                    reason = pick.reason,
+                );
+                if let (Some(err_msg), Some(err_prog)) = (&last_err_msg, &last_err_program) {
+                    let adjust = config::ADJUST_ERROR_GENERATION_TEMPLATE
+                        .replace("{bottleneck_function_signature}", &pick.api_signature)
+                        .replace("{error_message}", err_msg)
+                        .replace("{error_program}", err_prog);
+                    user_prompt = format!("{}\n{}", user_prompt, adjust);
                 }
-            };
-            let _ = writeln!(
-                llm_record_file,
-                "[{}]per-api driver request for {}:\nsystem:\n{}\nuser:\n{}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                pick.api_signature,
-                per_api_system_prompt,
-                user_prompt
-            );
-            let resp = match rt.block_on(request::openai::get_chat_response(req)) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("failed to get per-api response: {:?}", e);
-                    break;
-                }
-            };
-            let response: String = resp.choices[0].message.content.clone().unwrap_or_default();
-            let _ = writeln!(
-                llm_record_file,
-                "[{}]per-api driver response for {}:\n{}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                pick.api_signature,
-                response
-            );
-            let driver_from_llm: DriverFromLLM =
-                match serde_json::from_str::<DriverFromLLM>(&response) {
+
+                let req = request::openai::create_chat_request(
+                    vec![
+                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                );
+                let req = match req {
                     Ok(v) => v,
                     Err(e) => {
-                        warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response);
-                        continue;
+                        error!("failed to create per-api request: {:?}", e);
+                        return (idx, None, last_err_msg, last_err_program);
                     }
                 };
+                {
+                    let mut file = llm_file_arc.lock().unwrap();
+                    let _ = writeln!(
+                        &mut *file,
+                        "[{}]per-api driver request for {}:\nsystem:\n{}\nuser:\n{}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        pick.api_signature,
+                        per_api_system_prompt,
+                        user_prompt
+                    );
+                }
+
+                let resp = request::openai::get_chat_response(req).await;
+                let resp = match resp {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to get per-api response: {:?}", e);
+                        return (idx, None, last_err_msg, last_err_program);
+                    }
+                };
+                let response: String = resp.choices[0].message.content.clone().unwrap_or_default();
+                {
+                    let mut file = llm_file_arc.lock().unwrap();
+                    let _ = writeln!(
+                        &mut *file,
+                        "[{}]per-api driver response for {}:\n{}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        pick.api_signature,
+                        response
+                    );
+                }
+                let parsed = serde_json::from_str::<DriverFromLLM>(&response);
+                match parsed {
+                    Ok(v) => (idx, Some(v), last_err_msg, last_err_program),
+                    Err(e) => {
+                        warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response);
+                        (idx, None, last_err_msg, last_err_program)
+                    }
+                }
+            });
+            handles.push(h);
+        }
+
+        let mut results: Vec<(usize, Option<DriverFromLLM>, Option<String>, Option<String>)> = Vec::new();
+        for h in handles {
+            match rt.block_on(h) {
+                Ok(v) => results.push(v),
+                Err(e) => {
+                    error!("task join error: {:?}", e);
+                }
+            }
+        }
+
+        // Process results sequentially; update pending
+        let mut succeeded_indices: Vec<usize> = Vec::new();
+        for (idx, maybe_driver, last_err_msg, last_err_program) in results.into_iter() {
+            // find the pending entry by idx
+            let pos = pending.iter().position(|(i, _, _, _)| *i == idx).unwrap();
+            let (orig_idx, pick, _, _) = pending[pos].clone();
+            pending[pos].2 = last_err_msg.clone();
+            pending[pos].3 = last_err_program.clone();
+
+            let driver_from_llm = match maybe_driver {
+                Some(v) => v,
+                None => continue,
+            };
             let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
             let mut program: Program = Program::new(&raw_code);
             program.id = deopt.inc_seed_id();
@@ -429,16 +481,15 @@ fn generate_drivers_from_uncovered_apis(
                     ProgramError::Execute(s) => s,
                     ProgramError::Coverage(s) => s,
                 };
-                last_err_program = Some(raw_code);
-                last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                pending[pos].2 = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                pending[pos].3 = Some(raw_code);
                 continue;
             }
             let has_new_cov: bool =
                 update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
             if !has_new_cov {
-                last_err_program = Some(raw_code);
-                last_err_msg =
-                    Some("Driver compiled and ran but did not bring new coverage".to_string());
+                pending[pos].2 = Some("Driver compiled and ran but did not bring new coverage".to_string());
+                pending[pos].3 = Some(raw_code);
                 continue;
             }
 
@@ -447,13 +498,13 @@ fn generate_drivers_from_uncovered_apis(
             let mut chosen_func_index: Option<usize> = None;
             let mut chosen_func =
                 prompt_fuzz::dynamic_analysis_helper::InstrumentedFunction::default();
-            if let Some((idx, func)) = static_info
+            if let Some((idx2, func)) = static_info
                 .funcs
                 .iter()
                 .enumerate()
                 .find(|(_, f)| f.signature == pick.api_signature)
             {
-                chosen_func_index = Some(idx);
+                chosen_func_index = Some(idx2);
                 chosen_func = func.clone();
             }
             drop(static_info);
@@ -477,12 +528,22 @@ fn generate_drivers_from_uncovered_apis(
                 thought: driver_from_llm.thought,
             });
 
-            // Success for this API; move to next
             info!(
                 "generated driver for {} with new coverage",
                 pick.api_signature
             );
-            break;
+            succeeded_indices.push(orig_idx);
+        }
+
+        // Remove succeeded picks from pending
+        if !succeeded_indices.is_empty() {
+            let mut keep: Vec<(usize, ApiPick, Option<String>, Option<String>)> = Vec::new();
+            for item in pending.drain(..) {
+                if !succeeded_indices.contains(&item.0) {
+                    keep.push(item);
+                }
+            }
+            pending = keep;
         }
     }
 

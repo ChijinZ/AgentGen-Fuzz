@@ -49,6 +49,10 @@ pub const MAX_REFINE_ITERATION: u64 = 10;
 pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
 
+
+// Global concurrency limit for parallel LLM requests
+pub const MAX_LLM_REQUEST_PAR_N: usize = 30;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
