@@ -226,105 +226,148 @@ fn generate_drivers_from_bottlenecks(
     observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Vec<BottleneckAndDriver> {
-    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
-    while !bottleneck_prior_queue.is_empty() {
-        let bottleneck: BottleneckFunction = bottleneck_prior_queue.pop_min().unwrap();
-        info!(
-            "refining bottleneck function: {}",
-            bottleneck.function.signature
-        );
-        let static_info = instrumention_monitor.static_info.lock().unwrap();
+    use std::sync::{Arc, Mutex};
 
-        let mut last_err_msg: Option<String> = None;
-        let mut last_err_program: Option<String> = None;
-        let mut last_thought: Option<String> = None;
-        let mut refine_iteration = 0;
-        let start_time = std::time::Instant::now();
-        while refine_iteration < MAX_REFINE_ITERATION {
-            refine_iteration += 1;
-            let driver_from_llm_result = generate_driver_for_bottleneck(
-                &bottleneck,
-                &static_info,
-                &instrumention_monitor,
-                llm_record_file,
-                &last_err_msg,
-                &last_err_program,
-                &last_thought,
-            );
-            let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(
-                        "driver generation failed for func {}: {}",
-                        bottleneck.function.signature, e
-                    );
-                    continue;
-                }
-            };
-            // record last thought for next iteration regardless of success
-            last_thought = Some(driver_from_llm.thought.clone());
-            info!(
-                "generated driver for bottleneck function: {} successfully",
-                bottleneck.function.signature
-            );
-            let mut program: Program = Program::new(&driver_from_llm.driver);
-            program.id = deopt.inc_seed_id();
-            let check_res: std::result::Result<(), ProgramError> =
-                check_and_save_for_program(&program, deopt, executor);
-            if check_res.is_ok() {
-                info!(
-                    "checked and saved driver for bottleneck function: {} successfully",
-                    bottleneck.function.signature
-                );
-                new_drivers.push(BottleneckAndDriver {
-                    bottleneck_function: bottleneck.clone(),
-                    driver_id: program.id,
-                    thought: driver_from_llm.thought,
-                });
-                let has_new_cov: bool =
-                    update_observer_and_queue_and_its_quality(&mut program, deopt, observer);
-                if has_new_cov {
-                    info!(
-                        "driver {} compiled and fuzzed and brought new coverage; break",
-                        program.id
-                    );
-                    break;
-                } else {
-                    info!(
-                        "driver {} compiled and fuzzed but brought no new coverage; continue refining",
-                        program.id
-                    );
-                    // Provide feedback to next LLM iteration
-                    last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
-                    last_err_program = Some(driver_from_llm.driver);
-                    continue;
-                }
-            } else {
-                let program_error: ProgramError = check_res.err().unwrap();
-                error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", 
-                bottleneck.function.signature, program_error);
-                let err_msg_str_all: String = match program_error {
-                    ProgramError::Syntax(err) => err,
-                    ProgramError::Link(err) => err,
-                    ProgramError::Hang(err) => err,
-                    ProgramError::Fuzzer(err) => err,
-                    ProgramError::Execute(err) => err,
-                    ProgramError::Coverage(err) => err,
-                };
-                let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
-                let err_program_path: PathBuf = deopt.get_work_seed_by_id(program.id).unwrap();
-                let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
-                last_err_program = Some(err_program);
-                last_err_msg = Some(err_msg_str);
-            }
-        }
-
-        info!(
-            "refine iteration: {}, elapsed time: {:?}",
-            refine_iteration,
-            start_time.elapsed()
-        );
+    struct SharedMut<'a, T> {
+        ptr: *mut T,
+        lock: Arc<Mutex<()>>,
+        _marker: std::marker::PhantomData<&'a mut T>,
     }
+    unsafe impl<'a, T> Send for SharedMut<'a, T> {}
+    unsafe impl<'a, T> Sync for SharedMut<'a, T> {}
+    impl<'a, T> SharedMut<'a, T> {
+        fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self {
+            Self { ptr, lock, _marker: std::marker::PhantomData }
+        }
+        fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+            let _g = self.lock.lock().unwrap();
+            let r = unsafe { &mut *self.ptr };
+            f(r)
+        }
+    }
+
+    struct SharedRef<'a, T> {
+        ptr: *const T,
+        _marker: std::marker::PhantomData<&'a T>,
+    }
+    unsafe impl<'a, T> Send for SharedRef<'a, T> {}
+    unsafe impl<'a, T> Sync for SharedRef<'a, T> {}
+    impl<'a, T> SharedRef<'a, T> {
+        fn new(ptr: *const T) -> Self { Self { ptr, _marker: std::marker::PhantomData } }
+        fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+            let r = unsafe { &*self.ptr };
+            f(r)
+        }
+    }
+
+    let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
+    while let Some(b) = bottleneck_prior_queue.pop_min() { bottlenecks.push(b); }
+    if bottlenecks.is_empty() { return vec![]; }
+
+    let static_info_cloned = {
+        let guard = instrumention_monitor.static_info.lock().unwrap();
+        guard.clone()
+    };
+
+    let deopt_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let observer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let shared_deopt: SharedMut<'_, Deopt> = SharedMut::new(deopt as *mut Deopt, Arc::clone(&deopt_lock));
+    let shared_observer: SharedMut<'_, Observer> = SharedMut::new(observer as *mut Observer, Arc::clone(&observer_lock));
+    let shared_exec: SharedRef<'_, Executor> = SharedRef::new(executor as *const Executor);
+    let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> = SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
+
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(std::cmp::max(1, std::cmp::min(prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N, num_cpus::get())))
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N));
+    let mut join_set: tokio::task::JoinSet<Option<BottleneckAndDriver>> = tokio::task::JoinSet::new();
+
+    for bottleneck in bottlenecks.into_iter() {
+        let permit = semaphore.clone();
+        let mut cloned_file = llm_record_file.try_clone().unwrap();
+        let static_info = static_info_cloned.clone();
+        let shared_deopt = SharedMut { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
+        let shared_observer = SharedMut { ptr: shared_observer.ptr, lock: Arc::clone(&shared_observer.lock), _marker: std::marker::PhantomData };
+        let shared_exec = SharedRef { ptr: shared_exec.ptr, _marker: std::marker::PhantomData };
+        let shared_monitor = SharedRef { ptr: shared_monitor.ptr, _marker: std::marker::PhantomData };
+
+        join_set.spawn(async move {
+            let _p = permit.acquire_owned().await.unwrap();
+            let mut last_err_msg: Option<String> = None;
+            let mut last_err_program: Option<String> = None;
+            let mut last_thought: Option<String> = None;
+            let mut refine_iteration: u64 = 0;
+            let start_time = std::time::Instant::now();
+
+            while refine_iteration < MAX_REFINE_ITERATION {
+                refine_iteration += 1;
+                let driver_from_llm_result = shared_monitor.with(|m|
+                    generate_driver_for_bottleneck(
+                        &bottleneck,
+                        &static_info,
+                        m,
+                        &mut cloned_file,
+                        &last_err_msg,
+                        &last_err_program,
+                        &last_thought,
+                    )
+                );
+                let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
+                    Ok(v) => v,
+                    Err(e) => { warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e); continue; }
+                };
+                last_thought = Some(driver_from_llm.thought.clone());
+                info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                let mut program: Program = Program::new(&driver_from_llm.driver);
+                program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
+                let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
+                if check_res.is_ok() {
+                    info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                    let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
+                    if has_new_cov {
+                        info!("driver {} compiled and fuzzed and brought new coverage; break", program.id);
+                        return Some(BottleneckAndDriver { bottleneck_function: bottleneck.clone(), driver_id: program.id, thought: driver_from_llm.thought });
+                    } else {
+                        info!("driver {} compiled and fuzzed but brought no new coverage; continue refining", program.id);
+                        last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
+                        last_err_program = Some(driver_from_llm.driver);
+                        continue;
+                    }
+                } else {
+                    let program_error: ProgramError = check_res.err().unwrap();
+                    error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
+                    let err_msg_str_all: String = match program_error {
+                        ProgramError::Syntax(err) => err,
+                        ProgramError::Link(err) => err,
+                        ProgramError::Hang(err) => err,
+                        ProgramError::Fuzzer(err) => err,
+                        ProgramError::Execute(err) => err,
+                        ProgramError::Coverage(err) => err,
+                    };
+                    let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
+                    let err_program_path: PathBuf = shared_deopt.with_mut(|d| d.get_work_seed_by_id(program.id).unwrap());
+                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+                    last_err_program = Some(err_program);
+                    last_err_msg = Some(err_msg_str);
+                }
+            }
+
+            info!("refine iteration: {}, elapsed time: {:?}", refine_iteration, start_time.elapsed());
+            None
+        });
+    }
+
+    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
+    while let Some(res) = rt.block_on(join_set.join_next()) {
+        match res {
+            Ok(Some(b)) => new_drivers.push(b),
+            _ => {}
+        }
+    }
+
     new_drivers
 }
 
