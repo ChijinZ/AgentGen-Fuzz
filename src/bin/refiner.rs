@@ -249,39 +249,6 @@ fn generate_drivers_from_bottlenecks(
     observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Vec<BottleneckAndDriver> {
-    use std::sync::{Arc, Mutex};
-
-    struct SharedMut<'a, T> {
-        ptr: *mut T,
-        lock: Arc<Mutex<()>>,
-        _marker: std::marker::PhantomData<&'a mut T>,
-    }
-    unsafe impl<'a, T> Send for SharedMut<'a, T> {}
-    unsafe impl<'a, T> Sync for SharedMut<'a, T> {}
-    impl<'a, T> SharedMut<'a, T> {
-        fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self {
-            Self { ptr, lock, _marker: std::marker::PhantomData }
-        }
-        fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-            let _g = self.lock.lock().unwrap();
-            let r = unsafe { &mut *self.ptr };
-            f(r)
-        }
-    }
-
-    struct SharedRef<'a, T> {
-        ptr: *const T,
-        _marker: std::marker::PhantomData<&'a T>,
-    }
-    unsafe impl<'a, T> Send for SharedRef<'a, T> {}
-    unsafe impl<'a, T> Sync for SharedRef<'a, T> {}
-    impl<'a, T> SharedRef<'a, T> {
-        fn new(ptr: *const T) -> Self { Self { ptr, _marker: std::marker::PhantomData } }
-        fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-            let r = unsafe { &*self.ptr };
-            f(r)
-        }
-    }
 
     let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
     while let Some(b) = bottleneck_prior_queue.pop_min() { bottlenecks.push(b); }
