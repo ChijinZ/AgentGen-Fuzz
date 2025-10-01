@@ -98,18 +98,36 @@ fn select_apis_from_uncovered(
             invalid = invalid_note,
         );
 
-        let req = match request::openai::create_chat_request(
-            vec![
-                // ChatCompletionRequestMessage::System(selection_system.clone().into()),
-                ChatCompletionRequestMessage::User(selection_user.clone().into()),
-            ],
-            None,
-            Some(ResponseFormat::JsonObject),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                error!("failed to create selection request: {:?}", e);
-                break;
+        let req = if let Some(model) = config::get_model_for_api_gen() {
+            match request::openai::create_chat_request_with_model(
+                vec![
+                    // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                    ChatCompletionRequestMessage::User(selection_user.clone().into()),
+                ],
+                None,
+                Some(ResponseFormat::JsonObject),
+                model,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to create selection request: {:?}", e);
+                    break;
+                }
+            }
+        } else {
+            match request::openai::create_chat_request(
+                vec![
+                    // ChatCompletionRequestMessage::System(selection_system.clone().into()),
+                    ChatCompletionRequestMessage::User(selection_user.clone().into()),
+                ],
+                None,
+                Some(ResponseFormat::JsonObject),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("failed to create selection request: {:?}", e);
+                    break;
+                }
             }
         };
 
@@ -370,18 +388,36 @@ fn generate_drivers_from_uncovered_apis(
                     .replace("{error_program}", err_prog);
                 user_prompt = format!("{}\n{}", user_prompt, adjust);
             }
-            let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
-                vec![
-                    ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
-                    ChatCompletionRequestMessage::User(user_prompt.clone().into()),
-                ],
-                None,
-                Some(ResponseFormat::JsonObject),
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("failed to create per-api request: {:?}", e);
-                    break;
+            let req: CreateChatCompletionRequest = if let Some(model) = config::get_model_for_api_gen() {
+                match request::openai::create_chat_request_with_model(
+                    vec![
+                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                    model,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to create per-api request: {:?}", e);
+                        break;
+                    }
+                }
+            } else {
+                match request::openai::create_chat_request(
+                    vec![
+                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                    ],
+                    None,
+                    Some(ResponseFormat::JsonObject),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("failed to create per-api request: {:?}", e);
+                        break;
+                    }
                 }
             };
             let _ = writeln!(
@@ -498,32 +534,34 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
         .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
 
     let mut programs: Vec<Program> = Vec::new();
-    for entry in std::fs::read_dir(dir_path)? {
-        let entry: std::fs::DirEntry = entry?;
-        let path: PathBuf = entry.path();
-        if path.is_file() {
-            let content: String = std::fs::read_to_string(&path).unwrap();
-            let ext: Option<&std::ffi::OsStr> = path.extension();
+
+    // Helper to scan one directory
+    let mut scan_dir = |path: &Path| -> Result<()> {
+        if !path.exists() { return Ok(()); }
+        for entry in std::fs::read_dir(path)? {
+            let entry: std::fs::DirEntry = entry?;
+            let p: PathBuf = entry.path();
+            if !p.is_file() { continue; }
+            let content: String = std::fs::read_to_string(&p).unwrap();
+            let ext: Option<&std::ffi::OsStr> = p.extension();
 
             if content.contains("//<Prompt>")
                 && content.contains("/*<Combination>:")
                 && content.contains("<Quality>")
             {
-                // it is a promptfuzz generated program
-                match Program::load_from_path(&path) {
+                match Program::load_from_path(&p) {
                     Ok(mut program) => {
-                        info!("load program from {:?} with promptfuzz builtin", path);
+                        info!("load program from {:?} with promptfuzz builtin", p);
                         program.set_ext(ext);
                         programs.push(program);
                     }
                     Err(e) => {
-                        error!("load program from {:?} failed: {:?}", path, e);
+                        error!("load program from {:?} failed: {:?}", p, e);
                     }
                 }
             } else {
-                // it is a manually generated program
-                // we need to use LLM to extract its funcgadgets combination
-                let driver_content: String = std::fs::read_to_string(&path).unwrap();
+                // Manually generated program: infer gadgets via LLM
+                let driver_content: String = std::fs::read_to_string(&p).unwrap();
                 let re = Regex::new(r"(LLVMFuzzerTestOneInput)_\d+").unwrap();
                 let driver_content = re.replace_all(&driver_content, "$1");
 
@@ -547,7 +585,6 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .unwrap();
 
                 assert_eq!(llm_result.choices.len(), 1);
-                // It will answer with a list of exact signatures, one per line
                 let content: String = llm_result.choices[0]
                     .message
                     .content
@@ -565,7 +602,6 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
 
                 info!("LLM returned signatures (raw): {:?}", returned_signatures);
 
-                // Build a lookup from signature to gadget
                 use std::collections::HashMap;
                 let sig_to_gadget: HashMap<String, &FuncGadget> = func_gadgets
                     .iter()
@@ -581,22 +617,29 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .collect();
                 program.set_ext(ext);
                 info!(
-                    "LLM extracted signatures count: {:?},
-                    verified func_gadgets length: {:?}",
+                    "LLM extracted signatures count: {:?}, verified func_gadgets length: {:?}",
                     returned_signatures.len(),
                     program.combination.len()
                 );
-                // info!("program combination: {:?}", program.combination);
-                info!("load program from {:?} with LLM", path);
+                info!("load program from {:?} with LLM", p);
                 programs.push(program);
             }
         }
-    }
+        Ok(())
+    };
+
+    // 1) Original dir
+    scan_dir(dir_path)?;
+
+    // 2) misc/new_drivers dir
+    // 2) misc/new_drivers dir
+    let misc_new = deopt.get_library_misc_dir()?.join(config::NEW_DRIVERS_DIR_NAME);
+    info!("also scanning new drivers dir: {:?}", misc_new);
+    scan_dir(&misc_new)?;
 
     for (_index, program) in programs.iter_mut().enumerate() {
         program.set_quality(Quality::default());
         program.id = deopt.inc_seed_id();
-        // program.id = _index;
     }
 
     Ok(programs)
@@ -612,7 +655,7 @@ fn init_some_configurations() {
 
 fn persist_new_drivers(new_drivers: &Vec<BottleneckAndDriver>, deopt: &Deopt, misc_path: &PathBuf) {
     // persist each driver file under misc/new_drivers
-    let new_drivers_dir: PathBuf = misc_path.join("new_drivers");
+    let new_drivers_dir: PathBuf = misc_path.join(config::NEW_DRIVERS_DIR_NAME);
     std::fs::create_dir_all(&new_drivers_dir).unwrap();
     for bottleneck_and_driver in new_drivers.iter() {
         let succ_path = deopt
@@ -917,12 +960,12 @@ fn main() -> Result<()> {
     let mut time_initial_dynamic_collection_secs: u64 = 0;
     let mut time_find_bottleneck_secs: u64 = 0;
     let mut time_generate_new_drivers_secs: u64 = 0;
-    let time_run_new_drivers_secs: u64;
+    let mut time_run_new_drivers_secs: u64 = 0;
 
     // record coverage counts
-    let covered_branches_before_refine: u64;
-    let covered_branches_after_refine: u64;
-    let total_branches: u64;
+    let mut covered_branches_before_refine: u64 = 0;
+    let mut covered_branches_after_refine: u64 = 0;
+    let mut total_branches: u64 = 0;
 
     // test OpenAI connection
     test_openai_connection()?;
@@ -958,115 +1001,170 @@ fn main() -> Result<()> {
         deopt.get_library_build_dir().unwrap(),
     );
 
-    if !instrumention_monitor.get_monitor_file_path().exists() {
-        let _t_stage = stage_begin("Initial driver extraction");
-        let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
-        time_initial_driver_read_secs = _t_stage.elapsed().as_secs();
-        info!("extracted {} drivers from {:?}", drivers.len(), dir_path);
-
-        // compile and run each driver to make sure they are correct, and collect their coverage
-        let mut usable_drivers: Vec<Program> =
-            check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
-        stage_end("Initial driver extraction", _t_stage);
-        let _t_stage = stage_begin("dynamic collection");
-        info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
-        // run each driver for a while to collect their corpus,
-        // and then use the corpus to collect dynamic information.
-        // In this way, for each driver, we can collect the dynamic information
-        let _timer_start = std::time::Instant::now();
-        instrumention_monitor.run_drivers_and_collect_dynamic_info(
-            &usable_drivers,
-            &executor,
-            &deopt,
-            NORMAL_FUZZ_TIME_OUT,
-        );
-        time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
-        stage_end("dynamic collection", _t_stage);
-
-        // update the observer with the new coverage
-        for driver in usable_drivers.iter_mut() {
-            update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
-        }
-
-        save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
-    } else {
-        load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
-    }
-
+    
     let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
     let storage: MiscStorage = MiscStorage::new(misc_path.clone());
     let bottleneck_path: PathBuf = storage.bottleneck_path();
     let mut llm_record_file: File = storage.open_llm_record_append()?;
 
-    // find the uncovered *bottleneck functions* that can largely increase
-    // coverage while likely covered by existing APIs
-    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
-    {
-        let _t_stage = stage_begin("Bottleneck load");
-        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
-            storage.load_bottleneck_functions();
-        info!("load bottleneck functions from {:?}", bottleneck_path);
-        stage_end("Bottleneck load", _t_stage);
-        bottleneck_prior_queue
-    } else {
-        let _t_stage = stage_begin("Bottleneck discovery");
-        let bottleneck_prior_queue = find_bottleneck_functions(
-            &introspector,
-            &instrumention_monitor,
-            BRANCH_DISTANCE_THRESHOLD,
-            USEFUL_BOTTLENECK_THRESHOLD,
-            &mut llm_record_file,
-        );
-        storage.save_bottleneck_functions(&bottleneck_prior_queue);
-        time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
-        stage_end("Bottleneck discovery", _t_stage);
-        info!("save bottleneck functions to {:?}", bottleneck_path);
-        bottleneck_prior_queue
-    };
+    for iteration in 0..config::REFINE_MAX_ITERS {
+        if !instrumention_monitor.get_monitor_file_path().exists() {
+            // TODO : check that even if the monitor file exists, is there exist new drivers different from previous run.
+            let _t_stage = stage_begin("Initial driver extraction");
+            let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
+            time_initial_driver_read_secs = _t_stage.elapsed().as_secs();
+            info!(
+                "extracted {} drivers from base {:?} and {:?}",
+                drivers.len(),
+                dir_path,
+                deopt.get_library_misc_dir().unwrap().join(config::NEW_DRIVERS_DIR_NAME)
+            );
 
-    let current_cov = observer.dump_global_states();
-    info!("coverage before refine: {:?}", current_cov);
-    {
-        let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
-        covered_branches_before_refine = covered as u64;
-    }
-
-    // assert!(
-    //     !bottleneck_prior_queue.is_empty(),
-    //     "no bottleneck functions found"
-    // );
-
-    let new_driver_vec_path: PathBuf = storage.driver_vec_path();
-
-    let new_drivers: Vec<BottleneckAndDriver> = if new_driver_vec_path.exists() {
-        let _t_stage = stage_begin("Load new drivers");
-        let new_drivers: Vec<BottleneckAndDriver> = storage.load_driver_vec();
-        info!("load new drivers from {:?}", new_driver_vec_path);
-        stage_end("Load new drivers", _t_stage);
-        new_drivers
-    } else {
-        let _t_stage = stage_begin("Generate new drivers");
-        let new_drivers: Vec<BottleneckAndDriver> = if !bottleneck_prior_queue.is_empty() {
-            info!("discovered {} bottleneck functions, generate new drivers from bottleneck functions", bottleneck_prior_queue.len());
-            generate_drivers_from_bottlenecks(
-                &mut bottleneck_prior_queue,
-                &mut deopt,
-                &instrumention_monitor,
+            // compile and run each driver to make sure they are correct, and collect their coverage
+            let mut usable_drivers: Vec<Program> =
+                check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
+            stage_end(&format!("(iter {}) Initial driver extraction", iteration + 1), _t_stage);
+            let _t_stage = stage_begin("dynamic collection");
+            info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
+            // run each driver for a while to collect their corpus,
+            // and then use the corpus to collect dynamic information.
+            // In this way, for each driver, we can collect the dynamic information
+            let _timer_start = std::time::Instant::now();
+            instrumention_monitor.run_drivers_and_collect_dynamic_info(
+                &usable_drivers,
                 &executor,
-                &mut observer,
-                &mut llm_record_file,
-            )
+                &deopt,
+                NORMAL_FUZZ_TIME_OUT,
+            );
+            time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
+            stage_end(&format!("(iter {}) dynamic collection", iteration + 1), _t_stage);
+
+            // record fingerprints of usable drivers so future runs can detect new ones
+            for d in &usable_drivers {
+                instrumention_monitor
+                    .known_driver_fingerprints
+                    .insert(d.fingerprint());
+            }
+
+            // update the observer with the new coverage
+            for driver in usable_drivers.iter_mut() {
+                update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
+            }
+
+            save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
         } else {
-            warn!("no bottleneck functions found, use api coverage to generate new drivers");
+            // Load existing artifacts
+            load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
+
+            // Detect and run only new drivers
+            let _t_stage = stage_begin(&format!("(iter {}) Initial driver extraction", iteration + 1));
+            let drivers: Vec<Program> = extract_drivers_from_dir(&dir_path, &mut deopt)?;
+            time_initial_driver_read_secs = _t_stage.elapsed().as_secs();
+            info!(
+                "(iter {}) extracted {} drivers from base {:?} and {:?}",
+                iteration + 1,
+                drivers.len(),
+                dir_path,
+                deopt.get_library_misc_dir().unwrap().join(config::NEW_DRIVERS_DIR_NAME)
+            );
+            let known = &instrumention_monitor.known_driver_fingerprints;
+            let new_drivers: Vec<Program> = drivers
+                .into_iter()
+                .filter(|p| !known.contains(&p.fingerprint()))
+                .collect();
+
+            if new_drivers.is_empty() {
+                info!("(iter {}) no new drivers detected; skip dynamic collection", iteration + 1);
+            } else {
+                // compile/check only new drivers, update queue/observer for them
+                let usable_new: Vec<Program> = check_and_save_and_update_for_programs(
+                    &new_drivers,
+                    &mut deopt,
+                    &mut observer,
+                    &executor,
+                );
+                info!("(iter {}) usable new drivers: {}/{}", iteration + 1, usable_new.len(), new_drivers.len());
+
+                // collect dynamic info only for new usable drivers
+                let _t_stage = stage_begin(&format!("(iter {}) dynamic collection (new drivers)", iteration + 1));
+                let _timer_start = std::time::Instant::now();
+                instrumention_monitor.run_drivers_and_collect_dynamic_info(
+                    &usable_new,
+                    &executor,
+                    &deopt,
+                    NORMAL_FUZZ_TIME_OUT,
+                );
+                time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
+                stage_end(&format!("(iter {}) dynamic collection (new drivers)", iteration + 1), _t_stage);
+
+                // append new fingerprints, then persist
+                for d in &usable_new {
+                    instrumention_monitor
+                        .known_driver_fingerprints
+                        .insert(d.fingerprint());
+                }
+                save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
+            }
+        }
+
+        // find the uncovered *bottleneck functions* that can largely increase
+        // coverage while likely covered by existing APIs
+        let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = {
+            if bottleneck_path.exists() {
+                if let Ok(bk) = backup_with_iteration(&bottleneck_path, iteration) {
+                    info!("(iter {}) backed up previous bottleneck_functions.json to {:?}", iteration + 1, bk);
+                } else {
+                    warn!("(iter {}) failed to back up previous bottleneck_functions.json", iteration + 1);
+                }
+            }
+            let _t_stage = stage_begin(&format!("(iter {}) Bottleneck discovery", iteration + 1));
+            let bottleneck_prior_queue = find_bottleneck_functions(
+                &introspector,
+                &instrumention_monitor,
+                BRANCH_DISTANCE_THRESHOLD,
+                USEFUL_BOTTLENECK_THRESHOLD,
+                &mut llm_record_file,
+            );
+            storage.save_bottleneck_functions(&bottleneck_prior_queue);
+            time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
+            stage_end(&format!("(iter {}) Bottleneck discovery", iteration + 1), _t_stage);
+            info!("(iter {}) save bottleneck functions to {:?}", iteration + 1, bottleneck_path);
+            bottleneck_prior_queue
+        };
+
+        let current_cov = observer.dump_global_states();
+        info!("(iter {}) coverage before refine: {:?}", iteration + 1, current_cov);
+        {
+            let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
+            covered_branches_before_refine = covered as u64;
+        }
+
+        // assert!(
+        //     !bottleneck_prior_queue.is_empty(),
+        //     "no bottleneck functions found"
+        // );
+
+        let new_driver_vec_path: PathBuf = storage.driver_vec_path();
+
+        if new_driver_vec_path.exists() {
+            if let Ok(bk) = backup_with_iteration(&new_driver_vec_path, iteration) {
+                info!("(iter {}) backed up previous new_driver_vec.json to {:?}", iteration + 1, bk);
+            } else {
+                warn!("(iter {}) failed to back up previous new_driver_vec.json", iteration + 1);
+            }
+        }
+
+        let _t_stage = stage_begin(&format!("(iter {}) Generate new drivers", iteration + 1));
+        let new_drivers: Vec<BottleneckAndDriver> = if iteration == 0 {
             let api_coverage = observer.get_api_covered_status();
-            info!("api coverage: {:?}", api_coverage);
+            info!("(iter {}) api coverage: {:?}", iteration + 1, api_coverage);
             let uncovered_apis_owned: Vec<String> = api_coverage
                 .iter()
                 .filter(|(_, covered)| !*covered)
                 .map(|(api, _)| api.clone())
                 .collect();
             let uncovered_apis: Vec<&String> = uncovered_apis_owned.iter().collect();
-            info!("uncovered APIs: {:?}", uncovered_apis);
+            info!("(iter {}) uncovered APIs: {:?}", iteration + 1, uncovered_apis);
             generate_drivers_from_uncovered_apis(
                 uncovered_apis,
                 &mut deopt,
@@ -1075,139 +1173,160 @@ fn main() -> Result<()> {
                 &mut observer,
                 &mut llm_record_file,
             )
+        } else {
+            if !bottleneck_prior_queue.is_empty() {
+                info!(
+                    "(iter {}) discovered {} bottleneck functions, generate new drivers from bottleneck functions",
+                    iteration + 1,
+                    bottleneck_prior_queue.len()
+                );
+                generate_drivers_from_bottlenecks(
+                    &mut bottleneck_prior_queue,
+                    &mut deopt,
+                    &instrumention_monitor,
+                    &executor,
+                    &mut observer,
+                    &mut llm_record_file,
+                )
+            } else {
+                warn!("no bottleneck functions found, skip driver generation");
+                vec![]
+            }
         };
 
         storage.save_driver_vec(&new_drivers);
         time_generate_new_drivers_secs = _t_stage.elapsed().as_secs();
-        stage_end("Generate new drivers", _t_stage);
+        stage_end(&format!("(iter {}) Generate new drivers", iteration + 1), _t_stage);
         info!("save new driver statuses to {:?}", new_driver_vec_path);
-        new_drivers
-    };
 
-    info!(
-        "persist new drivers to {:?} for better presentation",
-        misc_path.join("new_drivers")
-    );
-    persist_new_drivers(&new_drivers, &deopt, &misc_path);
 
-    let mut refined_driver_programs: Vec<Program> = new_drivers
-        .iter()
-        .map(|bottleneck_and_driver| {
-            // get program from driver_id
-            let succ_path = deopt
-                .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
-                .unwrap();
-            Program::load_from_path(&succ_path).unwrap()
-        })
-        .collect();
+        info!(
+            "persist new drivers to {:?} for better presentation",
+            misc_path.join(config::NEW_DRIVERS_DIR_NAME)
+        );
+        persist_new_drivers(&new_drivers, &deopt, &misc_path);
 
-    // run drivers for a while to collect their coverage
-    let _t_stage = stage_begin("Run refined drivers and collect dynamic info");
-    instrumention_monitor.run_drivers_and_collect_dynamic_info(
-        &refined_driver_programs,
-        &executor,
-        &deopt,
-        NEW_DRIVER_FUZZ_TIME_OUT,
-    );
-    time_run_new_drivers_secs = _t_stage.elapsed().as_secs();
-    stage_end("Run refined drivers and collect dynamic info", _t_stage);
+        let mut refined_driver_programs: Vec<Program> = new_drivers
+            .iter()
+            .map(|bottleneck_and_driver| {
+                // get program from driver_id
+                let succ_path = deopt
+                    .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+                    .unwrap();
+                Program::load_from_path(&succ_path).unwrap()
+            })
+            .collect();
 
-    // update the observer with the new coverage
-    for driver in refined_driver_programs.iter_mut() {
-        update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
-    }
+        // run drivers for a while to collect their coverage
+        let _t_stage = stage_begin("Run refined drivers and collect dynamic info");
+        instrumention_monitor.run_drivers_and_collect_dynamic_info(
+            &refined_driver_programs,
+            &executor,
+            &deopt,
+            NEW_DRIVER_FUZZ_TIME_OUT,
+        );
+        time_run_new_drivers_secs = _t_stage.elapsed().as_secs();
+        stage_end("Run refined drivers and collect dynamic info", _t_stage);
 
-    let _ = find_bottleneck_functions(
-        &introspector,
-        &instrumention_monitor,
-        BRANCH_DISTANCE_THRESHOLD,
-        USEFUL_BOTTLENECK_THRESHOLD,
-        &mut llm_record_file,
-    );
-
-    let current_cov = observer.dump_global_states();
-    info!("coverage after refine: {:?}", current_cov);
-    {
-        let (covered, total) = observer.get_global_branches().compute_branch_coverage();
-        covered_branches_after_refine = covered as u64;
-        total_branches = total as u64;
-    }
-
-    // check if the bottleneck functions are covered by the new drivers
-    let mut covered_func_num: u64 = 0;
-    let mut unique_covered_func: HashSet<usize> = HashSet::new();
-    for bottleneck_and_driver in new_drivers.iter() {
-        let bottlneck_function: &BottleneckFunction = &bottleneck_and_driver.bottleneck_function;
-        let is_covered = instrumention_monitor
-            .check_if_a_function_covered(bottlneck_function.function.func_index);
-        if is_covered {
-            covered_func_num += 1;
-            unique_covered_func.insert(bottlneck_function.function.func_index);
+        // update the observer with the new coverage
+        for driver in refined_driver_programs.iter_mut() {
+            update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
         }
-    }
-    info!(
-        "covered bottleneck functions: {}/{}",
-        covered_func_num,
-        new_drivers.len()
-    );
-    info!(
-        "unique covered bottleneck functions: {}/{}",
-        unique_covered_func.len(),
-        USEFUL_BOTTLENECK_THRESHOLD
-    );
 
-    // compute introspector uncovered coverage after refine
-    let oss_uncovered_functions = introspector.get_uncovered_function_info();
-    let total_oss_uncovered: u64 = oss_uncovered_functions.len() as u64;
-    let mut covered_oss_uncovered: u64 = 0;
-    {
-        let static_info = instrumention_monitor.static_info.lock().unwrap();
-        for oss_func in oss_uncovered_functions.iter() {
-            for instr_func in static_info.funcs.iter() {
-                if prompt_fuzz::dynamic_analysis_helper::is_same_function(instr_func, oss_func) {
-                    if instrumention_monitor.check_if_a_function_covered(instr_func.func_index) {
-                        covered_oss_uncovered += 1;
+        let _ = find_bottleneck_functions(
+            &introspector,
+            &instrumention_monitor,
+            BRANCH_DISTANCE_THRESHOLD,
+            USEFUL_BOTTLENECK_THRESHOLD,
+            &mut llm_record_file,
+        );
+
+        let current_cov = observer.dump_global_states();
+        info!("(iter {}) coverage after refine: {:?}", iteration + 1, current_cov);
+        {
+            let (covered, total) = observer.get_global_branches().compute_branch_coverage();
+            covered_branches_after_refine = covered as u64;
+            total_branches = total as u64;
+        }
+
+        // check if the bottleneck functions are covered by the new drivers
+        let mut covered_func_num: u64 = 0;
+        let mut unique_covered_func: HashSet<usize> = HashSet::new();
+        for bottleneck_and_driver in new_drivers.iter() {
+            let bottlneck_function: &BottleneckFunction = &bottleneck_and_driver.bottleneck_function;
+            let is_covered = instrumention_monitor
+                .check_if_a_function_covered(bottlneck_function.function.func_index);
+            if is_covered {
+                covered_func_num += 1;
+                unique_covered_func.insert(bottlneck_function.function.func_index);
+            }
+        }
+        info!(
+            "(iter {}) covered bottleneck functions: {}/{}",
+            iteration + 1,
+            covered_func_num,
+            new_drivers.len()
+        );
+        info!(
+            "(iter {}) unique covered bottleneck functions: {}/{}",
+            iteration + 1,
+            unique_covered_func.len(),
+            USEFUL_BOTTLENECK_THRESHOLD
+        );
+
+
+        // compute introspector uncovered coverage after refine
+        let oss_uncovered_functions = introspector.get_uncovered_function_info();
+        let total_oss_uncovered: u64 = oss_uncovered_functions.len() as u64;
+        let mut covered_oss_uncovered: u64 = 0;
+        {
+            let static_info = instrumention_monitor.static_info.lock().unwrap();
+            for oss_func in oss_uncovered_functions.iter() {
+                for instr_func in static_info.funcs.iter() {
+                    if prompt_fuzz::dynamic_analysis_helper::is_same_function(instr_func, oss_func) {
+                        if instrumention_monitor.check_if_a_function_covered(instr_func.func_index) {
+                            covered_oss_uncovered += 1;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
+
+        // persist summary to misc directory
+        let summary_path: PathBuf = misc_path.join(format!("refiner_summary_{}.json", iteration + 1));
+        let summary_json = serde_json::json!({
+            "timings_secs": {
+                "initial_driver_read": time_initial_driver_read_secs,
+                "initial_dynamic_collection": time_initial_dynamic_collection_secs,
+                "bottleneck_discovery": time_find_bottleneck_secs,
+                "driver_generation": time_generate_new_drivers_secs,
+                "refined_driver_run": time_run_new_drivers_secs
+            },
+            "coverage": {
+                "covered_before_refine": covered_branches_before_refine,
+                "covered_after_refine": covered_branches_after_refine,
+                "total_branches": total_branches
+            },
+            "bottlenecks": {
+                "covered_count": covered_func_num,
+                "unique_covered_count": unique_covered_func.len(),
+                "new_drivers_count": new_drivers.len(),
+                "useful_bottleneck_threshold": USEFUL_BOTTLENECK_THRESHOLD
+            },
+            "introspector_uncovered": {
+                "covered_count": covered_oss_uncovered,
+                "total_count": total_oss_uncovered
+            }
+        });
+        std::fs::write(
+            &summary_path,
+            serde_json::to_string_pretty(&summary_json).unwrap(),
+        )
+        .unwrap();
+        info!("(iter {}) save refiner summary to {:?}", iteration + 1, summary_path);
     }
-
-    // persist summary to misc directory
-    let summary_path: PathBuf = misc_path.join("refiner_summary.json");
-    let summary_json = serde_json::json!({
-        "timings_secs": {
-            "initial_driver_read": time_initial_driver_read_secs,
-            "initial_dynamic_collection": time_initial_dynamic_collection_secs,
-            "bottleneck_discovery": time_find_bottleneck_secs,
-            "driver_generation": time_generate_new_drivers_secs,
-            "refined_driver_run": time_run_new_drivers_secs
-        },
-        "coverage": {
-            "covered_before_refine": covered_branches_before_refine,
-            "covered_after_refine": covered_branches_after_refine,
-            "total_branches": total_branches
-        },
-        "bottlenecks": {
-            "covered_count": covered_func_num,
-            "unique_covered_count": unique_covered_func.len(),
-            "new_drivers_count": new_drivers.len(),
-            "useful_bottleneck_threshold": USEFUL_BOTTLENECK_THRESHOLD
-        },
-        "introspector_uncovered": {
-            "covered_count": covered_oss_uncovered,
-            "total_count": total_oss_uncovered
-        }
-    });
     let _t_stage = stage_begin("Persist artifacts");
-    std::fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&summary_json).unwrap(),
-    )
-    .unwrap();
-    info!("save refiner summary to {:?}", summary_path);
-
     // save the final observer snapshot to a new file under misc
     let final_observer_path: PathBuf = misc_path.join(format!("observer_final.json"));
     observer.save_to_path(&final_observer_path).unwrap();
@@ -1215,4 +1334,18 @@ fn main() -> Result<()> {
     stage_end("Persist artifacts", _t_stage);
     stage_end("Refiner main", _t_main);
     Ok(())
+}
+
+fn backup_with_iteration(original: &std::path::Path, iteration: usize) -> std::io::Result<std::path::PathBuf> {
+    let parent = original.parent().unwrap_or(std::path::Path::new("."));
+    let stem = original.file_stem().and_then(|s| s.to_str()).unwrap_or("backup");
+    let ext = original.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let backup_name = if ext.is_empty() {
+        format!("{}_iter{}", stem, iteration)
+    } else {
+        format!("{}_iter{}.{}", stem, iteration, ext)
+    };
+    let backup_path = parent.join(backup_name);
+    std::fs::copy(original, &backup_path)?;
+    Ok(backup_path)
 }
