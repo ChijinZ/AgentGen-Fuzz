@@ -966,7 +966,9 @@ fn test_openai_connection() -> Result<()> {
 
     // Check model configuration
     let model_name = config::OPENAI_MODEL_NAME.get().unwrap();
-    info!("Using model: {}", model_name);
+    let api_model_name = config::MODEL_FOR_API_GEN.get().unwrap();
+    info!("Using model: {}, ", model_name);
+    info!("Using API model: {}", api_model_name);
 
     // Create runtime
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
