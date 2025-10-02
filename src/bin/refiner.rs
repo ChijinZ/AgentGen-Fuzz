@@ -427,158 +427,164 @@ fn generate_drivers_from_uncovered_apis(
     let shared_exec: SharedRef<'_, Executor> = SharedRef::new(executor as *const Executor);
     let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> = SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_LLM_REQUEST_PAR_N));
-    let mut join_set: tokio::task::JoinSet<Option<BottleneckAndDriver>> = tokio::task::JoinSet::new();
+    let results: Vec<BottleneckAndDriver> = rt.block_on(async move {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_LLM_REQUEST_PAR_N));
+        let mut join_set: tokio::task::JoinSet<Option<BottleneckAndDriver>> = tokio::task::JoinSet::new();
 
-    for pick in selected_items.into_iter() {
-        let permit = semaphore.clone();
-        let per_api_system_prompt = per_api_system_prompt.clone();
-        let project_name = project_name.clone();
-        let llm_file_arc = Arc::clone(&llm_file_arc);
-        let shared_deopt = SharedMut { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
-        let shared_observer = SharedMut { ptr: shared_observer.ptr, lock: Arc::clone(&shared_observer.lock), _marker: std::marker::PhantomData };
-        let shared_exec = SharedRef { ptr: shared_exec.ptr, _marker: std::marker::PhantomData };
-        let shared_monitor = SharedRef { ptr: shared_monitor.ptr, _marker: std::marker::PhantomData };
+        for pick in selected_items.into_iter() {
+            let permit = semaphore.clone();
+            let per_api_system_prompt = per_api_system_prompt.clone();
+            let project_name = project_name.clone();
+            let llm_file_arc = Arc::clone(&llm_file_arc);
+            let shared_deopt = SharedMut { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
+            let shared_observer = SharedMut { ptr: shared_observer.ptr, lock: Arc::clone(&shared_observer.lock), _marker: std::marker::PhantomData };
+            let shared_exec = SharedRef { ptr: shared_exec.ptr, _marker: std::marker::PhantomData };
+            let shared_monitor = SharedRef { ptr: shared_monitor.ptr, _marker: std::marker::PhantomData };
 
-        join_set.spawn(async move {
-            let _p = permit.acquire_owned().await.unwrap();
-            let mut last_err_msg: Option<String> = None;
-            let mut last_err_program: Option<String> = None;
-            let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
-            let mut attempts: usize = 0;
+            join_set.spawn(async move {
+                let _p = permit.acquire_owned().await.unwrap();
+                let mut last_err_msg: Option<String> = None;
+                let mut last_err_program: Option<String> = None;
+                let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
+                let mut attempts: usize = 0;
 
-            while attempts < per_api_max_retry {
-                attempts += 1;
-                let mut user_prompt = format!(
-                    "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
-                    project = project_name,
-                    api = pick.api_signature,
-                    reason = pick.reason,
-                );
-                if let (Some(err_msg), Some(err_prog)) = (&last_err_msg, &last_err_program) {
-                    let adjust = config::ADJUST_ERROR_GENERATION_TEMPLATE
-                        .replace("{bottleneck_function_signature}", &pick.api_signature)
-                        .replace("{error_message}", err_msg)
-                        .replace("{error_program}", err_prog);
-                    user_prompt = format!("{}\n{}", user_prompt, adjust);
-                }
-
-                let req = match request::openai::create_chat_request(
-                    config::get_model_for_api_gen(),
-                    vec![
-                        ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
-                        ChatCompletionRequestMessage::User(user_prompt.clone().into()),
-                    ],
-                    None,
-                    Some(ResponseFormat::JsonObject),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => { error!("failed to create per-api request: {:?}", e); continue; }
-                };
-                {
-                    let mut file = llm_file_arc.lock().unwrap();
-                    let _ = writeln!(
-                        &mut *file,
-                        "[{}]per-api driver request for {}:\nsystem:\n{}\nuser:\n{}",
-                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        pick.api_signature,
-                        per_api_system_prompt,
-                        user_prompt
+                while attempts < per_api_max_retry {
+                    attempts += 1;
+                    let mut user_prompt = format!(
+                        "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
+                        project = project_name,
+                        api = pick.api_signature,
+                        reason = pick.reason,
                     );
-                }
-
-                let resp = request::openai::get_chat_response(req).await;
-                let resp = match resp {
-                    Ok(v) => v,
-                    Err(e) => { error!("failed to get per-api response: {:?}", e); continue; }
-                };
-                let response: String = resp.choices[0].message.content.clone().unwrap_or_default();
-                {
-                    let mut file = llm_file_arc.lock().unwrap();
-                    let _ = writeln!(
-                        &mut *file,
-                        "[{}]per-api driver response for {}:\n{}",
-                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        pick.api_signature,
-                        response
-                    );
-                }
-                let driver_from_llm = match serde_json::from_str::<DriverFromLLM>(&response) {
-                    Ok(v) => v,
-                    Err(e) => { warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response); continue; }
-                };
-                let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
-                if let Err(e) = validate_no_bad_string_escapes(&raw_code) {
-                    warn!("rejecting per-api LLM driver due to bad escapes: {}", e);
-                    last_err_program = Some(raw_code);
-                    last_err_msg = Some(format!("{}", e));
-                    continue;
-                }
-                let mut program: Program = Program::new(&raw_code);
-                program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
-                let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
-                if let Err(err) = check_res {
-                    let err_msg_str_all = match err {
-                        ProgramError::Syntax(s) => s,
-                        ProgramError::Link(s) => s,
-                        ProgramError::Hang(s) => s,
-                        ProgramError::Fuzzer(s) => s,
-                        ProgramError::Execute(s) => s,
-                        ProgramError::Coverage(s) => s,
-                    };
-                    last_err_program = Some(raw_code);
-                    last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
-                    continue;
-                }
-
-                let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
-                if !has_new_cov {
-                    last_err_program = Some(raw_code);
-                    last_err_msg = Some("Driver compiled and ran but did not bring new coverage".to_string());
-                    continue;
-                }
-
-                let (chosen_func_index, chosen_func) = shared_monitor.with(|m| {
-                    let static_info = m.static_info.lock().unwrap();
-                    let mut chosen_func_index: Option<usize> = None;
-                    let mut chosen_func = prompt_fuzz::dynamic_analysis_helper::InstrumentedFunction::default();
-                    if let Some((idx, func)) = static_info
-                        .funcs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| f.signature == pick.api_signature)
-                    {
-                        chosen_func_index = Some(idx);
-                        chosen_func = func.clone();
+                    if let (Some(err_msg), Some(err_prog)) = (&last_err_msg, &last_err_program) {
+                        let adjust = config::ADJUST_ERROR_GENERATION_TEMPLATE
+                            .replace("{bottleneck_function_signature}", &pick.api_signature)
+                            .replace("{error_message}", err_msg)
+                            .replace("{error_program}", err_prog);
+                        user_prompt = format!("{}\n{}", user_prompt, adjust);
                     }
-                    (chosen_func_index, chosen_func)
-                });
 
-                let bottleneck = BottleneckFunction {
-                    function: chosen_func,
-                    most_relevant_driver_id: program.id,
-                    most_relevant_api_id: chosen_func_index.unwrap_or(0),
-                    most_relevant_caller_id: chosen_func_index.unwrap_or(0),
-                    most_relevant_path: Vec::new(),
-                    number_of_uncover_jumps_along_the_path: 0,
-                    number_of_lines_this_func_will_increase: 0,
-                    thought_of_cover_it: Some(pick.reason.clone()),
-                    distance_to_main_entry: 0,
-                    path_from_main_entry: None,
-                    function_source_code: None,
-                };
+                    let req = match request::openai::create_chat_request(
+                        config::get_model_for_api_gen(),
+                        vec![
+                            ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                            ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                        ],
+                        None,
+                        Some(ResponseFormat::JsonObject),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => { error!("failed to create per-api request: {:?}", e); continue; }
+                    };
+                    {
+                        let mut file = llm_file_arc.lock().unwrap();
+                        let _ = writeln!(
+                            &mut *file,
+                            "[{}]per-api driver request for {}:\nsystem:\n{}\nuser:\n{}",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            pick.api_signature,
+                            per_api_system_prompt,
+                            user_prompt
+                        );
+                    }
 
-                info!("generated driver for {} with new coverage", pick.api_signature);
-                return Some(BottleneckAndDriver { bottleneck_function: bottleneck, driver_id: program.id, thought: driver_from_llm.thought });
-            }
+                    let resp = request::openai::get_chat_response(req).await;
+                    let resp = match resp {
+                        Ok(v) => v,
+                        Err(e) => { error!("failed to get per-api response: {:?}", e); continue; }
+                    };
+                    let response: String = resp.choices[0].message.content.clone().unwrap_or_default();
+                    {
+                        let mut file = llm_file_arc.lock().unwrap();
+                        let _ = writeln!(
+                            &mut *file,
+                            "[{}]per-api driver response for {}:\n{}",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            pick.api_signature,
+                            response
+                        );
+                    }
+                    let driver_from_llm = match serde_json::from_str::<DriverFromLLM>(&response) {
+                        Ok(v) => v,
+                        Err(e) => { warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response); continue; }
+                    };
+                    let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
+                    if let Err(e) = validate_no_bad_string_escapes(&raw_code) {
+                        warn!("rejecting per-api LLM driver due to bad escapes: {}", e);
+                        last_err_program = Some(raw_code);
+                        last_err_msg = Some(format!("{}", e));
+                        continue;
+                    }
+                    let mut program: Program = Program::new(&raw_code);
+                    program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
+                    let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
+                    if let Err(err) = check_res {
+                        let err_msg_str_all = match err {
+                            ProgramError::Syntax(s) => s,
+                            ProgramError::Link(s) => s,
+                            ProgramError::Hang(s) => s,
+                            ProgramError::Fuzzer(s) => s,
+                            ProgramError::Execute(s) => s,
+                            ProgramError::Coverage(s) => s,
+                        };
+                        last_err_program = Some(raw_code);
+                        last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                        continue;
+                    }
 
-            None
-        });
-    }
+                    let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
+                    if !has_new_cov {
+                        last_err_program = Some(raw_code);
+                        last_err_msg = Some("Driver compiled and ran but did not bring new coverage".to_string());
+                        continue;
+                    }
 
-    while let Some(res) = rt.block_on(join_set.join_next()) {
-        match res { Ok(Some(b)) => new_drivers.push(b), _ => {} }
-    }
+                    let (chosen_func_index, chosen_func) = shared_monitor.with(|m| {
+                        let static_info = m.static_info.lock().unwrap();
+                        let mut chosen_func_index: Option<usize> = None;
+                        let mut chosen_func = prompt_fuzz::dynamic_analysis_helper::InstrumentedFunction::default();
+                        if let Some((idx, func)) = static_info
+                            .funcs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.signature == pick.api_signature)
+                        {
+                            chosen_func_index = Some(idx);
+                            chosen_func = func.clone();
+                        }
+                        (chosen_func_index, chosen_func)
+                    });
+
+                    let bottleneck = BottleneckFunction {
+                        function: chosen_func,
+                        most_relevant_driver_id: program.id,
+                        most_relevant_api_id: chosen_func_index.unwrap_or(0),
+                        most_relevant_caller_id: chosen_func_index.unwrap_or(0),
+                        most_relevant_path: Vec::new(),
+                        number_of_uncover_jumps_along_the_path: 0,
+                        number_of_lines_this_func_will_increase: 0,
+                        thought_of_cover_it: Some(pick.reason.clone()),
+                        distance_to_main_entry: 0,
+                        path_from_main_entry: None,
+                        function_source_code: None,
+                    };
+
+                    info!("generated driver for {} with new coverage", pick.api_signature);
+                    return Some(BottleneckAndDriver { bottleneck_function: bottleneck, driver_id: program.id, thought: driver_from_llm.thought });
+                }
+
+                None
+            });
+        }
+
+        let mut collected: Vec<BottleneckAndDriver> = vec![];
+        while let Some(res) = join_set.join_next().await {
+            match res { Ok(Some(b)) => collected.push(b), _ => {} }
+        }
+        collected
+    });
+
+    new_drivers.extend(results);
 
     new_drivers
 }
