@@ -334,12 +334,14 @@ impl Executor {
             extra_args.push(OsString::from(dict_arg));
         }
         
-        extra_args.push(OsString::from(format!("-detect_leaks=0")));
+        // disable leak detection
+        // extra_args.push(OsString::from(format!("-detect_leaks=0")));
+        let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let mut child = self.spawn(
             fuzzer,
             extra_args,
-            vec![],
+            extra_env,
             None,
             Some(std::fs::File::create(&log_file)?.into()),
             false,
@@ -347,7 +349,7 @@ impl Executor {
 
         // let mut cost_time: u64 = 0;
 
-        let mut next_cov_check = config::MIN_FUZZ_TIME;
+        let mut next_cov_check = config::TIME_FOR_COVERAGE_NO_INCREASING;
         let mut previous_cov = None;
         let mut should_break = false;
         let start_time = std::time::Instant::now();
@@ -371,7 +373,7 @@ impl Executor {
                     }
                 }
                 // update next check time
-                next_cov_check += config::MIN_FUZZ_TIME;
+                next_cov_check += config::TIME_FOR_COVERAGE_NO_INCREASING;
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -426,7 +428,9 @@ impl Executor {
             let dict_arg = format!("-dict={}", dict.to_string_lossy());
             base_args.push(OsString::from(dict_arg));
         }
-        base_args.push(OsString::from(format!("-detect_leaks=0")));
+        // disable leak detection
+        // base_args.push(OsString::from(format!("-detect_leaks=0")));
+        let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let start_time = std::time::Instant::now();
         loop {
@@ -444,7 +448,7 @@ impl Executor {
             let mut child = self.spawn(
                 fuzzer,
                 base_args.clone(),
-                vec![],
+                extra_env.clone(),
                 None,
                 Some(stderr_file.into()),
                 false,

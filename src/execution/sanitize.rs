@@ -1,5 +1,5 @@
 use crate::{
-    config::{get_config, MAX_FUZZ_TIME},
+    config::{get_config, TIME_FOR_CHECKING_PROGRAM_FUZZING_CORRECT},
     deopt::utils::get_file_dirname,
     feedback::clang_coverage::{CorporaFeatures, GlobalFeature},
     program::{serde::Serialize, transform::Transformer, Program},
@@ -103,7 +103,7 @@ impl Executor {
         let res = self.execute_fuzzer(
             &binary_out,
             vec![&corpus_dir, &self.deopt.get_library_shared_corpus_dir()?],
-            MAX_FUZZ_TIME,
+            TIME_FOR_CHECKING_PROGRAM_FUZZING_CORRECT,
         );
         time_logger.log("fuzz")?;
         if let Err(err) = res {

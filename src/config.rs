@@ -63,9 +63,10 @@ pub const EXECUTION_TIMEOUT: u64 = 180;
 
 pub const SANITIZATION_TIMEOUT: u64 = 1200;
 
-pub const MIN_FUZZ_TIME: u64 = 60 * 8;
+// interval for checking coverage no increasing, then the fuzzing loop is considered as converged.
+pub const TIME_FOR_COVERAGE_NO_INCREASING: u64 = 60 * 8;
 
-pub const MAX_FUZZ_TIME: u64 = 600;
+pub const TIME_FOR_CHECKING_PROGRAM_FUZZING_CORRECT: u64 = 60;
 
 pub const MAX_CONTEXT_APIS: usize = 100;
 
