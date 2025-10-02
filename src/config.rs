@@ -448,6 +448,19 @@ You are a C++ expert and know how to write a fuzz driver for a ``{project}`` pro
 ----------------------
 ";
 
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE_FOR_UNCOVERED_APIS: &str =" 
+You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project. Your task is to write a fuzz driver. When writing a fuzz driver, note below rules:
+1. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
+   Once you need a `FILE *` variable to write output data, using `FILE * out_file = fopen(\"output_file\", \"wb\")` to produce a `FILE *` variable.
+2. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
+3. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
+4. Release all allocated resources before return.
+5. Do not use any namespace in the fuzz driver.
+6. The driver should use the exported APIs in the list I provided, and should not use internal functions of the project.
+";
+
+pub const PER_API_DRIVER_USER_TEMPLATE: &str = "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {\"driver\":\"...\",\"thought\":\"...\"}.";
+
 pub const REFINED_DRIVER_GENERATION_TEMPLATE2: &str = "Please help me to Refine or Generate a fuzz driver `LLVMFuzzerTestOneInput` of the `{project}` library that can definitely cover ``{bottleneck_function_signature}`` function. 
 To cover ``{bottleneck_function_signature}``, 
 you can follow below steps : 
