@@ -49,6 +49,10 @@ pub const MAX_REFINE_ITERATION: u64 = 10;
 pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
 
+
+// Global concurrency limit for parallel LLM requests
+pub const MAX_LLM_REQUEST_PAR_N: usize = 30;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
@@ -166,6 +170,16 @@ fn get_shared_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+pub fn extract_useful_error_message(s: &str) -> Option<String> {
+    let start = s.find("ERROR:")?;
+    let rest = &s[start..];
+    if let Some(end_rel) = rest.find("SUMMARY") {
+        Some(rest[..end_rel].to_string())
+    } else {
+        Some(rest.to_string())
+    }
+}
+
 pub fn generate_driver_for_bottleneck(
     bottleneck_function: &BottleneckFunction,
     static_info: &StaticInfoFromInstrumentation,
@@ -209,6 +223,8 @@ pub fn generate_driver_for_bottleneck(
         .funcs
         .get(bottleneck_function.most_relevant_caller_id)
         .unwrap();
+    // let caller_func_body: String =
+    //     get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
     let _caller_func_body: String =
         get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
@@ -243,6 +259,8 @@ pub fn generate_driver_for_bottleneck(
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
         .replace("{APIs}", &dump_func_gadgets_tostr());
+        // .replace("{EXAMPLES}", &examples);
+        // .replace("{APIs}", &dump_func_gadgets_tostr());
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
@@ -277,17 +295,23 @@ pub fn generate_driver_for_bottleneck(
         .replace("{source_code}", &source_code_str); // Add the source code to the template
 
     if last_error_msg.is_some() {
+        info!("last_error_msg: {:?}", last_error_msg);
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
-        let truncated_err_msg: String = if full_err_msg.len() > 700 {
-            format!("{}...", &full_err_msg[..700])
-        } else {
-            full_err_msg.clone()
-        };
+        let concise_err_msg: String = extract_useful_error_message(full_err_msg)
+            .unwrap_or_else(|| full_err_msg.clone());
+        // let truncated_err_msg: String = if full_err_msg.len() > 700 {
+        //     format!("{}...", &full_err_msg[..700])
+        // } else {
+        //     full_err_msg.clone()
+        // };
+        info!("concise_err_msg: {:?}", concise_err_msg);
         user_prompt_str = format!(
-            "{}\n{}",
-            user_prompt_str,
-            config::ADJUST_ERROR_GENERATION_TEMPLATE
-                .replace("{error_message}", &truncated_err_msg)
+            "{}",
+            // "{}\n{}",
+            // user_prompt_str, remove the user prompt, only keep the error message and the error program
+            config::ADJUST_ERROR_GENERATION_TEMPLATE2
+                .replace("{bottleneck_function_signature}", &bottleneck_func_signature)
+                .replace("{error_message}", &concise_err_msg)
                 .replace("{error_program}", last_error_program.as_ref().unwrap())
         );
     }
@@ -306,7 +330,7 @@ pub fn generate_driver_for_bottleneck(
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
     let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
             .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
@@ -384,15 +408,15 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<Bottl
     bottleneck_functions
 }
 
-pub fn save_driver_vec(driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
-    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+pub fn save_driver_vec(driver_vec_path: &str, driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
+    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, driver_vec).unwrap();
 }
 
-pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
-    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+pub fn load_driver_vec(driver_vec_path: &str, misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
+    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
@@ -401,6 +425,11 @@ pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
 
 pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
     let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+    return file_path;
+}
+
+pub fn get_api_based_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join(config::API_BASED_NEW_DRIVERS_VEC.to_string() + ".json");
     return file_path;
 }
 
@@ -427,6 +456,10 @@ impl MiscStorage {
 
     pub fn bottleneck_path(&self) -> PathBuf {
         get_bottleneck_file_path(&self.base)
+    }
+
+    pub fn api_based_driver_vec_path(&self) -> PathBuf {
+        get_api_based_new_driver_vec_file_path(&self.base)
     }
 
     pub fn driver_vec_path(&self) -> PathBuf {
@@ -456,11 +489,19 @@ impl MiscStorage {
     }
 
     pub fn save_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
-        save_driver_vec(driver_vec, &self.base)
+        save_driver_vec(config::NEW_DRIVERS_VEC, driver_vec, &self.base)
     }
 
     pub fn load_driver_vec(&self) -> Vec<BottleneckAndDriver> {
-        load_driver_vec(&self.base)
+        load_driver_vec(config::NEW_DRIVERS_VEC, &self.base)
+    }
+
+    pub fn save_api_based_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
+        save_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, driver_vec, &self.base)
+    }
+
+    pub fn load_api_based_driver_vec(&self) -> Vec<BottleneckAndDriver> {
+        load_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, &self.base)
     }
 }
 
@@ -646,7 +687,7 @@ fn is_easy_to_cover_via_llm(
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
     let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
             .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
