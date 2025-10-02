@@ -30,6 +30,10 @@ pub const INCODER_MODEL: i32 = 0;
 // General model configure options.
 pub const NEW_DRIVERS_DIR_NAME: &str = "new_drivers";
 
+pub const API_BASED_NEW_DRIVERS_DIR_NAME: &str = "api_based_new_drivers";
+
+pub const API_BASED_NEW_DRIVERS_VEC: &str = "api_based_new_drivers_vec";
+
 pub const NEW_DRIVERS_VEC: &str = "new_drivers_vec";
 
 pub const BOTTLENECK_FUNCTIONS: &str = "bottleneck_functions";

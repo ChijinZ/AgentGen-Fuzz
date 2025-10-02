@@ -235,32 +235,6 @@ pub fn create_chat_request(
     Ok(request)
 }
 
-/// Create a chat request but explicitly set model name (overrides default)
-pub fn create_chat_request_with_model(
-    msgs: Vec<ChatCompletionRequestMessage>,
-    stop: Option<String>,
-    response_format: Option<ResponseFormat>,
-    model: &str,
-) -> Result<CreateChatCompletionRequest> {
-    let mut binding = CreateChatCompletionRequestArgs::default();
-    let binding = binding.model(model);
-
-    let mut request = binding
-        .messages(msgs)
-        .n(config::get_sample_num())
-        .stream(false);
-    
-    if let Some(format) = response_format {
-        request = request.response_format(format);
-    }
-
-    if let Some(stop) = stop {
-        request = request.stop(stop);
-    }
-    let request = request.build()?;
-    Ok(request)
-}
-
 /// Get a response for a chat request
 pub async fn get_chat_response(
     request: CreateChatCompletionRequest, 

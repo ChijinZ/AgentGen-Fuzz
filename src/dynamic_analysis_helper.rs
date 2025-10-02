@@ -408,15 +408,15 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<Bottl
     bottleneck_functions
 }
 
-pub fn save_driver_vec(driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
-    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+pub fn save_driver_vec(driver_vec_path: &str, driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
+    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, driver_vec).unwrap();
 }
 
-pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
-    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+pub fn load_driver_vec(driver_vec_path: &str, misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
+    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
@@ -425,6 +425,11 @@ pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
 
 pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
     let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
+    return file_path;
+}
+
+pub fn get_api_based_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join(config::API_BASED_NEW_DRIVERS_VEC.to_string() + ".json");
     return file_path;
 }
 
@@ -451,6 +456,10 @@ impl MiscStorage {
 
     pub fn bottleneck_path(&self) -> PathBuf {
         get_bottleneck_file_path(&self.base)
+    }
+
+    pub fn api_based_driver_vec_path(&self) -> PathBuf {
+        get_api_based_new_driver_vec_file_path(&self.base)
     }
 
     pub fn driver_vec_path(&self) -> PathBuf {
@@ -480,11 +489,19 @@ impl MiscStorage {
     }
 
     pub fn save_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
-        save_driver_vec(driver_vec, &self.base)
+        save_driver_vec(config::NEW_DRIVERS_VEC, driver_vec, &self.base)
     }
 
     pub fn load_driver_vec(&self) -> Vec<BottleneckAndDriver> {
-        load_driver_vec(&self.base)
+        load_driver_vec(config::NEW_DRIVERS_VEC, &self.base)
+    }
+
+    pub fn save_api_based_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
+        save_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, driver_vec, &self.base)
+    }
+
+    pub fn load_api_based_driver_vec(&self) -> Vec<BottleneckAndDriver> {
+        load_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, &self.base)
     }
 }
 
