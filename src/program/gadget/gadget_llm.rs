@@ -317,7 +317,7 @@ Strict formatting rules:
         let system_msg = ChatCompletionRequestMessage::System(system_prompt.into());
         let user_msg = ChatCompletionRequestMessage::User(user_prompt.into());
 
-        let req = crate::request::openai::create_chat_request(vec![system_msg, user_msg], None, Some(ResponseFormat::JsonObject))
+        let req = crate::request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, Some(ResponseFormat::JsonObject))
             .map_err(|e| eyre::eyre!("Failed to create chat request: {}", e))?;
 
         let llm_result = rt
