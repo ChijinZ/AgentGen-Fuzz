@@ -211,43 +211,18 @@ async fn get_complete_response(
 
 /// Create a request for a chat prompt
 pub fn create_chat_request(
+    model_name: String,
     msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
     response_format: Option<ResponseFormat>,
 ) -> Result<CreateChatCompletionRequest> {
     let mut binding = CreateChatCompletionRequestArgs::default();
-    let binding = binding.model(config::get_openai_model_name());
+    let binding = binding.model(model_name);
 
     let mut request = binding
         .messages(msgs)
         .n(config::get_sample_num())
         // .temperature(config::get_config().temperature)
-        .stream(false);
-    
-    if let Some(format) = response_format {
-        request = request.response_format(format);
-    }
-
-    if let Some(stop) = stop {
-        request = request.stop(stop);
-    }
-    let request = request.build()?;
-    Ok(request)
-}
-
-/// Create a chat request but explicitly set model name (overrides default)
-pub fn create_chat_request_with_model(
-    msgs: Vec<ChatCompletionRequestMessage>,
-    stop: Option<String>,
-    response_format: Option<ResponseFormat>,
-    model: &str,
-) -> Result<CreateChatCompletionRequest> {
-    let mut binding = CreateChatCompletionRequestArgs::default();
-    let binding = binding.model(model);
-
-    let mut request = binding
-        .messages(msgs)
-        .n(config::get_sample_num())
         .stream(false);
     
     if let Some(format) = response_format {
@@ -306,7 +281,7 @@ fn create_infill_request(prefix: &str, suffix: &str) -> Result<CreateCompletionR
 async fn generate_programs_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
 ) -> Result<Vec<Program>> {
-    let request = create_chat_request(chat_msgs, None, None)?;
+    let request = create_chat_request(config::get_openai_model_name(), chat_msgs, None, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");
@@ -340,7 +315,7 @@ async fn generate_infills_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
 ) -> Result<Vec<String>> {
-    let request = create_chat_request(chat_msgs, stop, None)?;
+    let request = create_chat_request(config::get_openai_model_name(), chat_msgs, stop, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");
