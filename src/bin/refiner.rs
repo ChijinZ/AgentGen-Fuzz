@@ -62,32 +62,54 @@ impl<'a, T> SharedRef<'a, T> {
 
 /// Extract the concise error message and the corresponding program source
 /// for a failed driver check, given the `ProgramError` and `program_id`.
-fn get_err_msg_and_program_from_check_failure(
-    program_error: ProgramError,
-    program_id: usize,
-    shared_deopt: &SharedMut<'_, Deopt>,
-) -> (String, String) {
-    let err_msg_str_all: String = match program_error {
-        ProgramError::Syntax(err) => err,
-        ProgramError::Link(err) => err,
-        ProgramError::Hang(err) => err,
-        ProgramError::Fuzzer(err) => err,
-        ProgramError::Execute(err) => err,
-        ProgramError::Coverage(err) => err,
-    };
-    let err_msg_str: String = err_msg_str_all
-        .lines()
-        .last()
-        .unwrap_or("")
-        .to_string();
-    let err_program_path: PathBuf = shared_deopt
-        .with_mut(|d| d.get_work_seed_by_id(program_id).unwrap());
-    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
-    (err_msg_str, err_program)
-}
+// fn get_err_msg_and_program_from_check_failure(
+//     program_error: ProgramError,
+//     program_id: usize,
+//     shared_deopt: &SharedMut<'_, Deopt>,
+// ) -> (String, String) {
+//     let err_msg_str_all: String = match program_error {
+//         ProgramError::Syntax(err) => err,
+//         ProgramError::Link(err) => err,
+//         ProgramError::Hang(err) => err,
+//         ProgramError::Fuzzer(err) => err,
+//         ProgramError::Execute(err) => err,
+//         ProgramError::Coverage(err) => err,
+//     };
+//     let err_msg_str: String = err_msg_str_all
+//         .lines()
+//         .last()
+//         .unwrap_or("")
+//         .to_string();
+//     let err_program_path: PathBuf = shared_deopt
+//         .with_mut(|d| d.get_work_seed_by_id(program_id).unwrap());
+//     let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+//     (err_msg_str, err_program)
+// }
 
 /// Extract the concise error message and the corresponding program source
 /// for a failed driver check, given the `ProgramError` and `program_id`.
+
+
+fn truncate_to_token_limit(text: &str, max_tokens: usize) -> String {
+    let tokens = text.split_whitespace();
+    let mut result = String::new();
+    let mut token_count = 0;
+
+    for token in tokens {
+        if token_count >= max_tokens {
+            result.push_str("... [truncated]");
+            break;
+        }
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(token);
+        token_count += 1;
+    }
+
+    result
+}
+
 fn verbose_get_err_msg_and_program_from_check_failure(
     program_error: ProgramError,
     program_id: usize,
@@ -102,7 +124,7 @@ fn verbose_get_err_msg_and_program_from_check_failure(
         ProgramError::Coverage(err) => err,
     };
     let concise_err_msg: String = extract_useful_error_message(&err_msg_str_all)
-        .unwrap_or_else(|| err_msg_str_all.lines().last().unwrap_or("").to_string());
+        .unwrap_or_else(|| truncate_to_token_limit(&err_msg_str_all, 1000));
     let err_program_path: PathBuf = shared_deopt
         .with_mut(|d| d.get_work_seed_by_id(program_id).unwrap());
     let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
@@ -387,7 +409,7 @@ fn generate_drivers_from_bottlenecks(
                 } else {
                     let program_error: ProgramError = check_res.err().unwrap();
                     error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
-                    let (err_msg_str, err_program) = get_err_msg_and_program_from_check_failure(
+                    let (err_msg_str, err_program) = verbose_get_err_msg_and_program_from_check_failure(
                         program_error,
                         program.id,
                         &shared_deopt,
@@ -563,7 +585,7 @@ fn generate_drivers_from_uncovered_apis(
                     program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
                     let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
                     if let Err(err) = check_res {
-                        let (msg, prog) = get_err_msg_and_program_from_check_failure(err, program.id, &shared_deopt);
+                        let (msg, prog) = verbose_get_err_msg_and_program_from_check_failure(err, program.id, &shared_deopt);
                         last_err_msg = Some(msg);
                         last_err_program = Some(prog);
                         continue;
