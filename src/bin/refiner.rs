@@ -129,6 +129,7 @@ fn select_apis_from_uncovered(
             let llm_file_arc = Arc::clone(&llm_file_arc);
             let h = rt_handle.spawn(async move {
                 let req = match request::openai::create_chat_request(
+                    config::get_model_for_api_gen(),
                     vec![
                         // ChatCompletionRequestMessage::System(selection_system.clone().into()),
                         ChatCompletionRequestMessage::User(selection_user_cloned.clone().into()),
@@ -456,6 +457,7 @@ fn generate_drivers_from_uncovered_apis(
                 }
 
                 let req = match request::openai::create_chat_request(
+                    config::get_model_for_api_gen(),
                     vec![
                         ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
                         ChatCompletionRequestMessage::User(user_prompt.clone().into()),
@@ -621,7 +623,7 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                 let msg: ChatCompletionRequestMessage =
                     ChatCompletionRequestMessage::System(prompt_str.into());
                 let req: CreateChatCompletionRequest =
-                    request::openai::create_chat_request(vec![msg], None, None).unwrap();
+                    request::openai::create_chat_request(config::get_openai_model_name(), vec![msg], None, None).unwrap();
 
                 let llm_result = rt
                     .block_on(request::openai::get_chat_response(req))
@@ -946,7 +948,7 @@ fn test_openai_connection() -> Result<()> {
 
     // Create request
     let req: CreateChatCompletionRequest =
-        match request::openai::create_chat_request(vec![system_msg, user_msg], None, None) {
+        match request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None) {
             Ok(req) => req,
             Err(e) => {
                 error!("Failed to create OpenAI request: {:?}", e);

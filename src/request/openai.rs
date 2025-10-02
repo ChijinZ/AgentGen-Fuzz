@@ -211,12 +211,13 @@ async fn get_complete_response(
 
 /// Create a request for a chat prompt
 pub fn create_chat_request(
+    model_name: String,
     msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
     response_format: Option<ResponseFormat>,
 ) -> Result<CreateChatCompletionRequest> {
     let mut binding = CreateChatCompletionRequestArgs::default();
-    let binding = binding.model(config::get_openai_model_name());
+    let binding = binding.model(model_name);
 
     let mut request = binding
         .messages(msgs)
@@ -280,7 +281,7 @@ fn create_infill_request(prefix: &str, suffix: &str) -> Result<CreateCompletionR
 async fn generate_programs_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
 ) -> Result<Vec<Program>> {
-    let request = create_chat_request(chat_msgs, None, None)?;
+    let request = create_chat_request(config::get_openai_model_name(), chat_msgs, None, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");
@@ -314,7 +315,7 @@ async fn generate_infills_by_chat(
     chat_msgs: Vec<ChatCompletionRequestMessage>,
     stop: Option<String>,
 ) -> Result<Vec<String>> {
-    let request = create_chat_request(chat_msgs, stop, None)?;
+    let request = create_chat_request(config::get_openai_model_name(), chat_msgs, stop, None)?;
     let respond = get_chat_response(request).await?;
     if let Some(usage) = &respond.usage {
         log::trace!("Corpora usage: {usage:?}");

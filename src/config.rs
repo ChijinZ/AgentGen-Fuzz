@@ -19,7 +19,7 @@ pub static OPENAI_CONTEXT_LIMIT: OnceCell<Option<u32>> = OnceCell::new();
 pub static OPENAI_PROXY_BASE: OnceCell<Option<String>> = OnceCell::new();
 
 // Optional model override for API generation only
-pub static MODEL_FOR_API_GEN: OnceCell<Option<String>> = OnceCell::new();
+pub static MODEL_FOR_API_GEN: OnceCell<String> = OnceCell::new();
 
 // Incoder configure options
 
@@ -151,13 +151,15 @@ pub fn get_openai_proxy() -> &'static Option<String> {
     OPENAI_PROXY_BASE.get().unwrap()
 }
 
-pub fn get_model_for_api_gen() -> &'static Option<String> {
-    MODEL_FOR_API_GEN.get().unwrap()
+pub fn get_model_for_api_gen() -> String {
+    MODEL_FOR_API_GEN.get().unwrap().to_string()
 }
 
 pub fn init_openai_env() {
     let model =
         std::env::var("OPENAI_MODEL_NAME").unwrap_or_else(|_| panic!("OPENAI_MODEL not set"));
+    let model_for_api_gen =
+        std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| panic!("MODEL_FOR_API_GEN not set"));
 
     let input_price = std::env::var("OPENAI_INPUT_PRICE")
         .ok()
@@ -180,10 +182,7 @@ pub fn init_openai_env() {
     OPENAI_OUTPUT_PRICE.set(output_price).unwrap();
     OPENAI_CONTEXT_LIMIT.set(context_limit).unwrap();
     OPENAI_PROXY_BASE.set(proxy_base).unwrap();
-    // MODEL_FOR_API_GEN is optional
-    MODEL_FOR_API_GEN
-        .set(std::env::var("MODEL_FOR_API_GEN").ok())
-        .unwrap();
+    MODEL_FOR_API_GEN.set(model_for_api_gen).unwrap();
 }
 
 pub fn get_config() -> RwLockReadGuard<'static, Config> {

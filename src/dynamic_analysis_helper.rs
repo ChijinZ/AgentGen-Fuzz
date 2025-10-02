@@ -330,7 +330,7 @@ pub fn generate_driver_for_bottleneck(
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
     let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
             .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
@@ -687,7 +687,7 @@ fn is_easy_to_cover_via_llm(
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
     let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(vec![system_msg, user_msg], None, None)
+        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
             .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
