@@ -14,7 +14,7 @@ use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
-    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver, BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD
+    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver, BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD, validate_no_bad_string_escapes
 };
 use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::{dump_func_gadgets_tostr, FuncGadget};
@@ -311,6 +311,13 @@ fn generate_drivers_from_bottlenecks(
                 };
                 last_thought = Some(driver_from_llm.thought.clone());
                 info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                // Validate escapes before any compile or save
+                if let Err(e) = validate_no_bad_string_escapes(&driver_from_llm.driver) {
+                    warn!("rejecting LLM driver due to bad escapes: {}", e);
+                    last_err_msg = Some(format!("{}", e));
+                    last_err_program = Some(driver_from_llm.driver);
+                    continue;
+                }
                 let mut program: Program = Program::new(&driver_from_llm.driver);
                 program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
                 let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
@@ -499,6 +506,12 @@ fn generate_drivers_from_uncovered_apis(
                     Err(e) => { warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response); continue; }
                 };
                 let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
+                if let Err(e) = validate_no_bad_string_escapes(&raw_code) {
+                    warn!("rejecting per-api LLM driver due to bad escapes: {}", e);
+                    last_err_program = Some(raw_code);
+                    last_err_msg = Some(format!("{}", e));
+                    continue;
+                }
                 let mut program: Program = Program::new(&raw_code);
                 program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
                 let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));

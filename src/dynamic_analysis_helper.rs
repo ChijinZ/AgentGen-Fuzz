@@ -546,6 +546,132 @@ pub fn clean_comments_from_string(input: &str) -> (String, String) {
     (result, removed)
 }
 
+/// Validate that C/C++ string/char literals in `code` do not contain
+/// escape sequences that our AST `unescape_string` cannot handle.
+///
+/// Specifically rejects:
+/// - \x.. (hex) escapes
+/// - \u or \U unicode escapes
+/// - octal/decimal numeric escapes like \0, \123
+/// - dangling trailing backslash inside a literal
+///
+/// It ignores content inside comments and outside of literals.
+pub fn validate_no_bad_string_escapes(code: &str) -> Result<(), RefineError> {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum State {
+        Normal,
+        LineComment,
+        BlockComment,
+        String,
+        Char,
+    }
+
+    let mut state = State::Normal;
+    let mut chars = code.chars().peekable();
+    let mut line: usize = 1;
+    let mut col: usize = 0;
+
+    // Helper to produce a consistent runtime error
+    let mk_err = |line: usize, col: usize, msg: &str| -> RefineError {
+        RefineError::Runtime(format!(
+            "invalid escape at line {}, col {}: {}",
+            line, col, msg
+        ))
+    };
+
+    // Track if previous char was a backslash within a literal
+    let mut pending_escape = false;
+
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+
+        match state {
+            State::Normal => {
+                if c == '"' {
+                    state = State::String;
+                    pending_escape = false;
+                } else if c == '\'' {
+                    state = State::Char;
+                    pending_escape = false;
+                } else if c == '/' {
+                    if let Some('/') = chars.peek().copied() {
+                        // // line comment
+                        let _ = chars.next();
+                        state = State::LineComment;
+                    } else if let Some('*') = chars.peek().copied() {
+                        // /* block comment */
+                        let _ = chars.next();
+                        state = State::BlockComment;
+                    }
+                }
+            }
+            State::LineComment => {
+                if c == '\n' {
+                    state = State::Normal;
+                }
+            }
+            State::BlockComment => {
+                if c == '*' {
+                    if let Some('/') = chars.peek().copied() {
+                        let _ = chars.next();
+                        state = State::Normal;
+                        col += 1; // account for '/'
+                    }
+                }
+            }
+            State::String | State::Char => {
+                if pending_escape {
+                    // Validate the escape sequence
+                    match c {
+                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                            // allowed by our unescape_string
+                        }
+                        'u' | 'U' => {
+                            return Err(mk_err(line, col, "\\u/\\U unicode escapes are not supported"));
+                        }
+                        'x' => {
+                            return Err(mk_err(line, col, "\\x hex escapes are not supported"));
+                        }
+                        '0'..='9' => {
+                            return Err(mk_err(line, col, "numeric (octal/decimal) escapes like \\0 or \\123 are not supported"));
+                        }
+                        _ => {
+                            return Err(mk_err(line, col, &format!("unsupported escape \\{}", c)));
+                        }
+                    }
+                    pending_escape = false;
+                    continue;
+                }
+
+                match c {
+                    '\\' => {
+                        pending_escape = true;
+                    }
+                    '"' if state == State::String => {
+                        state = State::Normal;
+                    }
+                    '\'' if state == State::Char => {
+                        state = State::Normal;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // If literal ended with a trailing backslash
+    if matches!(state, State::String | State::Char) && pending_escape {
+        return Err(mk_err(line, col.saturating_sub(1), "dangling backslash at end of literal"));
+    }
+
+    Ok(())
+}
+
 fn is_skip_func(func_index: usize, static_info: &StaticInfoFromInstrumentation) -> bool {
     return static_info.funcs[static_info.funcs[func_index].func_index]
         .file_path
