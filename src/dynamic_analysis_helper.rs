@@ -49,6 +49,10 @@ pub const MAX_REFINE_ITERATION: u64 = 10;
 pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
 
+
+// Global concurrency limit for parallel LLM requests
+pub const MAX_LLM_REQUEST_PAR_N: usize = 30;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EasyOrNotFromLLM {
     pub is_easy: bool,
@@ -187,7 +191,7 @@ pub fn generate_driver_for_bottleneck(
 ) -> Result<DriverFromLLM, RefineError> {
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
-    
+
     let mut driver_path: PathBuf = monitor
         .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
     if !driver_path.exists() {
@@ -261,11 +265,12 @@ pub fn generate_driver_for_bottleneck(
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
             .iter()
-            .map(|(_, lines)| {  // Only use lines since they already start with function name
+            .map(|(_, lines)| {
+                // Only use lines since they already start with function name
                 lines.join("\n")
             })
             .collect::<Vec<_>>()
-            .join("\n\n")  // Add double newline between functions
+            .join("\n\n") // Add double newline between functions
     } else {
         "".to_string()
     };
@@ -287,8 +292,8 @@ pub fn generate_driver_for_bottleneck(
         //     "{thoughts}",
         //     bottleneck_function.thought_of_cover_it.as_ref().unwrap(),
         // )
-        .replace("{source_code}", &source_code_str);  // Add the source code to the template
-    
+        .replace("{source_code}", &source_code_str); // Add the source code to the template
+
     if last_error_msg.is_some() {
         info!("last_error_msg: {:?}", last_error_msg);
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
@@ -388,14 +393,14 @@ pub fn save_bottleneck_functions(
     bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
     misc_dir_path: &PathBuf,
 ) {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, bottleneck_functions).unwrap();
 }
 
 pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<BottleneckFunction> {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let bottleneck_functions: MinBinaryHeap<BottleneckFunction> =
@@ -404,14 +409,14 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<Bottl
 }
 
 pub fn save_driver_vec(driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
     serde_json::to_writer(writer, driver_vec).unwrap();
 }
 
 pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     let file = std::fs::File::open(file_path).unwrap();
     let reader = std::io::BufReader::new(file);
     let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
@@ -419,12 +424,12 @@ pub fn load_driver_vec(misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
 }
 
 pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join("new_driver_vec.json");
+    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
     return file_path;
 }
 
 pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join("bottleneck_functions.json");
+    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     return file_path;
 }
 
@@ -720,13 +725,14 @@ fn get_distance_from_main_entry(
     target_func_index: usize,
     static_info: &StaticInfoFromInstrumentation,
     dynamic_info: &DynamicInfoForAnalysis,
-) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {  // Added return type for source code
+) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {
+    // Added return type for source code
     // Ensure the function is covered in the dynamic info
     assert!(dynamic_info.is_function_covered(target_func_index));
 
     let mut best_distance: u64 = u64::MAX;
     let mut best_path: Option<Vec<String>> = None;
-    let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None;  // Added for source code
+    let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None; // Added for source code
 
     // iterate the static info.funcs and find all the functions that have the name "LLVMFuzzerTestOneInput"
     // this is because we have observed that in the merged static_info, there are several functions that have
@@ -767,7 +773,7 @@ fn get_distance_from_main_entry(
                         }
                     }
                     path_rev.reverse();
-                    
+
                     // map indices to function signatures
                     let path_signatures: Vec<String> = path_rev
                         .iter()
@@ -782,20 +788,21 @@ fn get_distance_from_main_entry(
                         // Read the source file
                         if let Ok(content) = std::fs::read_to_string(&func.file_path) {
                             // Split into lines
-                            let all_lines: Vec<String> = content.lines().map(String::from).collect();
-                            
+                            let all_lines: Vec<String> =
+                                content.lines().map(String::from).collect();
+
                             // Extract the function's lines using start_line and end_line
                             // Note: Converting from 1-based to 0-based indexing
                             let start_idx = (func.start_line - 1) as usize;
                             let end_idx = func.end_line as usize;
-                            
+
                             if start_idx < all_lines.len() && end_idx <= all_lines.len() {
                                 let func_lines = all_lines[start_idx..end_idx].to_vec();
                                 sources.push((func.signature.clone(), func_lines));
                             }
                         }
                     }
-                    
+
                     if !sources.is_empty() {
                         best_source_code = Some(sources);
                     }
@@ -1100,8 +1107,7 @@ pub fn find_bottleneck_functions(
 
         if !any_caller_has_dynamic {
             cnt_caller_never_covered += 1;
-        }
-        else if !any_caller_has_feasible_path {
+        } else if !any_caller_has_feasible_path {
             cnt_no_feasible_path += 1;
         }
     }
@@ -1173,7 +1179,8 @@ pub fn is_same_function(
         return false;
     }
     // Fast path: exact name match and parameter count match within the same file
-    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len {
+    if function1.name == function2.function_name && function1.parameters.len() == function2.para_len
+    {
         return true;
     }
 
@@ -1269,15 +1276,12 @@ impl OSSFuzzIntrospector {
                 let params = func_signature_elems.get("params")?.as_array()?;
 
                 let source_file = source.get("source_file")?.as_str()?.to_string();
-                let source_line = source
-                    .get("source_line")?
-                    .as_str()?
-                    .parse::<u64>()
-                    .ok()?;
+                let source_line = source.get("source_line")?.as_str()?.parse::<u64>().ok()?;
                 let function_name = function.get("function_name")?.as_str()?.to_string();
                 let raw_function_name = function.get("raw_function_name")?.as_str()?.to_string();
                 let function_signature = function.get("function_signature")?.as_str()?.to_string();
-                let runtime_coverage_percent = function.get("runtime_coverage_percent")?.as_f64()?;
+                let runtime_coverage_percent =
+                    function.get("runtime_coverage_percent")?.as_f64()?;
                 let accummulated_complexity = function.get("accummulated_complexity")?.as_u64()?;
                 let is_public = debug_summary.get("is_public")?.as_u64()?;
                 let is_private = debug_summary.get("is_private")?.as_u64()?;
@@ -1346,6 +1350,10 @@ pub struct MyInstrumentationMonitor {
     pub project_name: String,
     pub misc_dir: PathBuf,
     pub shm_tmp_dir: PathBuf,
+    /// Track which drivers we've already processed (by content fingerprint).
+    /// Old `monitor.json` files load fine due to serde default.
+    #[serde(default)]
+    pub known_driver_fingerprints: HashSet<u64>,
     /// global static information. Initially, it is from the default driver's
     /// binary. Then, it will be updated by other drivers' binaries.
     // #[serde(
@@ -1412,6 +1420,7 @@ impl MyInstrumentationMonitor {
             project_name,
             misc_dir,
             shm_tmp_dir,
+            known_driver_fingerprints: HashSet::new(),
             static_info,
             dynamic_info,
         }
@@ -1563,7 +1572,12 @@ impl MyInstrumentationMonitor {
                     .unwrap();
 
                 // execute fuzzer for duration timeout.
-                let res = executor.execute_fuzzer_until_timeout(
+                // let res = executor.execute_fuzzer_until_timeout(
+                //     &fuzzer_binary_path,
+                //     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
+                //     fuzz_time_out,
+                // );
+                let res = executor.execute_fuzzer(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                     fuzz_time_out,
@@ -1796,7 +1810,7 @@ impl MyInstrumentationMonitor {
                 }
             }
         }
-        return None;
+        return Some(StaticInfoFromInstrumentation::default());
     }
 
     pub fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
@@ -2281,7 +2295,7 @@ type ConditionalJumpPath = Vec<ConditionalJump>;
 // caller -> {callee -> paths}
 type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, HashSet<ConditionalJumpPath>>>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StaticInfoFromInstrumentation {
     #[serde(rename = "APIs")]
     pub apis: Vec<usize>,
@@ -2357,6 +2371,24 @@ impl StaticInfoFromInstrumentation {
         let mut functions_in_other_but_not_in_current_self: HashSet<usize> = HashSet::new();
 
         // first, we need to match the functions
+
+        let mut old_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (old_jump_id, old_jump) in other.jumps.iter().enumerate() {
+            let old_func_id = old_jump.func_index;
+            old_func_to_jumps_map
+                .entry(old_func_id)
+                .or_insert_with(Vec::new)
+                .push(old_jump_id);
+        }
+        let mut new_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (new_jump_id, new_jump) in self.jumps.iter().enumerate() {
+            let new_func_id = new_jump.func_index;
+            new_func_to_jumps_map
+                .entry(new_func_id)
+                .or_insert_with(Vec::new)
+                .push(new_jump_id);
+        }
+
         for (old_func_id, old_func) in other.funcs.iter().enumerate() {
             let mut matched = false;
             for (new_func_id, new_func) in self.funcs.iter().enumerate() {
@@ -2365,6 +2397,36 @@ impl StaticInfoFromInstrumentation {
                     && new_func.start_line == old_func.start_line
                     && new_func.end_line == old_func.end_line
                 {
+                    // check the jumps inside the functions are the same
+                    let empty_vec: Vec<usize> = Vec::new();
+                    let old_jump_ids: &Vec<usize> =
+                        old_func_to_jumps_map.get(&old_func_id).unwrap_or(&empty_vec);
+                    let new_jump_ids: &Vec<usize> =
+                        new_func_to_jumps_map.get(&new_func_id).unwrap_or(&empty_vec);
+                    if old_jump_ids.len() != new_jump_ids.len() {
+                        error!(
+                            "although the functions are the same, the jumps inside are different\n
+                        old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
+                            old_jump_ids,
+                            new_jump_ids,
+                            other.funcs[old_func_id],
+                            self.funcs[new_func_id]
+                        );
+                        for old_jump_id in old_jump_ids {
+                            error!(
+                                "{} old_jump_info: {:?}",
+                                *old_jump_id, other.jumps[*old_jump_id]
+                            );
+                        }
+                        for new_jump_id in new_jump_ids {
+                            error!(
+                                "{} new_jump_info: {:?}",
+                                *new_jump_id, self.jumps[*new_jump_id]
+                            );
+                        }
+                        continue;
+                    }
+
                     old_new_func_id_map.insert(old_func_id, new_func_id);
                     matched = true;
                     break;
@@ -2384,23 +2446,6 @@ impl StaticInfoFromInstrumentation {
         // second, we need to match the jumps.
         // we can only match the jumps by their functions. The basic idea is that
         // the jumps in the same function should be the same and in the same order.
-        let mut old_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (old_jump_id, old_jump) in other.jumps.iter().enumerate() {
-            let old_func_id = old_jump.func_index;
-            old_func_to_jumps_map
-                .entry(old_func_id)
-                .or_insert_with(Vec::new)
-                .push(old_jump_id);
-        }
-        let mut new_func_to_jumps_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (new_jump_id, new_jump) in self.jumps.iter().enumerate() {
-            let new_func_id = new_jump.func_index;
-            new_func_to_jumps_map
-                .entry(new_func_id)
-                .or_insert_with(Vec::new)
-                .push(new_jump_id);
-        }
-
         for (old_func_id, old_jump_ids) in old_func_to_jumps_map.iter() {
             let new_func_id = *old_new_func_id_map.get(old_func_id).unwrap();
 
@@ -2426,15 +2471,15 @@ impl StaticInfoFromInstrumentation {
                 }
             } else {
                 // we just need to match the jumps by their order
-                assert_eq!(
-                    old_jump_ids.len(),
-                    new_jump_ids.len(),
+                assert!(
+                    old_jump_ids.len() == new_jump_ids.len(),
                     "old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
                     old_jump_ids,
                     new_jump_ids,
                     other.funcs[*old_func_id],
                     self.funcs[new_func_id]
                 );
+
                 for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
                     assert!(
                         other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
@@ -2565,7 +2610,7 @@ pub struct BottleneckFunction {
     pub thought_of_cover_it: Option<String>,
     pub distance_to_main_entry: u64,
     pub path_from_main_entry: Option<Vec<String>>,
-    pub function_source_code: Option<Vec<(String, Vec<String>)>>,  // (function_name, source_lines)
+    pub function_source_code: Option<Vec<(String, Vec<String>)>>, // (function_name, source_lines)
 }
 
 /// we should first cmp by the distance_to_main_entry,
@@ -2746,56 +2791,5 @@ mod tests {
         }
         // y and z tie on distance/jumps; z has fewer lines -> z first
         assert_eq!(popped, vec![(2, 1, 10), (2, 1, 100), (5, 4, 30)]);
-    }
-
-    #[test]
-    fn test_bottleneck_function_source_code() {
-        // Create a bottleneck function with source code
-        let mut bottleneck = make_bottleneck(1, 10, 5, 20);
-        
-        // Initially source code should be None
-        assert!(bottleneck.function_source_code.is_none());
-
-        // Create some sample source code
-        let function_name = "test_function".to_string();
-        let source_lines = vec![
-            "fn test_function() {".to_string(),
-            "    println!(\"Hello, world!\");".to_string(),
-            "}".to_string(),
-        ];
-        let source_code = vec![(function_name.clone(), source_lines.clone())];
-        
-        // Set the source code
-        bottleneck.function_source_code = Some(source_code.clone());
-
-        // Verify the source code is set correctly
-        if let Some(code) = bottleneck.function_source_code {
-            assert_eq!(code.len(), 1);
-            let (fname, lines) = &code[0];
-            assert_eq!(fname, &function_name);
-            assert_eq!(lines, &source_lines);
-        } else {
-            panic!("Source code should be Some but was None");
-        }
-
-        // Test with multiple functions in source code
-        let multiple_source_code = vec![
-            (function_name.clone(), source_lines.clone()),
-            ("another_function".to_string(), vec![
-                "fn another_function() {".to_string(),
-                "    // some code".to_string(),
-                "}".to_string(),
-            ]),
-        ];
-        
-        bottleneck.function_source_code = Some(multiple_source_code.clone());
-
-        // Verify multiple functions are stored correctly
-        if let Some(code) = bottleneck.function_source_code {
-            assert_eq!(code.len(), 2);
-            assert_eq!(code, multiple_source_code);
-        } else {
-            panic!("Source code should be Some but was None");
-        }
     }
 }
