@@ -130,7 +130,7 @@ pub const COVERAGE_FLAGS: [&str; 10] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
-pub const ASAN_OPTIONS: [&str; 2] = ["exitcode=168", "alloc_dealloc_mismatch=0"];
+pub const ASAN_OPTIONS: [&str; 3] = ["exitcode=168", "alloc_dealloc_mismatch=0", "detect_leaks=0"];
 
 pub fn get_openai_model_name() -> String {
     OPENAI_MODEL_NAME.get().unwrap().to_string()

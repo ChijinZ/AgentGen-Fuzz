@@ -336,12 +336,12 @@ impl Executor {
         
         // disable leak detection
         // extra_args.push(OsString::from(format!("-detect_leaks=0")));
-        let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
+        // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let mut child = self.spawn(
             fuzzer,
             extra_args,
-            extra_env,
+            vec![],
             None,
             Some(std::fs::File::create(&log_file)?.into()),
             false,
@@ -430,7 +430,7 @@ impl Executor {
         }
         // disable leak detection
         // base_args.push(OsString::from(format!("-detect_leaks=0")));
-        let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
+        // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let start_time = std::time::Instant::now();
         loop {
@@ -448,7 +448,7 @@ impl Executor {
             let mut child = self.spawn(
                 fuzzer,
                 base_args.clone(),
-                extra_env.clone(),
+                vec![],
                 None,
                 Some(stderr_file.into()),
                 false,
