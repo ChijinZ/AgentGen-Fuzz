@@ -24,11 +24,12 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/bzip2.tar.gz bzip2.tar.gz
         tar -xvf bzip2.tar.gz && rm bzip2.tar.gz
     else
-        git clone --depth 1 https://github.com/file/file.git
+        git clone  https://github.com/file/file.git
         git clone --depth 1 https://github.com/facebook/zstd.git
         git clone --depth 1 https://github.com/lz4/lz4.git
         git clone --depth 1 https://github.com/libarchive/bzip2.git
         pushd file
+	git checkout FILE5_45
         git clone --depth 1 https://github.com/DavidKorczynski/binary-samples.git
         git clone --depth 1 https://github.com/corkami/pocs
         wget https://github.com/google/oss-fuzz/raw/master/projects/file/fuzzer_temp_file.h

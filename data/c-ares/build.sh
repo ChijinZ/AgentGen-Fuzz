@@ -14,7 +14,10 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/${PROJECT_NAME}.tar.gz ${PROJECT_NAME}.tar.gz
         tar -xvf ${PROJECT_NAME}.tar.gz && rm ${PROJECT_NAME}.tar.gz
     else
-        git clone --depth 1 https://github.com/c-ares/c-ares.git
+        git clone  https://github.com/c-ares/c-ares.git
+	pushd c-ares
+	git checkout cares-1_20_0
+	popd
     fi
 }
 
