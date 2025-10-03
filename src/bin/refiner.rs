@@ -450,6 +450,14 @@ fn generate_drivers_from_bottlenecks(
             let permit = semaphore.clone();
             let mut cloned_file = llm_record_file.try_clone().unwrap();
             let static_info = static_info_cloned.clone();
+            
+            // Get driver paths before spawning the async task
+            let (driver_path_cc, driver_path_c) = shared_monitor.with(|m| {
+                let path_cc = m.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);
+                let path_c = m.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &Some("c".to_string()));
+                (path_cc, path_c)
+            });
+            
             let shared_deopt = SharedMutRw {
                 ptr: shared_deopt.ptr,
                 lock: Arc::clone(&shared_deopt.lock),
@@ -464,10 +472,6 @@ fn generate_drivers_from_bottlenecks(
                 ptr: shared_exec.ptr,
                 _marker: std::marker::PhantomData,
             };
-            let shared_monitor = SharedRef {
-                ptr: shared_monitor.ptr,
-                _marker: std::marker::PhantomData,
-            };
 
             join_set.spawn(async move {
                 let _p = permit.acquire_owned().await.unwrap();
@@ -479,17 +483,16 @@ fn generate_drivers_from_bottlenecks(
 
                 while refine_iteration < MAX_REFINE_ITERATION {
                     refine_iteration += 1;
-                    let driver_from_llm_result = shared_monitor.with(|m|
-                        generate_driver_for_bottleneck(
-                            &bottleneck,
-                            &static_info,
-                            m,
-                            &mut cloned_file,
-                            &last_err_msg,
-                            &last_err_program,
-                            &last_thought,
-                        )
-                    );
+                    let driver_from_llm_result = generate_driver_for_bottleneck(
+                        &bottleneck,
+                        &static_info,
+                        driver_path_cc.clone(),
+                        driver_path_c.clone(),
+                        &mut cloned_file,
+                        &last_err_msg,
+                        &last_err_program,
+                        &last_thought,
+                    ).await;
                     let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
                         Ok(v) => v,
                         Err(e) => { warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e); continue; }

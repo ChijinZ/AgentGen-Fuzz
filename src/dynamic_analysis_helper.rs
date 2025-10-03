@@ -180,10 +180,11 @@ pub fn extract_useful_error_message(s: &str) -> Option<String> {
     }
 }
 
-pub fn generate_driver_for_bottleneck(
+pub async fn generate_driver_for_bottleneck(
     bottleneck_function: &BottleneckFunction,
     static_info: &StaticInfoFromInstrumentation,
-    monitor: &MyInstrumentationMonitor,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
     prompt_record_file: &mut std::fs::File,
     last_error_msg: &Option<String>,
     last_error_program: &Option<String>,
@@ -192,13 +193,9 @@ pub fn generate_driver_for_bottleneck(
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
-    let mut driver_path: PathBuf = monitor
-        .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
+    let mut driver_path: PathBuf = driver_path_cc;
     if !driver_path.exists() {
-        driver_path = monitor.get_driver_file_path_for_monitor(
-            bottleneck_function.most_relevant_driver_id,
-            &Some("c".to_string()),
-        );
+        driver_path = driver_path_c;
     }
 
     // open driver file and get the driver content
@@ -353,9 +350,8 @@ pub fn generate_driver_for_bottleneck(
         )
     });
 
-    let rt = get_shared_runtime();
-    let llm_result = rt
-        .block_on(request::openai::get_chat_response(req))
+    let llm_result = request::openai::get_chat_response(req)
+        .await
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: String = llm_result.choices[0]
         .message
@@ -1627,7 +1623,7 @@ impl MyInstrumentationMonitor {
         return dir_path;
     }
 
-    fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
+    pub fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
         let tmp_path = self.get_driver_file_path_tmp_for_monitor(program_id);
         let ext_str = match ext {
             Some(ext) => ext,
