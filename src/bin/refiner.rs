@@ -37,7 +37,7 @@ use prompt_fuzz::{
     program::Program,
 };
 use prompt_fuzz::{program, request};
-// use rayon::prelude::*;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -1093,42 +1093,71 @@ fn check_and_save_and_update_for_programs(
     }
 
     // collect coverage of each driver, and put them into the seed queue
-    for driver in usable_drivers.iter_mut() {
-        match deopt.save_succ_program(&driver) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("save succ program failed: {:?}", err);
-                continue;
+    // use SharedMut to protect shared state for parallel processing
+    let deopt_lock = Arc::new(Mutex::new(()));
+    let observer_lock = Arc::new(Mutex::new(()));
+    let deopt_shared = SharedMut::new(deopt as *mut Deopt, deopt_lock);
+    let observer_shared = SharedMut::new(observer as *mut Observer, observer_lock);
+    
+    usable_drivers.par_iter_mut().for_each(|driver| {
+        // save_succ_program needs deopt access
+        deopt_shared.with_mut(|deopt| {
+            match deopt.save_succ_program(&driver) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("save succ program failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        let coverage = match deopt.get_seed_coverage(driver.id) {
-            Ok(coverage) => coverage,
-            Err(err) => {
-                error!("get seed coverage failed: {:?}", err);
-                continue;
+        });
+        
+        let coverage = deopt_shared.with_mut(|deopt| {
+            match deopt.get_seed_coverage(driver.id) {
+                Ok(coverage) => Some(coverage),
+                Err(err) => {
+                    error!("get seed coverage failed: {:?}", err);
+                    None
+                }
             }
+        });
+        
+        let coverage = match coverage {
+            Some(c) => c,
+            None => return,
         };
 
         // check if the driver has unique branches, update its quality score, put it
         // into the seed queue, and update the covered branches the observer maintains
-        let unique_branches = observer.has_unique_branch(&coverage);
+        let unique_branches = observer_shared.with_mut(|observer| {
+            observer.has_unique_branch(&coverage)
+        });
+        
         let has_new = !unique_branches.is_empty();
-        match driver.update_quality(unique_branches, &deopt) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("update quality failed: {:?}", err);
-                continue;
+        
+        deopt_shared.with_mut(|deopt| {
+            match driver.update_quality(unique_branches, &deopt) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("update quality failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("update seed queue failed: {:?}", err);
-                continue;
+        });
+        
+        deopt_shared.with_mut(|deopt| {
+            match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("update seed queue failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        observer.merge_coverage(&coverage);
-    }
+        });
+        
+        observer_shared.with_mut(|observer| {
+            observer.merge_coverage(&coverage);
+        });
+    });
 
     return usable_drivers;
 }
@@ -1544,12 +1573,13 @@ fn main() -> Result<()> {
         })
         .collect();
 
-    refined_driver_programs.extend(api_based_new_drivers.iter().map(|bottleneck_and_driver| {
-        let succ_path = deopt
-            .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
-            .unwrap();
-        Program::load_from_path(&succ_path).unwrap()
-    }));
+    // refined_driver_programs.extend(api_based_new_drivers.iter().map(|bottleneck_and_driver| {
+    //     let succ_path = deopt
+    //         .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+    //         .unwrap();
+    //     Program::load_from_path(&succ_path).unwrap()
+    // }));
+    
     // run drivers for a while to collect their coverage
     let _t_stage = stage_begin("Run refined drivers and collect dynamic info");
     instrumention_monitor.run_drivers_and_collect_dynamic_info(
