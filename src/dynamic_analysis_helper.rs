@@ -1741,7 +1741,7 @@ impl MyInstrumentationMonitor {
                 //     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 //     fuzz_time_out,
                 // );
-                let res = executor.execute_fuzzer(
+                let res = executor.execute_fuzzer_long_term_with_fork(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                     fuzz_time_out,
