@@ -1273,6 +1273,8 @@ fn main() -> Result<()> {
     // record timings for each step
     let mut time_initial_driver_read_secs: u64 = 0;
     let mut time_initial_dynamic_collection_secs: u64 = 0;
+    let mut time_api_based_driver_read_secs: u64 = 0;
+    let mut time_api_based_dynamic_collection_secs: u64 = 0;
     let mut time_find_bottleneck_secs: u64 = 0;
     let mut time_generate_new_drivers_secs: u64 = 0;
     let mut time_generate_api_based_new_drivers_secs: u64 = 0;
@@ -1281,6 +1283,7 @@ fn main() -> Result<()> {
     // record coverage counts
     let covered_branches_before_refine: u64;
     let covered_branches_after_refine: u64;
+    let covered_branches_after_api_based_driver_extraction: u64;
     let total_branches: u64;
 
     // test OpenAI connection
@@ -1299,6 +1302,9 @@ fn main() -> Result<()> {
     let target_library: String = get_library_name();
     info!("target_library: {:?}", target_library);
     let mut deopt: Deopt = Deopt::new(target_library.clone())?;
+    let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
+    let storage: MiscStorage = MiscStorage::new(misc_path.clone());
+    let mut llm_record_file: File = storage.open_llm_record_append()?;
     let all_headers = get_library_headers(&deopt)?;
     info!("all headers: {:?}", all_headers);
 
@@ -1353,37 +1359,6 @@ fn main() -> Result<()> {
         load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
     }
 
-    let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
-    let storage: MiscStorage = MiscStorage::new(misc_path.clone());
-    let bottleneck_path: PathBuf = storage.bottleneck_path();
-    let mut llm_record_file: File = storage.open_llm_record_append()?;
-
-    // find the uncovered *bottleneck functions* that can largely increase
-    // coverage while likely covered by existing APIs
-    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
-    {
-        let _t_stage = stage_begin("Bottleneck load");
-        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
-            storage.load_bottleneck_functions();
-        info!("load bottleneck functions from {:?}", bottleneck_path);
-        stage_end("Bottleneck load", _t_stage);
-        bottleneck_prior_queue
-    } else {
-        let _t_stage = stage_begin("Bottleneck discovery");
-        let bottleneck_prior_queue = find_bottleneck_functions(
-            &introspector,
-            &instrumention_monitor,
-            BRANCH_DISTANCE_THRESHOLD,
-            USEFUL_BOTTLENECK_THRESHOLD,
-            &mut llm_record_file,
-        );
-        storage.save_bottleneck_functions(&bottleneck_prior_queue);
-        time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
-        stage_end("Bottleneck discovery", _t_stage);
-        info!("save bottleneck functions to {:?}", bottleneck_path);
-        bottleneck_prior_queue
-    };
-
     let current_cov = observer.dump_global_states();
     info!("coverage before refine: {:?}", current_cov);
     {
@@ -1391,10 +1366,6 @@ fn main() -> Result<()> {
         covered_branches_before_refine = covered as u64;
     }
 
-    // assert!(
-    //     !bottleneck_prior_queue.is_empty(),
-    //     "no bottleneck functions found"
-    // );
     // API_COVERAGE BASED Driver generation
     let api_based_new_driver_vec_path: PathBuf = storage.api_based_driver_vec_path();
     let _t_stage = stage_begin("Load API coverage generated new drivers");
@@ -1430,9 +1401,102 @@ fn main() -> Result<()> {
     };
 
     info!(
-        "save new driver statuses to {:?}",
+        "save new api_based driver statuses to {:?}",
         api_based_new_driver_vec_path
     );
+    info!(
+        "persist new api_based drivers to {:?} for better presentation",
+        misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
+    );
+    persist_new_drivers(
+        config::API_BASED_NEW_DRIVERS_DIR_NAME,
+        &api_based_new_drivers,
+        &deopt,
+        &misc_path,
+    );
+
+    let api_coverage_path: PathBuf = storage.api_coverage_path(); // 没想好写啥，，，
+    if !api_coverage_path.exists() {
+        let _t_stage = stage_begin("API based driver extraction");
+        let api_dir = misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME);
+        let drivers: Vec<Program> = extract_drivers_from_dir(&api_dir, &mut deopt)?;
+        info!("loaded {} API-based drivers from {:?}", drivers.len(), api_dir);
+        for d in drivers.iter() {
+            info!("api-based driver loaded: id={} ext={:?}", d.id, d.ext);
+        }
+        time_api_based_driver_read_secs = _t_stage.elapsed().as_secs();
+        // compile and run each driver to make sure they are correct, and collect their coverage
+        let mut usable_drivers: Vec<Program> =
+            check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
+        stage_end("API based driver  extraction", _t_stage);
+        let _t_stage = stage_begin("API based driver dynamic collection");
+        info!("usable API-based drivers: {}/{}", usable_drivers.len(), drivers.len());
+        for d in usable_drivers.iter() {
+            info!("usable api-based driver: id={} ext={:?}", d.id, d.ext);
+        }
+        // run each driver for a while to collect their corpus,
+        // and then use the corpus to collect dynamic information.
+        // In this way, for each driver, we can collect the dynamic information
+        let _timer_start = std::time::Instant::now();
+        instrumention_monitor.run_drivers_and_collect_dynamic_info(
+            &usable_drivers,
+            &executor,
+            &deopt,
+            NORMAL_FUZZ_TIME_OUT,
+        );
+        time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
+        stage_end("API based driver dynamic collection", _t_stage);
+
+        // update the observer with the new coverage
+        for driver in usable_drivers.iter_mut() {
+            update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
+        }
+
+        save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
+        // storage.save_api_coverage(&observer.get_api_covered_status());
+    } else {
+        load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
+        // let cached = storage.load_api_coverage();
+        // info!("loaded cached api coverage entries: {}", cached.len());
+    }
+
+    info!("coverage after API based driver extraction: {:?}", current_cov);
+    {
+        let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
+        covered_branches_after_api_based_driver_extraction = covered as u64;
+    }
+
+    // find the uncovered *bottleneck functions* that can largely increase
+    // coverage while likely covered by existing APIs
+    let bottleneck_path: PathBuf = storage.bottleneck_path();
+    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
+    {
+        let _t_stage = stage_begin("Bottleneck load");
+        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
+            storage.load_bottleneck_functions();
+        info!("load bottleneck functions from {:?}", bottleneck_path);
+        stage_end("Bottleneck load", _t_stage);
+        bottleneck_prior_queue
+    } else {
+        let _t_stage = stage_begin("Bottleneck discovery");
+        let bottleneck_prior_queue = find_bottleneck_functions(
+            &introspector,
+            &instrumention_monitor,
+            BRANCH_DISTANCE_THRESHOLD,
+            USEFUL_BOTTLENECK_THRESHOLD,
+            &mut llm_record_file,
+        );
+        storage.save_bottleneck_functions(&bottleneck_prior_queue);
+        time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
+        stage_end("Bottleneck discovery", _t_stage);
+        info!("save bottleneck functions to {:?}", bottleneck_path);
+        bottleneck_prior_queue
+    };
+
+    // assert!(
+    //     !bottleneck_prior_queue.is_empty(),
+    //     "no bottleneck functions found"
+    // );
 
     let new_driver_vec_path: PathBuf = storage.driver_vec_path();
     let new_drivers: Vec<BottleneckAndDriver> = if new_driver_vec_path.exists() {
@@ -1488,17 +1552,6 @@ fn main() -> Result<()> {
     persist_new_drivers(
         config::NEW_DRIVERS_DIR_NAME,
         &new_drivers,
-        &deopt,
-        &misc_path,
-    );
-
-    info!(
-        "persist new drivers to {:?} for better presentation",
-        misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
-    );
-    persist_new_drivers(
-        config::API_BASED_NEW_DRIVERS_DIR_NAME,
-        &api_based_new_drivers,
         &deopt,
         &misc_path,
     );
@@ -1599,6 +1652,8 @@ fn main() -> Result<()> {
         "timings_secs": {
             "initial_driver_read": time_initial_driver_read_secs,
             "initial_dynamic_collection": time_initial_dynamic_collection_secs,
+            "api_based_driver_read": time_api_based_driver_read_secs,
+            "api_based_dynamic_collection": time_api_based_dynamic_collection_secs,
             "bottleneck_discovery": time_find_bottleneck_secs,
             "api_based_driver_generation": time_generate_api_based_new_drivers_secs,
             "driver_generation": time_generate_new_drivers_secs,
@@ -1606,6 +1661,7 @@ fn main() -> Result<()> {
         },
         "coverage": {
             "covered_before_refine": covered_branches_before_refine,
+            "covered_after_api_based_driver_extraction": covered_branches_after_api_based_driver_extraction,
             "covered_after_refine": covered_branches_after_refine,
             "total_branches": total_branches
         },
