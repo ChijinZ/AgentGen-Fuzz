@@ -22,7 +22,7 @@ use crate::{
     config::{self, get_library_name},
     deopt::Deopt,
     execution::Executor,
-    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, Program},
+    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, transform::Transformer, Program},
     request::{self, openai::strip_code_wrapper},
 };
 // use memmap::{Mmap, MmapOptions};
@@ -1699,6 +1699,22 @@ impl MyInstrumentationMonitor {
             content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
             content.push_str(&program.serialize());
             std::fs::write(&temp_path, content).unwrap();
+
+            if let Ok(mut transformer) = Transformer::new(&temp_path, &deopt) {
+                match transformer.add_fd_sanitizer() {
+                    Ok(_) => {}
+                    Err(err) => {
+                        error!("failed to add fd sanitizer: {:?}", err);
+                    }
+                }
+                match transformer.preprocess() {
+                    Ok(_) => {}
+                    Err(err) => {
+                        error!("failed to preprocess: {:?}", err);
+                    }
+                }
+            }
+
             driver_paths.push(temp_path);
         }
 
