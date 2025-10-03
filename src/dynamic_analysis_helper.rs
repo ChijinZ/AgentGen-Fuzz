@@ -1642,6 +1642,12 @@ impl MyInstrumentationMonitor {
         return file_path;
     }
 
+    pub fn get_driver_cov_profdata_path(&self, program_id: usize) -> PathBuf {
+        let work_dir = self.get_program_dir_for_monitor(program_id);
+        let profdata_path = crate::deopt::Deopt::get_coverage_file_by_dir(&work_dir);
+        return profdata_path;
+    }
+
     fn get_driver_file_path_tmp_for_monitor(&self, program_id: usize) -> PathBuf {
         let file_name = format!("id_{number:>0width$}.tmp", number = program_id, width = 6);
         let file_path: PathBuf = self
@@ -1654,6 +1660,12 @@ impl MyInstrumentationMonitor {
         let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
         let normal_binary_path: PathBuf = driver_path.with_extension("out");
         return normal_binary_path;
+    }
+
+    fn get_driver_cov_binary_path(&self, program_id: usize) -> PathBuf {
+        let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
+        let cov_binary_path: PathBuf = driver_path.with_extension("cov.out");
+        return cov_binary_path;
     }
 
     fn get_normal_run_corpus_dir(&self, program_id: usize) -> PathBuf {
@@ -1728,6 +1740,7 @@ impl MyInstrumentationMonitor {
             .par_iter()
             .for_each(|(driver, driver_path)| {
                 let fuzzer_binary_path: PathBuf = self.get_driver_normal_binary_path(driver.id);
+                let cov_fuzzer_binary_path: PathBuf = self.get_driver_cov_binary_path(driver.id);
                 let corpus_dir: PathBuf = self.get_normal_run_corpus_dir(driver.id);
 
                 executor
@@ -1735,6 +1748,14 @@ impl MyInstrumentationMonitor {
                         vec![driver_path],
                         &fuzzer_binary_path,
                         crate::execution::Compile::FUZZER,
+                    )
+                    .unwrap();
+
+                executor
+                    .compile(
+                        vec![driver_path],
+                        &cov_fuzzer_binary_path,
+                        crate::execution::Compile::COVERAGE,
                     )
                     .unwrap();
 
@@ -1759,9 +1780,27 @@ impl MyInstrumentationMonitor {
                 let start_time = std::time::Instant::now();
                 let cov_res = executor.collect_code_coverage(
                     Some(driver_path),
-                    &fuzzer_binary_path,
+                    &cov_fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 );
+                // the coverage profile data is stored in the "misc/monitor_normal_fuzz/program_id/default.profdata"
+                // we need to move it to the "work/idxxx/default.profdata", so that deopt.get_seed_coverage can find it, 
+                // and update_observer_and_queue_and_its_quality works.
+                let current_cov_profdata_path: PathBuf = self.get_driver_cov_profdata_path(driver.id);
+                if current_cov_profdata_path.exists() {
+                    let old_cov_profdata_path: PathBuf = deopt.get_seed_coverage_file(driver.id).unwrap();
+                    if old_cov_profdata_path.exists() {
+                        info!("update old coverage profile data from {:?} to {:?}", old_cov_profdata_path, current_cov_profdata_path);
+                        std::fs::remove_file(&old_cov_profdata_path).unwrap();
+                    } else {
+                        info!("old coverage profile data not found, copy from {:?} to {:?}", current_cov_profdata_path, old_cov_profdata_path);
+                    }
+                    std::fs::copy(&current_cov_profdata_path, &old_cov_profdata_path).unwrap();
+                    std::fs::remove_file(&current_cov_profdata_path).unwrap();
+                } else {
+                    warn!("coverage profile data not found after running driver over a while: {:?}", current_cov_profdata_path);
+                }
+
                 if let Err(err) = cov_res {
                     info!(
                         "id: {}, error: {:?}, time: {:?}",
