@@ -426,13 +426,15 @@ impl CFG {
         let mut max_callee_path: Vec<usize> = Vec::new();
         let mut equ_max_len_callee_paths: Vec<Vec<usize>> = Vec::new();
 
-        let mut worklist: WorkList<(CFGBlock, Vec<usize>)> = WorkList::new();
+        let mut worklist: WorkList<(CFGBlock, Vec<usize>, HashSet<String>)> = WorkList::new();
         let entry = self.get_entry_node()?;
         let entry_block = self.get_node_weight(entry)?;
-        worklist.push((entry_block, vec![]));
+        let mut initial_visited = HashSet::new();
+        initial_visited.insert(entry_block.get_ident());
+        worklist.push((entry_block, vec![], initial_visited));
 
         while !worklist.empty() {
-            let (cur_block, cur_calls) = worklist.pop();
+            let (cur_block, cur_calls, visited) = worklist.pop();
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_callee_path.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -448,7 +450,13 @@ impl CFG {
             let lines = [cur_calls, cur_block.get_call_lines()].concat();
             let childs = self.get_successors(&cur_block);
             for child in childs {
-                worklist.push((child, lines.clone()));
+                // Skip if this node has already been visited in the current path (cycle detection)
+                if visited.contains(&child.get_ident()) {
+                    continue;
+                }
+                let mut new_visited = visited.clone();
+                new_visited.insert(child.get_ident());
+                worklist.push((child, lines.clone(), new_visited));
             }
         }
         equ_max_len_callee_paths.dedup();
@@ -460,13 +468,15 @@ impl CFG {
         let mut max_caller: Vec<String> = Vec::new();
         let mut equ_max_len_caller: Vec<Vec<String>> = Vec::new();
 
-        let mut worklist: WorkList<(CFGBlock, Vec<String>)> = WorkList::new();
+        let mut worklist: WorkList<(CFGBlock, Vec<String>, HashSet<String>)> = WorkList::new();
         let entry = self.get_entry_node()?;
         let entry_block = self.get_node_weight(entry)?;
-        worklist.push((entry_block, vec![]));
+        let mut initial_visited = HashSet::new();
+        initial_visited.insert(entry_block.get_ident());
+        worklist.push((entry_block, vec![], initial_visited));
 
         while !worklist.empty() {
-            let (cur_block, cur_calls) = worklist.pop();
+            let (cur_block, cur_calls, visited) = worklist.pop();
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_caller.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -482,7 +492,13 @@ impl CFG {
             let lines = [cur_calls, cur_block.get_caller()].concat();
             let childs = self.get_successors(&cur_block);
             for child in childs {
-                worklist.push((child, lines.clone()));
+                // Skip if this node has already been visited in the current path (cycle detection)
+                if visited.contains(&child.get_ident()) {
+                    continue;
+                }
+                let mut new_visited = visited.clone();
+                new_visited.insert(child.get_ident());
+                worklist.push((child, lines.clone(), new_visited));
             }
         }
         equ_max_len_caller.dedup();
