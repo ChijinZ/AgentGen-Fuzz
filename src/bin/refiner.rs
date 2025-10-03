@@ -1273,8 +1273,6 @@ fn main() -> Result<()> {
     // record timings for each step
     let mut time_initial_driver_read_secs: u64 = 0;
     let mut time_initial_dynamic_collection_secs: u64 = 0;
-    let mut time_api_based_driver_read_secs: u64 = 0;
-    let mut time_api_based_dynamic_collection_secs: u64 = 0;
     let mut time_find_bottleneck_secs: u64 = 0;
     let mut time_generate_new_drivers_secs: u64 = 0;
     let mut time_generate_api_based_new_drivers_secs: u64 = 0;
@@ -1396,69 +1394,48 @@ fn main() -> Result<()> {
         );
         stage_end("Generate new drivers based on API coverage", _t_stage);
         storage.save_api_based_driver_vec(&api_based_new_drivers);
+        info!(
+            "save new api_based driver statuses to {:?}",
+            api_based_new_driver_vec_path
+        );
         time_generate_api_based_new_drivers_secs = _t_stage.elapsed().as_secs();
+
+        
+        persist_new_drivers(
+            config::API_BASED_NEW_DRIVERS_DIR_NAME,
+            &api_based_new_drivers,
+            &deopt,
+            &misc_path,
+        );
+        info!(
+            "persist new api_based drivers to {:?} for better presentation",
+            misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
+        );
+
         api_based_new_drivers
     };
 
-    info!(
-        "save new api_based driver statuses to {:?}",
-        api_based_new_driver_vec_path
-    );
-    info!(
-        "persist new api_based drivers to {:?} for better presentation",
-        misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
-    );
-    persist_new_drivers(
-        config::API_BASED_NEW_DRIVERS_DIR_NAME,
-        &api_based_new_drivers,
+    let api_based_new_driver_programs: Vec<Program> = api_based_new_drivers.iter().map(|bottleneck_and_driver| {
+        let succ_path = deopt
+            .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+            .unwrap();
+        Program::load_from_path(&succ_path).unwrap()
+    }).collect();
+
+    let _t_stage = stage_begin("API based driver dynamic collection");
+    // run each driver for a while to collect their corpus,
+    // and then use the corpus to collect dynamic information.
+    // In this way, for each driver, we can collect the dynamic information
+    let _timer_start = std::time::Instant::now();
+    instrumention_monitor.run_drivers_and_collect_dynamic_info(
+        &api_based_new_driver_programs,
+        &executor,
         &deopt,
-        &misc_path,
+        NORMAL_FUZZ_TIME_OUT,
     );
+    let time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
+    stage_end("API based driver dynamic collection", _t_stage);
 
-    let api_coverage_path: PathBuf = storage.api_coverage_path(); // 没想好写啥，，，
-    if !api_coverage_path.exists() {
-        let _t_stage = stage_begin("API based driver extraction");
-        let api_dir = misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME);
-        let drivers: Vec<Program> = extract_drivers_from_dir(&api_dir, &mut deopt)?;
-        info!("loaded {} API-based drivers from {:?}", drivers.len(), api_dir);
-        for d in drivers.iter() {
-            info!("api-based driver loaded: id={} ext={:?}", d.id, d.ext);
-        }
-        time_api_based_driver_read_secs = _t_stage.elapsed().as_secs();
-        // compile and run each driver to make sure they are correct, and collect their coverage
-        let mut usable_drivers: Vec<Program> =
-            check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
-        stage_end("API based driver  extraction", _t_stage);
-        let _t_stage = stage_begin("API based driver dynamic collection");
-        info!("usable API-based drivers: {}/{}", usable_drivers.len(), drivers.len());
-        for d in usable_drivers.iter() {
-            info!("usable api-based driver: id={} ext={:?}", d.id, d.ext);
-        }
-        // run each driver for a while to collect their corpus,
-        // and then use the corpus to collect dynamic information.
-        // In this way, for each driver, we can collect the dynamic information
-        let _timer_start = std::time::Instant::now();
-        instrumention_monitor.run_drivers_and_collect_dynamic_info(
-            &usable_drivers,
-            &executor,
-            &deopt,
-            NORMAL_FUZZ_TIME_OUT,
-        );
-        time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
-        stage_end("API based driver dynamic collection", _t_stage);
-
-        // update the observer with the new coverage
-        for driver in usable_drivers.iter_mut() {
-            update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
-        }
-
-        save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
-        // storage.save_api_coverage(&observer.get_api_covered_status());
-    } else {
-        load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
-        // let cached = storage.load_api_coverage();
-        // info!("loaded cached api coverage entries: {}", cached.len());
-    }
 
     info!("coverage after API based driver extraction: {:?}", current_cov);
     {
@@ -1652,7 +1629,7 @@ fn main() -> Result<()> {
         "timings_secs": {
             "initial_driver_read": time_initial_driver_read_secs,
             "initial_dynamic_collection": time_initial_dynamic_collection_secs,
-            "api_based_driver_read": time_api_based_driver_read_secs,
+            // "api_based_driver_read": time_api_based_driver_read_secs,
             "api_based_dynamic_collection": time_api_based_dynamic_collection_secs,
             "bottleneck_discovery": time_find_bottleneck_secs,
             "api_based_driver_generation": time_generate_api_based_new_drivers_secs,
