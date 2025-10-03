@@ -1690,33 +1690,36 @@ impl MyInstrumentationMonitor {
         deopt: &Deopt,
         fuzz_time_out: u64,
     ) {
-        let mut driver_paths: Vec<PathBuf> = Vec::new();
-        for program in drivers.iter() {
-            let temp_path: PathBuf =
-                self.get_driver_file_path_for_monitor(program.id, &program.ext);
+        // parallel processing of driver file preparation
+        let driver_paths: Vec<PathBuf> = drivers
+            .par_iter()
+            .map(|program| {
+                let temp_path: PathBuf =
+                    self.get_driver_file_path_for_monitor(program.id, &program.ext);
 
-            let mut content: String = String::new();
-            content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
-            content.push_str(&program.serialize());
-            std::fs::write(&temp_path, content).unwrap();
+                let mut content: String = String::new();
+                content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
+                content.push_str(&program.serialize());
+                std::fs::write(&temp_path, content).unwrap();
 
-            if let Ok(mut transformer) = Transformer::new(&temp_path, &deopt) {
-                match transformer.add_fd_sanitizer() {
-                    Ok(_) => {}
-                    Err(err) => {
-                        error!("failed to add fd sanitizer: {:?}", err);
+                if let Ok(mut transformer) = Transformer::new(&temp_path, &deopt) {
+                    match transformer.add_fd_sanitizer() {
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!("failed to add fd sanitizer: {:?}", err);
+                        }
+                    }
+                    match transformer.preprocess() {
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!("failed to preprocess: {:?}", err);
+                        }
                     }
                 }
-                match transformer.preprocess() {
-                    Ok(_) => {}
-                    Err(err) => {
-                        error!("failed to preprocess: {:?}", err);
-                    }
-                }
-            }
 
-            driver_paths.push(temp_path);
-        }
+                temp_path
+            })
+            .collect();
 
         // normal execution for all drivers **in parallel**
         let normal_execution_tasks: Vec<(&Program, &PathBuf)> =
