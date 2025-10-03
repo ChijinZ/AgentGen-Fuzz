@@ -429,6 +429,11 @@ pub fn get_api_based_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBu
     return file_path;
 }
 
+pub fn get_api_coverage_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join(config::API_COVERAGE_PATH.to_string() + ".json");
+    return file_path;
+}
+
 pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
     let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     return file_path;
@@ -460,6 +465,10 @@ impl MiscStorage {
 
     pub fn driver_vec_path(&self) -> PathBuf {
         get_new_driver_vec_file_path(&self.base)
+    }
+
+    pub fn api_coverage_path(&self) -> PathBuf {
+        get_api_coverage_file_path(&self.base)
     }
 
     pub fn llm_record_path(&self) -> PathBuf {

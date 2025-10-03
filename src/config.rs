@@ -38,6 +38,8 @@ pub const NEW_DRIVERS_VEC: &str = "new_drivers_vec";
 
 pub const BOTTLENECK_FUNCTIONS: &str = "bottleneck_functions";
 
+pub const API_COVERAGE_PATH: &str = "api_based_driver_coverage";
+
 pub const REFINE_MAX_ITERS: usize = 3; // first time : api-coverage, afterall : bottleneck-fun
 
 pub const MUTATE_LINE: usize = 3;
