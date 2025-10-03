@@ -384,7 +384,7 @@ impl Executor {
         }
         let output = cmd.arg("-o").arg(profdata).output()?;
         if !output.status.success() {
-            eyre::bail!("obtain coverage from profraw fail! :{profraw_files:?}")
+            eyre::bail!("merge coverage from profraw  files fail! :{profraw_files:?}; cmd: {cmd:?}; error: {output:?}")
         }
         Ok(())
     }
