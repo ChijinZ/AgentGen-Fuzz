@@ -608,20 +608,20 @@ impl CFGBuilder {
 
         let mut worklist = WorkList::new();
         let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry);
         // Bread-first traversal to build graph.
         while !worklist.empty() {
             let curr = worklist.pop_front();
-            if visited.contains(&curr.borrow().get_ident()) {
-                continue;
-            }
             let curr_node = cfg.get_or_add_node(curr.borrow().to_cfg_block());
             for child in curr.borrow().get_succ() {
                 let child_node = cfg.get_or_add_node(child.borrow().to_cfg_block());
                 cfg.add_edge(curr_node, child_node);
-                worklist.push(child.clone());
+                // Only add to worklist if not already visited (prevents redundant processing)
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child.clone());
+                }
             }
-            visited.insert(curr.borrow().get_ident());
         }
         Ok(cfg)
     }
@@ -943,6 +943,8 @@ impl CFGBuilder {
 
         // first traversal to collect labeled block;
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
         while !worklist.empty() {
             let curr = worklist.pop();
@@ -950,12 +952,17 @@ impl CFGBuilder {
                 label_blocks.insert(label_id, curr.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
 
         // second traversal to connect the blocks from goto to label.
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
         while !worklist.empty() {
             let curr = worklist.pop();
@@ -968,7 +975,10 @@ impl CFGBuilder {
                 curr.borrow_mut().add_succ(block.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
         entry
@@ -977,6 +987,8 @@ impl CFGBuilder {
     /// Some return jump cannnot connect during building. Connect Return jump to Exit blocks as a post-process step.
     pub fn add_return_connect(entry: RcBasicBlock, exit: RcBasicBlock) -> RcBasicBlock {
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
 
         while !worklist.empty() {
@@ -988,7 +1000,10 @@ impl CFGBuilder {
                 curr.borrow_mut().add_succ(exit.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
         entry
