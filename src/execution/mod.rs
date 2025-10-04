@@ -334,7 +334,9 @@ impl Executor {
             extra_args.push(OsString::from(dict_arg));
         }
         
-        extra_args.push(OsString::from(format!("-detect_leaks=0")));
+        // disable leak detection
+        // extra_args.push(OsString::from(format!("-detect_leaks=0")));
+        // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let mut child = self.spawn(
             fuzzer,
@@ -347,7 +349,7 @@ impl Executor {
 
         // let mut cost_time: u64 = 0;
 
-        let mut next_cov_check = config::MIN_FUZZ_TIME;
+        let mut next_cov_check = config::TIME_FOR_COVERAGE_NO_INCREASING;
         let mut previous_cov = None;
         let mut should_break = false;
         let start_time = std::time::Instant::now();
@@ -371,7 +373,99 @@ impl Executor {
                     }
                 }
                 // update next check time
-                next_cov_check += config::MIN_FUZZ_TIME;
+                next_cov_check += config::TIME_FOR_COVERAGE_NO_INCREASING;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        log::debug!("fuzzer {fuzzer:?} exited with code: {:?}", status.code());
+                        if let Some(childerr) = child.stderr.take() {
+                            let err_msg = get_child_err(childerr);
+                            log::debug!("Error: {err_msg}");
+                        }
+                    }
+
+                    let err_msg = std::fs::read_to_string(log_file)?;
+                    eyre::bail!("cost time: {cost_time} \n{err_msg}")
+                }
+                Ok(None) => {
+                    log::trace!("{fuzzer:?} running.");
+                    if should_break {
+                        child.kill()?;
+                        child.wait()?;
+                        let real_cost_time = start_time.elapsed().as_secs();
+                        log::debug!("fuzzer {fuzzer:?} normally break after {cost_time} seconds; the real cost time is {real_cost_time} seconds");
+                        return Ok(());
+                    }
+                }
+                Err(e) => eyre::bail!("error attempting to wait: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    pub fn execute_fuzzer_long_term_with_fork(&self, fuzzer: &Path, corpus: Vec<&Path>, timeout: u64) -> Result<()> {
+        // make up corpus for each standalone fuzzer.
+        let dict = self.deopt.get_library_build_dict_path()?;
+
+        let work_dir = fuzzer.parent().unwrap();
+        let log_file: PathBuf = [PathBuf::from(work_dir), "fuzz.log".into()]
+            .iter()
+            .collect();
+
+        let mut extra_args: Vec<OsString> = corpus
+            .iter()
+            .map(|x| x.as_os_str().to_os_string())
+            .collect();
+        if dict.exists() {
+            let dict_arg = format!("-dict={}", dict.to_string_lossy());
+            extra_args.push(OsString::from(dict_arg));
+        }
+
+        // enable fork mode and ignore crash
+        extra_args.push(OsString::from(format!("-fork=1")));
+        extra_args.push(OsString::from(format!("-ignore_crashes=1")));
+
+        // disable leak detection
+        // extra_args.push(OsString::from(format!("-detect_leaks=0")));
+        // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
+
+        let mut child = self.spawn(
+            fuzzer,
+            extra_args,
+            vec![],
+            None,
+            Some(std::fs::File::create(&log_file)?.into()),
+            false,
+        );
+
+        // let mut cost_time: u64 = 0;
+
+        let mut next_cov_check = config::TIME_FOR_COVERAGE_NO_INCREASING;
+        let mut previous_cov = None;
+        let mut should_break = false;
+        let start_time = std::time::Instant::now();
+        loop {
+            let cost_time = start_time.elapsed().as_secs();
+
+            if cost_time >= timeout {
+                should_break = true;
+            }
+
+            // no coverage gained during config::MIN_FUZZ_TIME, break
+            if cost_time >= next_cov_check {
+                let cov = parse_cov_from_log(&log_file)?;
+                if let Some(cov) = cov {
+                    if let Some(p_cov) = previous_cov {
+                        if cov == p_cov {
+                            should_break = true;
+                        }
+                    } else {
+                        previous_cov = Some(cov)
+                    }
+                }
+                // update next check time
+                next_cov_check += config::TIME_FOR_COVERAGE_NO_INCREASING;
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -426,7 +520,9 @@ impl Executor {
             let dict_arg = format!("-dict={}", dict.to_string_lossy());
             base_args.push(OsString::from(dict_arg));
         }
-        base_args.push(OsString::from(format!("-detect_leaks=0")));
+        // disable leak detection
+        // base_args.push(OsString::from(format!("-detect_leaks=0")));
+        // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
         let start_time = std::time::Instant::now();
         loop {

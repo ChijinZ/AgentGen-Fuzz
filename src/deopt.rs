@@ -712,6 +712,7 @@ impl Deopt {
         let profdata = self.get_seed_coverage_file(seed_id)?;
         let executor = Executor::new(self)?;
         let coverage = Executor::obtain_cov_from_profdata(&executor, &profdata)?;
+        log::debug!("get seed coverage from {:?}", profdata);
         Ok(coverage)
     }
 

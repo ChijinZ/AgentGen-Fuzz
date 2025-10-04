@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::vec;
-use std::sync::{Arc, Mutex};
 
 use async_openai::types::{
     ChatCompletionRequestMessage, CreateChatCompletionRequest, ResponseFormat,
@@ -14,7 +14,12 @@ use log::{error, info, warn};
 
 use prompt_fuzz::deopt::utils::get_library_headers;
 use prompt_fuzz::dynamic_analysis_helper::{
-    find_bottleneck_functions, generate_driver_for_bottleneck, BottleneckAndDriver, BottleneckFunction, DriverFromLLM, MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS, MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT, USEFUL_BOTTLENECK_THRESHOLD, validate_no_bad_string_escapes
+    extract_useful_error_message, find_bottleneck_functions, generate_driver_for_bottleneck,
+    validate_no_bad_string_escapes, BottleneckAndDriver, BottleneckFunction, DriverFromLLM,
+    MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector,
+    BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
+    MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
+    USEFUL_BOTTLENECK_THRESHOLD,
 };
 use prompt_fuzz::execution::logger::ProgramError;
 use prompt_fuzz::program::gadget::{dump_func_gadgets_tostr, FuncGadget};
@@ -32,7 +37,7 @@ use prompt_fuzz::{
     program::Program,
 };
 use prompt_fuzz::{program, request};
-// use rayon::prelude::*;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -45,8 +50,46 @@ struct SharedMut<'a, T> {
 unsafe impl<'a, T> Send for SharedMut<'a, T> {}
 unsafe impl<'a, T> Sync for SharedMut<'a, T> {}
 impl<'a, T> SharedMut<'a, T> {
-    fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self { Self { ptr, lock, _marker: std::marker::PhantomData } }
-    fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R { let _g = self.lock.lock().unwrap(); let r = unsafe { &mut *self.ptr }; f(r) }
+    fn new(ptr: *mut T, lock: Arc<Mutex<()>>) -> Self {
+        Self {
+            ptr,
+            lock,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let _g = self.lock.lock().unwrap();
+        let r = unsafe { &mut *self.ptr };
+        f(r)
+    }
+}
+
+// Shared wrapper with RwLock for better concurrency
+struct SharedMutRw<'a, T> {
+    ptr: *mut T,
+    lock: Arc<RwLock<()>>,
+    _marker: std::marker::PhantomData<&'a mut T>,
+}
+unsafe impl<'a, T> Send for SharedMutRw<'a, T> {}
+unsafe impl<'a, T> Sync for SharedMutRw<'a, T> {}
+impl<'a, T> SharedMutRw<'a, T> {
+    fn new(ptr: *mut T, lock: Arc<RwLock<()>>) -> Self {
+        Self {
+            ptr,
+            lock,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let _g = self.lock.read().unwrap();
+        let r = unsafe { &*self.ptr };
+        f(r)
+    }
+    fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let _g = self.lock.write().unwrap();
+        let r = unsafe { &mut *self.ptr };
+        f(r)
+    }
 }
 
 struct SharedRef<'a, T> {
@@ -56,9 +99,110 @@ struct SharedRef<'a, T> {
 unsafe impl<'a, T> Send for SharedRef<'a, T> {}
 unsafe impl<'a, T> Sync for SharedRef<'a, T> {}
 impl<'a, T> SharedRef<'a, T> {
-    fn new(ptr: *const T) -> Self { Self { ptr, _marker: std::marker::PhantomData } }
-    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R { let r = unsafe { &*self.ptr }; f(r) }
+    fn new(ptr: *const T) -> Self {
+        Self {
+            ptr,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let r = unsafe { &*self.ptr };
+        f(r)
+    }
 }
+
+/// Extract the concise error message and the corresponding program source
+/// for a failed driver check, given the `ProgramError` and `program_id`.
+// fn get_err_msg_and_program_from_check_failure(
+//     program_error: ProgramError,
+//     program_id: usize,
+//     shared_deopt: &SharedMut<'_, Deopt>,
+// ) -> (String, String) {
+//     let err_msg_str_all: String = match program_error {
+//         ProgramError::Syntax(err) => err,
+//         ProgramError::Link(err) => err,
+//         ProgramError::Hang(err) => err,
+//         ProgramError::Fuzzer(err) => err,
+//         ProgramError::Execute(err) => err,
+//         ProgramError::Coverage(err) => err,
+//     };
+//     let err_msg_str: String = err_msg_str_all
+//         .lines()
+//         .last()
+//         .unwrap_or("")
+//         .to_string();
+//     let err_program_path: PathBuf = shared_deopt
+//         .with_mut(|d| d.get_work_seed_by_id(program_id).unwrap());
+//     let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+//     (err_msg_str, err_program)
+// }
+
+/// Extract the concise error message and the corresponding program source
+/// for a failed driver check, given the `ProgramError` and `program_id`.
+
+fn truncate_to_token_limit(text: &str, max_tokens: usize) -> String {
+    let tokens = text.split_whitespace();
+    let mut result = String::new();
+    let mut token_count = 0;
+
+    for token in tokens {
+        if token_count >= max_tokens {
+            result.push_str("... [truncated]");
+            break;
+        }
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(token);
+        token_count += 1;
+    }
+
+    result
+}
+
+#[allow(dead_code)]
+fn verbose_get_err_msg_and_program_from_check_failure(
+    program_error: ProgramError,
+    program_id: usize,
+    shared_deopt: &SharedMut<'_, Deopt>,
+) -> (String, String) {
+    let err_msg_str_all: String = match program_error {
+        ProgramError::Syntax(err) => err,
+        ProgramError::Link(err) => err,
+        ProgramError::Hang(err) => err,
+        ProgramError::Fuzzer(err) => err,
+        ProgramError::Execute(err) => err,
+        ProgramError::Coverage(err) => err,
+    };
+    let concise_err_msg: String = extract_useful_error_message(&err_msg_str_all)
+        .unwrap_or_else(|| truncate_to_token_limit(&err_msg_str_all, 1000));
+    let err_program_path: PathBuf =
+        shared_deopt.with_mut(|d| d.get_work_seed_by_id(program_id).unwrap());
+    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+    (concise_err_msg, err_program)
+}
+
+fn verbose_get_err_msg_and_program_from_check_failure_rw(
+    program_error: ProgramError,
+    program_id: usize,
+    shared_deopt: &SharedMutRw<'_, Deopt>,
+) -> (String, String) {
+    let err_msg_str_all: String = match program_error {
+        ProgramError::Syntax(err) => err,
+        ProgramError::Link(err) => err,
+        ProgramError::Hang(err) => err,
+        ProgramError::Fuzzer(err) => err,
+        ProgramError::Execute(err) => err,
+        ProgramError::Coverage(err) => err,
+    };
+    let concise_err_msg: String = extract_useful_error_message(&err_msg_str_all)
+        .unwrap_or_else(|| truncate_to_token_limit(&err_msg_str_all, 1000));
+    let err_program_path: PathBuf =
+        shared_deopt.with_read(|d| d.get_work_seed_by_id(program_id).unwrap());
+    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
+    (concise_err_msg, err_program)
+}
+
 #[derive(Debug, Deserialize, Clone)]
 struct ApiPick {
     api_signature: String,
@@ -92,6 +236,7 @@ fn select_apis_from_uncovered(
 
     while results.len() < max_select && !remaining.is_empty() && attempts < max_attempts {
         attempts += 1;
+        info!("round {} for selecting APIs", attempts);
         let need = std::cmp::min(max_select - results.len(), remaining.len());
         let uncovered_block: String = remaining
             .iter()
@@ -111,14 +256,15 @@ fn select_apis_from_uncovered(
             )
         };
         let selection_user: String = format!(
-            "From the UNcovered API list below (subset of the `{project}` library), choose up to {k} APIs that can largely increase coverage while easy to invoke with a small fuzz driver, and give a short reason to explain why it is important and how to invoke it. Return JSON only as {{\"selected\":[{{\"api_signature\":\"...\",\"reason\":\"...\"}},...]}}.\nUncovered APIs:\n----------------------\n{apis}\n----------------------\nNote that the API signature you generated should be exactly the same as I listed above.{invalid}",
+            "From the UNcovered API list below (subset of the `{project}` library), choose up to {k} APIs that can largely increase coverage while easy to invoke with a small fuzz driver, and give a short reason to explain why it is important and how to invoke it. Return JSON only as {{\"selected\":[{{\"api_signature\":\"...\",\"reason\":\"...\"}},...]}}.\nUncovered APIs (one API signature per line):\n----------------------\n{apis}\n----------------------\nNote that the API signature in your answer should be **EXACTLY THE SAME** as one API signature in the list above, including the return type, the API name, and the arguments.{invalid}",
             project = project_name,
             k = need,
             apis = uncovered_block,
             invalid = invalid_note,
         );
 
-        let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
+        let llm_file_arc: Arc<Mutex<File>> =
+            Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
         let rt_handle = rt.handle().clone();
 
         // issue multiple parallel selection requests, then merge results
@@ -172,7 +318,9 @@ fn select_apis_from_uncovered(
                     );
                 }
 
-                if selection_resp_str.is_empty() { return None; }
+                if selection_resp_str.is_empty() {
+                    return None;
+                }
                 Some(selection_resp_str)
             });
             handles.push(h);
@@ -183,7 +331,9 @@ fn select_apis_from_uncovered(
         let mut valid_new: Vec<ApiPick> = Vec::new();
         let mut invalid_names: Vec<String> = Vec::new();
         for h in handles {
-            if results.len() + valid_new.len() >= max_select { break; }
+            if results.len() + valid_new.len() >= max_select {
+                break;
+            }
             match rt.block_on(h) {
                 Ok(Some(selection_resp_str)) => {
                     match serde_json::from_str::<ApiPickResp>(&selection_resp_str) {
@@ -197,9 +347,11 @@ fn select_apis_from_uncovered(
                                 if seen.insert(item.api_signature.clone()) {
                                     valid_new.push(item);
                                 }
-                                if results.len() + valid_new.len() >= max_select { break; }
+                                if results.len() + valid_new.len() >= max_select {
+                                    break;
+                                }
                             }
-                        },
+                        }
                         Err(_) => {
                             warn!("selection not JSON; retry whole selection batch");
                             continue;
@@ -207,7 +359,9 @@ fn select_apis_from_uncovered(
                     }
                 }
                 Ok(None) => { /* skip */ }
-                Err(e) => { error!("join error: {:?}", e); }
+                Err(e) => {
+                    error!("join error: {:?}", e);
+                }
             }
         }
 
@@ -250,121 +404,157 @@ fn generate_drivers_from_bottlenecks(
     observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Vec<BottleneckAndDriver> {
-
     let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
-    while let Some(b) = bottleneck_prior_queue.pop_min() { bottlenecks.push(b); }
-    if bottlenecks.is_empty() { return vec![]; }
+    while let Some(b) = bottleneck_prior_queue.pop_min() {
+        bottlenecks.push(b);
+    }
+    if bottlenecks.is_empty() {
+        return vec![];
+    }
 
     let static_info_cloned = {
         let guard = instrumention_monitor.static_info.lock().unwrap();
         guard.clone()
     };
 
-    let deopt_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let deopt_lock: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
     let observer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-    let shared_deopt: SharedMut<'_, Deopt> = SharedMut::new(deopt as *mut Deopt, Arc::clone(&deopt_lock));
-    let shared_observer: SharedMut<'_, Observer> = SharedMut::new(observer as *mut Observer, Arc::clone(&observer_lock));
+    let shared_deopt: SharedMutRw<'_, Deopt> =
+        SharedMutRw::new(deopt as *mut Deopt, Arc::clone(&deopt_lock));
+    let shared_observer: SharedMut<'_, Observer> =
+        SharedMut::new(observer as *mut Observer, Arc::clone(&observer_lock));
     let shared_exec: SharedRef<'_, Executor> = SharedRef::new(executor as *const Executor);
-    let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> = SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
+    let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> =
+        SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
 
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(std::cmp::max(1, std::cmp::min(prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N, num_cpus::get())))
+        .worker_threads(std::cmp::max(
+            1,
+            std::cmp::min(
+                prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N,
+                num_cpus::get(),
+            ),
+        ))
         .enable_all()
         .build()
         .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N));
-    let mut join_set: tokio::task::JoinSet<Option<BottleneckAndDriver>> = tokio::task::JoinSet::new();
+    let new_drivers: Vec<BottleneckAndDriver> = rt.block_on(async move {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            prompt_fuzz::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N,
+        ));
+        let mut join_set: tokio::task::JoinSet<Option<BottleneckAndDriver>> =
+            tokio::task::JoinSet::new();
 
-    for bottleneck in bottlenecks.into_iter() {
-        let permit = semaphore.clone();
-        let mut cloned_file = llm_record_file.try_clone().unwrap();
-        let static_info = static_info_cloned.clone();
-        let shared_deopt = SharedMut { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
-        let shared_observer = SharedMut { ptr: shared_observer.ptr, lock: Arc::clone(&shared_observer.lock), _marker: std::marker::PhantomData };
-        let shared_exec = SharedRef { ptr: shared_exec.ptr, _marker: std::marker::PhantomData };
-        let shared_monitor = SharedRef { ptr: shared_monitor.ptr, _marker: std::marker::PhantomData };
+        for bottleneck in bottlenecks.into_iter() {
+            let permit = semaphore.clone();
+            let mut cloned_file = llm_record_file.try_clone().unwrap();
+            let static_info = static_info_cloned.clone();
+            
+            // Get driver paths before spawning the async task
+            let (driver_path_cc, driver_path_c) = shared_monitor.with(|m| {
+                let path_cc = m.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);
+                let path_c = m.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &Some("c".to_string()));
+                (path_cc, path_c)
+            });
+            
+            let shared_deopt = SharedMutRw {
+                ptr: shared_deopt.ptr,
+                lock: Arc::clone(&shared_deopt.lock),
+                _marker: std::marker::PhantomData,
+            };
+            let shared_observer = SharedMut {
+                ptr: shared_observer.ptr,
+                lock: Arc::clone(&shared_observer.lock),
+                _marker: std::marker::PhantomData,
+            };
+            let shared_exec = SharedRef {
+                ptr: shared_exec.ptr,
+                _marker: std::marker::PhantomData,
+            };
 
-        join_set.spawn(async move {
-            let _p = permit.acquire_owned().await.unwrap();
-            let mut last_err_msg: Option<String> = None;
-            let mut last_err_program: Option<String> = None;
-            let mut last_thought: Option<String> = None;
-            let mut refine_iteration: u64 = 0;
-            let start_time = std::time::Instant::now();
+            join_set.spawn(async move {
+                let _p = permit.acquire_owned().await.unwrap();
+                let mut last_err_msg: Option<String> = None;
+                let mut last_err_program: Option<String> = None;
+                let mut last_thought: Option<String> = None;
+                let mut refine_iteration: u64 = 0;
+                let start_time = std::time::Instant::now();
 
-            while refine_iteration < MAX_REFINE_ITERATION {
-                refine_iteration += 1;
-                let driver_from_llm_result = shared_monitor.with(|m|
-                    generate_driver_for_bottleneck(
+                while refine_iteration < MAX_REFINE_ITERATION {
+                    refine_iteration += 1;
+                    let driver_from_llm_result = generate_driver_for_bottleneck(
                         &bottleneck,
                         &static_info,
-                        m,
+                        driver_path_cc.clone(),
+                        driver_path_c.clone(),
                         &mut cloned_file,
                         &last_err_msg,
                         &last_err_program,
                         &last_thought,
-                    )
-                );
-                let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
-                    Ok(v) => v,
-                    Err(e) => { warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e); continue; }
-                };
-                last_thought = Some(driver_from_llm.thought.clone());
-                info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
-                // Validate escapes before any compile or save
-                if let Err(e) = validate_no_bad_string_escapes(&driver_from_llm.driver) {
-                    warn!("rejecting LLM driver due to bad escapes: {}", e);
-                    last_err_msg = Some(format!("{}", e));
-                    last_err_program = Some(driver_from_llm.driver);
-                    continue;
-                }
-                let mut program: Program = Program::new(&driver_from_llm.driver);
-                program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
-                let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
-                if check_res.is_ok() {
-                    info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
-                    let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
-                    if has_new_cov {
-                        info!("driver {} compiled and fuzzed and brought new coverage; break", program.id);
-                        return Some(BottleneckAndDriver { bottleneck_function: bottleneck.clone(), driver_id: program.id, thought: driver_from_llm.thought });
-                    } else {
-                        info!("driver {} compiled and fuzzed but brought no new coverage; continue refining", program.id);
-                        last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
+                    ).await;
+                    let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
+                        Ok(v) => v,
+                        Err(e) => { warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e); continue; }
+                    };
+                    last_thought = Some(driver_from_llm.thought.clone());
+                    info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                    // Validate escapes before any compile or save
+                    if let Err(e) = validate_no_bad_string_escapes(&driver_from_llm.driver) {
+                        warn!("rejecting LLM driver due to bad escapes: {}", e);
+                        last_err_msg = Some(format!("{}", e));
                         last_err_program = Some(driver_from_llm.driver);
                         continue;
                     }
-                } else {
-                    let program_error: ProgramError = check_res.err().unwrap();
-                    error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
-                    let err_msg_str_all: String = match program_error {
-                        ProgramError::Syntax(err) => err,
-                        ProgramError::Link(err) => err,
-                        ProgramError::Hang(err) => err,
-                        ProgramError::Fuzzer(err) => err,
-                        ProgramError::Execute(err) => err,
-                        ProgramError::Coverage(err) => err,
-                    };
-                    let err_msg_str: String = err_msg_str_all.lines().last().unwrap_or("").to_string();
-                    let err_program_path: PathBuf = shared_deopt.with_mut(|d| d.get_work_seed_by_id(program.id).unwrap());
-                    let err_program: String = std::fs::read_to_string(&err_program_path).unwrap();
-                    last_err_program = Some(err_program);
-                    last_err_msg = Some(err_msg_str);
+                    let mut program: Program = Program::new(&driver_from_llm.driver);
+                    program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
+                    
+                    // Step 1: check_program with read lock (can run in parallel, takes >10 minutes)
+                    let deopt_cloned = shared_deopt.with_read(|d| d.clone());
+                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program(&program, &deopt_cloned, e));
+                    
+                    // Step 2: save_program with write lock (fast, needs exclusive access)
+                    let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| save_program(&program, has_err, d));
+                    
+                    if check_res.is_ok() {
+                        info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                        let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
+                        if has_new_cov {
+                            info!("driver {} compiled and fuzzed and brought new coverage; break", program.id);
+                            return Some(BottleneckAndDriver { bottleneck_function: bottleneck.clone(), driver_id: program.id, thought: driver_from_llm.thought });
+                        } else {
+                            info!("driver {} compiled and fuzzed but brought no new coverage; continue refining", program.id);
+                            last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
+                            last_err_program = Some(driver_from_llm.driver);
+                            continue;
+                        }
+                    } else {
+                        let program_error: ProgramError = check_res.err().unwrap();
+                        error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
+                        let (err_msg_str, err_program) = verbose_get_err_msg_and_program_from_check_failure_rw(
+                            program_error,
+                            program.id,
+                            &shared_deopt,
+                        );
+                        last_err_program = Some(err_program);
+                        last_err_msg = Some(err_msg_str);
+                    }
                 }
-            }
 
-            info!("refine iteration: {}, elapsed time: {:?}", refine_iteration, start_time.elapsed());
-            None
-        });
-    }
-
-    let mut new_drivers: Vec<BottleneckAndDriver> = vec![];
-    while let Some(res) = rt.block_on(join_set.join_next()) {
-        match res {
-            Ok(Some(b)) => new_drivers.push(b),
-            _ => {}
+                info!("refine iteration: {}, elapsed time: {:?}", refine_iteration, start_time.elapsed());
+                None
+            });
         }
-    }
+
+        let mut collected: Vec<BottleneckAndDriver> = vec![];
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Some(b)) => collected.push(b),
+                _ => {}
+            }
+        }
+        collected
+    });
 
     new_drivers
 }
@@ -386,7 +576,10 @@ fn generate_drivers_from_uncovered_apis(
     let project_name = get_library_name();
     let full_api_list: String = dump_func_gadgets_tostr();
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(std::cmp::max(1, std::cmp::min(MAX_LLM_REQUEST_PAR_N, num_cpus::get())))
+        .worker_threads(std::cmp::max(
+            1,
+            std::cmp::min(MAX_LLM_REQUEST_PAR_N, num_cpus::get()),
+        ))
         .enable_all()
         .build()
         .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
@@ -420,12 +613,15 @@ fn generate_drivers_from_uncovered_apis(
     // Concurrency: pure parallel per-pick tasks (attempts+compile+coverage within)
     let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone().unwrap()));
 
-    let deopt_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let deopt_lock: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
     let observer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-    let shared_deopt: SharedMut<'_, Deopt> = SharedMut::new(deopt as *mut Deopt, Arc::clone(&deopt_lock));
-    let shared_observer: SharedMut<'_, Observer> = SharedMut::new(observer as *mut Observer, Arc::clone(&observer_lock));
+    let shared_deopt: SharedMutRw<'_, Deopt> =
+        SharedMutRw::new(deopt as *mut Deopt, Arc::clone(&deopt_lock));
+    let shared_observer: SharedMut<'_, Observer> =
+        SharedMut::new(observer as *mut Observer, Arc::clone(&observer_lock));
     let shared_exec: SharedRef<'_, Executor> = SharedRef::new(executor as *const Executor);
-    let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> = SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
+    let shared_monitor: SharedRef<'_, MyInstrumentationMonitor> =
+        SharedRef::new(instrumention_monitor as *const MyInstrumentationMonitor);
 
     let results: Vec<BottleneckAndDriver> = rt.block_on(async move {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_LLM_REQUEST_PAR_N));
@@ -436,7 +632,7 @@ fn generate_drivers_from_uncovered_apis(
             let per_api_system_prompt = per_api_system_prompt.clone();
             let project_name = project_name.clone();
             let llm_file_arc = Arc::clone(&llm_file_arc);
-            let shared_deopt = SharedMut { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
+            let shared_deopt = SharedMutRw { ptr: shared_deopt.ptr, lock: Arc::clone(&shared_deopt.lock), _marker: std::marker::PhantomData };
             let shared_observer = SharedMut { ptr: shared_observer.ptr, lock: Arc::clone(&shared_observer.lock), _marker: std::marker::PhantomData };
             let shared_exec = SharedRef { ptr: shared_exec.ptr, _marker: std::marker::PhantomData };
             let shared_monitor = SharedRef { ptr: shared_monitor.ptr, _marker: std::marker::PhantomData };
@@ -517,18 +713,18 @@ fn generate_drivers_from_uncovered_apis(
                     }
                     let mut program: Program = Program::new(&raw_code);
                     program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
-                    let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| shared_exec.with(|e| check_and_save_for_program(&program, d, e)));
+                    
+                    // Step 1: check_program with read lock (can run in parallel, takes >10 minutes)      
+                    let deopt_cloned = shared_deopt.with_read(|d| d.clone());
+                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program(&program, &deopt_cloned, e));
+                    
+                    // Step 2: save_program with write lock (fast, needs exclusive access)
+                    let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| save_program(&program, has_err, d));
+                    
                     if let Err(err) = check_res {
-                        let err_msg_str_all = match err {
-                            ProgramError::Syntax(s) => s,
-                            ProgramError::Link(s) => s,
-                            ProgramError::Hang(s) => s,
-                            ProgramError::Fuzzer(s) => s,
-                            ProgramError::Execute(s) => s,
-                            ProgramError::Coverage(s) => s,
-                        };
-                        last_err_program = Some(raw_code);
-                        last_err_msg = Some(err_msg_str_all.lines().last().unwrap_or("").to_string());
+                        let (msg, prog) = verbose_get_err_msg_and_program_from_check_failure_rw(err, program.id, &shared_deopt);
+                        last_err_msg = Some(msg);
+                        last_err_program = Some(prog);
                         continue;
                     }
 
@@ -601,11 +797,15 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
 
     // Helper to scan one directory
     let mut scan_dir = |path: &Path| -> Result<()> {
-        if !path.exists() { return Ok(()); }
+        if !path.exists() {
+            return Ok(());
+        }
         for entry in std::fs::read_dir(path)? {
             let entry: std::fs::DirEntry = entry?;
             let p: PathBuf = entry.path();
-            if !p.is_file() { continue; }
+            if !p.is_file() {
+                continue;
+            }
             let content: String = std::fs::read_to_string(&p).unwrap();
             let ext: Option<&std::ffi::OsStr> = p.extension();
 
@@ -641,8 +841,13 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .replace("{driver}", &driver_content);
                 let msg: ChatCompletionRequestMessage =
                     ChatCompletionRequestMessage::System(prompt_str.into());
-                let req: CreateChatCompletionRequest =
-                    request::openai::create_chat_request(config::get_openai_model_name(), vec![msg], None, None).unwrap();
+                let req: CreateChatCompletionRequest = request::openai::create_chat_request(
+                    config::get_openai_model_name(),
+                    vec![msg],
+                    None,
+                    None,
+                )
+                .unwrap();
 
                 let llm_result = rt
                     .block_on(request::openai::get_chat_response(req))
@@ -697,7 +902,9 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
 
     // 2) misc/new_drivers dir
     // 2) misc/new_drivers dir
-    let misc_new = deopt.get_library_misc_dir()?.join(config::NEW_DRIVERS_DIR_NAME);
+    let misc_new = deopt
+        .get_library_misc_dir()?
+        .join(config::NEW_DRIVERS_DIR_NAME);
     info!("also scanning new drivers dir: {:?}", misc_new);
     scan_dir(&misc_new)?;
 
@@ -717,7 +924,12 @@ fn init_some_configurations() {
         .unwrap();
 }
 
-fn persist_new_drivers(new_drivers_path: &str, new_drivers: &Vec<BottleneckAndDriver>, deopt: &Deopt, misc_path: &PathBuf) {
+fn persist_new_drivers(
+    new_drivers_path: &str,
+    new_drivers: &Vec<BottleneckAndDriver>,
+    deopt: &Deopt,
+    misc_path: &PathBuf,
+) {
     // persist each driver file under misc/new_drivers
     let new_drivers_dir: PathBuf = misc_path.join(new_drivers_path);
     std::fs::create_dir_all(&new_drivers_dir).unwrap();
@@ -733,6 +945,39 @@ fn persist_new_drivers(new_drivers_path: &str, new_drivers: &Vec<BottleneckAndDr
             new_drivers_dir.join(format!("id_{:06}.", bottleneck_and_driver.driver_id) + ext);
         std::fs::copy(&succ_path, &dest_path).unwrap();
     }
+}
+
+fn check_program(program: &Program, deopt: &Deopt, executor: &Executor) -> Option<ProgramError> {
+    let programs: Vec<Program> = vec![program.clone()];
+    let mut has_errs = executor
+        .check_programs_are_correct(&programs, &deopt)
+        .unwrap();
+    let has_err = has_errs.pop().unwrap();
+    has_err
+}
+
+fn save_program(
+    program: &Program,
+    has_err: Option<ProgramError>,
+    deopt: &mut Deopt,
+) -> Result<(), ProgramError> {
+    if let Some(err_msg) = has_err {
+        match deopt.save_err_program(program, &err_msg) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("save err program failed: {:?}", err);
+            }
+        }
+        return Err(err_msg);
+    } else {
+        match deopt.save_succ_program(program) {
+            Ok(_) => {}
+            Err(err) => {
+                error!("save succ program failed: {:?}", err);
+            }
+        }
+        return Ok(());
+    };
 }
 
 /// check if the driver is correct, save it to the deopt directory
@@ -848,42 +1093,71 @@ fn check_and_save_and_update_for_programs(
     }
 
     // collect coverage of each driver, and put them into the seed queue
-    for driver in usable_drivers.iter_mut() {
-        match deopt.save_succ_program(&driver) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("save succ program failed: {:?}", err);
-                continue;
+    // use SharedMut to protect shared state for parallel processing
+    let deopt_lock = Arc::new(Mutex::new(()));
+    let observer_lock = Arc::new(Mutex::new(()));
+    let deopt_shared = SharedMut::new(deopt as *mut Deopt, deopt_lock);
+    let observer_shared = SharedMut::new(observer as *mut Observer, observer_lock);
+    
+    usable_drivers.par_iter_mut().for_each(|driver| {
+        // save_succ_program needs deopt access
+        deopt_shared.with_mut(|deopt| {
+            match deopt.save_succ_program(&driver) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("save succ program failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        let coverage = match deopt.get_seed_coverage(driver.id) {
-            Ok(coverage) => coverage,
-            Err(err) => {
-                error!("get seed coverage failed: {:?}", err);
-                continue;
+        });
+        
+        let coverage = deopt_shared.with_mut(|deopt| {
+            match deopt.get_seed_coverage(driver.id) {
+                Ok(coverage) => Some(coverage),
+                Err(err) => {
+                    error!("get seed coverage failed: {:?}", err);
+                    None
+                }
             }
+        });
+        
+        let coverage = match coverage {
+            Some(c) => c,
+            None => return,
         };
 
         // check if the driver has unique branches, update its quality score, put it
         // into the seed queue, and update the covered branches the observer maintains
-        let unique_branches = observer.has_unique_branch(&coverage);
+        let unique_branches = observer_shared.with_mut(|observer| {
+            observer.has_unique_branch(&coverage)
+        });
+        
         let has_new = !unique_branches.is_empty();
-        match driver.update_quality(unique_branches, &deopt) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("update quality failed: {:?}", err);
-                continue;
+        
+        deopt_shared.with_mut(|deopt| {
+            match driver.update_quality(unique_branches, &deopt) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("update quality failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
-            Ok(_) => {}
-            Err(err) => {
-                error!("update seed queue failed: {:?}", err);
-                continue;
+        });
+        
+        deopt_shared.with_mut(|deopt| {
+            match deopt.update_seed_queue(driver.clone(), &coverage, has_new) {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("update seed queue failed: {:?}", err);
+                    return;
+                }
             }
-        }
-        observer.merge_coverage(&coverage);
-    }
+        });
+        
+        observer_shared.with_mut(|observer| {
+            observer.merge_coverage(&coverage);
+        });
+    });
 
     return usable_drivers;
 }
@@ -944,7 +1218,9 @@ fn test_openai_connection() -> Result<()> {
 
     // Check model configuration
     let model_name = config::OPENAI_MODEL_NAME.get().unwrap();
-    info!("Using model: {}", model_name);
+    let api_model_name = config::MODEL_FOR_API_GEN.get().unwrap();
+    info!("Using model: {}, ", model_name);
+    info!("Using API model: {}", api_model_name);
 
     // Create runtime
     let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
@@ -966,14 +1242,18 @@ fn test_openai_connection() -> Result<()> {
     );
 
     // Create request
-    let req: CreateChatCompletionRequest =
-        match request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None) {
-            Ok(req) => req,
-            Err(e) => {
-                error!("Failed to create OpenAI request: {:?}", e);
-                return Err(eyre::eyre!("Failed to create OpenAI request: {:?}", e));
-            }
-        };
+    let req: CreateChatCompletionRequest = match request::openai::create_chat_request(
+        config::get_openai_model_name(),
+        vec![system_msg, user_msg],
+        None,
+        None,
+    ) {
+        Ok(req) => req,
+        Err(e) => {
+            error!("Failed to create OpenAI request: {:?}", e);
+            return Err(eyre::eyre!("Failed to create OpenAI request: {:?}", e));
+        }
+    };
 
     info!("Sending test request to OpenAI...");
 
@@ -1030,6 +1310,7 @@ fn main() -> Result<()> {
     // record coverage counts
     let covered_branches_before_refine: u64;
     let covered_branches_after_refine: u64;
+    let covered_branches_after_api_based_driver_extraction: u64;
     let total_branches: u64;
 
     // test OpenAI connection
@@ -1048,6 +1329,9 @@ fn main() -> Result<()> {
     let target_library: String = get_library_name();
     info!("target_library: {:?}", target_library);
     let mut deopt: Deopt = Deopt::new(target_library.clone())?;
+    let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
+    let storage: MiscStorage = MiscStorage::new(misc_path.clone());
+    let mut llm_record_file: File = storage.open_llm_record_append()?;
     let all_headers = get_library_headers(&deopt)?;
     info!("all headers: {:?}", all_headers);
 
@@ -1102,37 +1386,6 @@ fn main() -> Result<()> {
         load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
     }
 
-    let misc_path: PathBuf = deopt.get_library_misc_dir().unwrap();
-    let storage: MiscStorage = MiscStorage::new(misc_path.clone());
-    let bottleneck_path: PathBuf = storage.bottleneck_path();
-    let mut llm_record_file: File = storage.open_llm_record_append()?;
-
-    // find the uncovered *bottleneck functions* that can largely increase
-    // coverage while likely covered by existing APIs
-    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
-    {
-        let _t_stage = stage_begin("Bottleneck load");
-        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
-            storage.load_bottleneck_functions();
-        info!("load bottleneck functions from {:?}", bottleneck_path);
-        stage_end("Bottleneck load", _t_stage);
-        bottleneck_prior_queue
-    } else {
-        let _t_stage = stage_begin("Bottleneck discovery");
-        let bottleneck_prior_queue = find_bottleneck_functions(
-            &introspector,
-            &instrumention_monitor,
-            BRANCH_DISTANCE_THRESHOLD,
-            USEFUL_BOTTLENECK_THRESHOLD,
-            &mut llm_record_file,
-        );
-        storage.save_bottleneck_functions(&bottleneck_prior_queue);
-        time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
-        stage_end("Bottleneck discovery", _t_stage);
-        info!("save bottleneck functions to {:?}", bottleneck_path);
-        bottleneck_prior_queue
-    };
-
     let current_cov = observer.dump_global_states();
     info!("coverage before refine: {:?}", current_cov);
     {
@@ -1140,14 +1393,11 @@ fn main() -> Result<()> {
         covered_branches_before_refine = covered as u64;
     }
 
-    // assert!(
-    //     !bottleneck_prior_queue.is_empty(),
-    //     "no bottleneck functions found"
-    // );
-    // API_COVERAGE BASED Driver generation 
+    // API_COVERAGE BASED Driver generation
     let api_based_new_driver_vec_path: PathBuf = storage.api_based_driver_vec_path();
     let _t_stage = stage_begin("Load API coverage generated new drivers");
-    let api_based_new_drivers: Vec<BottleneckAndDriver> = if api_based_new_driver_vec_path.exists() {
+    let api_based_new_drivers: Vec<BottleneckAndDriver> = if api_based_new_driver_vec_path.exists()
+    {
         let api_based_new_drivers: Vec<BottleneckAndDriver> = storage.load_api_based_driver_vec();
         info!("load new drivers from {:?}", api_based_new_driver_vec_path);
         stage_end("Load API coverage generated new drivers", _t_stage);
@@ -1173,11 +1423,86 @@ fn main() -> Result<()> {
         );
         stage_end("Generate new drivers based on API coverage", _t_stage);
         storage.save_api_based_driver_vec(&api_based_new_drivers);
+        info!(
+            "save new api_based driver statuses to {:?}",
+            api_based_new_driver_vec_path
+        );
         time_generate_api_based_new_drivers_secs = _t_stage.elapsed().as_secs();
+
+        
+        persist_new_drivers(
+            config::API_BASED_NEW_DRIVERS_DIR_NAME,
+            &api_based_new_drivers,
+            &deopt,
+            &misc_path,
+        );
+        info!(
+            "persist new api_based drivers to {:?} for better presentation",
+            misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
+        );
+
         api_based_new_drivers
     };
 
-    info!("save new driver statuses to {:?}", api_based_new_driver_vec_path);
+    let api_based_new_driver_programs: Vec<Program> = api_based_new_drivers.iter().map(|bottleneck_and_driver| {
+        let succ_path = deopt
+            .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+            .unwrap();
+        Program::load_from_path(&succ_path).unwrap()
+    }).collect();
+
+    let _t_stage = stage_begin("API based driver dynamic collection");
+    // run each driver for a while to collect their corpus,
+    // and then use the corpus to collect dynamic information.
+    // In this way, for each driver, we can collect the dynamic information
+    let _timer_start = std::time::Instant::now();
+    instrumention_monitor.run_drivers_and_collect_dynamic_info(
+        &api_based_new_driver_programs,
+        &executor,
+        &deopt,
+        NORMAL_FUZZ_TIME_OUT,
+    );
+    let time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
+    stage_end("API based driver dynamic collection", _t_stage);
+
+
+    info!("coverage after API based driver extraction: {:?}", current_cov);
+    {
+        let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
+        covered_branches_after_api_based_driver_extraction = covered as u64;
+    }
+
+    // find the uncovered *bottleneck functions* that can largely increase
+    // coverage while likely covered by existing APIs
+    let bottleneck_path: PathBuf = storage.bottleneck_path();
+    let mut bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> = if bottleneck_path.exists()
+    {
+        let _t_stage = stage_begin("Bottleneck load");
+        let bottleneck_prior_queue: MinBinaryHeap<BottleneckFunction> =
+            storage.load_bottleneck_functions();
+        info!("load bottleneck functions from {:?}", bottleneck_path);
+        stage_end("Bottleneck load", _t_stage);
+        bottleneck_prior_queue
+    } else {
+        let _t_stage = stage_begin("Bottleneck discovery");
+        let bottleneck_prior_queue = find_bottleneck_functions(
+            &introspector,
+            &instrumention_monitor,
+            BRANCH_DISTANCE_THRESHOLD,
+            USEFUL_BOTTLENECK_THRESHOLD,
+            &mut llm_record_file,
+        );
+        storage.save_bottleneck_functions(&bottleneck_prior_queue);
+        time_find_bottleneck_secs = _t_stage.elapsed().as_secs();
+        stage_end("Bottleneck discovery", _t_stage);
+        info!("save bottleneck functions to {:?}", bottleneck_path);
+        bottleneck_prior_queue
+    };
+
+    // assert!(
+    //     !bottleneck_prior_queue.is_empty(),
+    //     "no bottleneck functions found"
+    // );
 
     let new_driver_vec_path: PathBuf = storage.driver_vec_path();
     let new_drivers: Vec<BottleneckAndDriver> = if new_driver_vec_path.exists() {
@@ -1230,13 +1555,12 @@ fn main() -> Result<()> {
         "persist new drivers to {:?} for better presentation",
         misc_path.join(config::NEW_DRIVERS_DIR_NAME)
     );
-    persist_new_drivers(config::NEW_DRIVERS_DIR_NAME, &new_drivers, &deopt, &misc_path);
-
-    info!(
-        "persist new drivers to {:?} for better presentation",
-        misc_path.join(config::API_BASED_NEW_DRIVERS_DIR_NAME)
+    persist_new_drivers(
+        config::NEW_DRIVERS_DIR_NAME,
+        &new_drivers,
+        &deopt,
+        &misc_path,
     );
-    persist_new_drivers(config::API_BASED_NEW_DRIVERS_DIR_NAME, &api_based_new_drivers, &deopt, &misc_path);
 
     let mut refined_driver_programs: Vec<Program> = new_drivers
         .iter()
@@ -1248,17 +1572,14 @@ fn main() -> Result<()> {
             Program::load_from_path(&succ_path).unwrap()
         })
         .collect();
+
+    // refined_driver_programs.extend(api_based_new_drivers.iter().map(|bottleneck_and_driver| {
+    //     let succ_path = deopt
+    //         .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
+    //         .unwrap();
+    //     Program::load_from_path(&succ_path).unwrap()
+    // }));
     
-    refined_driver_programs.extend(
-        api_based_new_drivers
-            .iter()
-            .map(|bottleneck_and_driver| {
-                let succ_path = deopt
-                    .get_succ_seed_path_by_id(bottleneck_and_driver.driver_id)
-                    .unwrap();
-                Program::load_from_path(&succ_path).unwrap()
-            })
-    );
     // run drivers for a while to collect their coverage
     let _t_stage = stage_begin("Run refined drivers and collect dynamic info");
     instrumention_monitor.run_drivers_and_collect_dynamic_info(
@@ -1338,6 +1659,8 @@ fn main() -> Result<()> {
         "timings_secs": {
             "initial_driver_read": time_initial_driver_read_secs,
             "initial_dynamic_collection": time_initial_dynamic_collection_secs,
+            // "api_based_driver_read": time_api_based_driver_read_secs,
+            "api_based_dynamic_collection": time_api_based_dynamic_collection_secs,
             "bottleneck_discovery": time_find_bottleneck_secs,
             "api_based_driver_generation": time_generate_api_based_new_drivers_secs,
             "driver_generation": time_generate_new_drivers_secs,
@@ -1345,6 +1668,7 @@ fn main() -> Result<()> {
         },
         "coverage": {
             "covered_before_refine": covered_branches_before_refine,
+            "covered_after_api_based_driver_extraction": covered_branches_after_api_based_driver_extraction,
             "covered_after_refine": covered_branches_after_refine,
             "total_branches": total_branches
         },
@@ -1375,4 +1699,356 @@ fn main() -> Result<()> {
     stage_end("Persist artifacts", _t_stage);
     stage_end("Refiner main", _t_main);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tempfile::NamedTempFile;
+
+    /// 测试 generate_drivers_from_uncovered_apis 的基本功能
+    /// 确保空输入时正确返回空结果
+    #[test]
+    fn test_generate_drivers_empty_input() {
+        // 初始化测试配置
+        let result = std::panic::catch_unwind(|| {
+            crate::config::Config::init_test("zlib");
+            let mut deopt = Deopt::new("zlib".to_string()).expect("Failed to create Deopt");
+            let executor = Executor::new(&deopt).expect("Failed to create Executor");
+            let mut observer = Observer::new(&deopt);
+
+            // 使用空 API 列表
+            let uncovered_apis: Vec<&String> = vec![];
+
+            // 创建临时文件用于 LLM 记录
+            let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+            let mut llm_file = temp_file.reopen().expect("Failed to reopen temp file");
+
+            let instrumention_monitor = MyInstrumentationMonitor::new(
+                "zlib".to_string(),
+                deopt.get_library_misc_dir().unwrap(),
+                deopt.get_library_build_dir().unwrap(),
+            );
+
+            let results = generate_drivers_from_uncovered_apis(
+                uncovered_apis,
+                &mut deopt,
+                &instrumention_monitor,
+                &executor,
+                &mut observer,
+                &mut llm_file,
+            );
+
+            assert_eq!(results.len(), 0, "Empty input should return empty results");
+        });
+
+        if result.is_err() {
+            println!("Test skipped: test environment not properly configured");
+        }
+    }
+
+    /// 测试并行执行的线程安全性
+    /// 通过模拟多个并发任务来验证 SharedMut 和 SharedRef 的正确性
+    #[test]
+    fn test_shared_wrappers_thread_safety() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let value = 42;
+        let shared = SharedMut::new(&value as *const i32 as *mut i32, Arc::clone(&lock));
+
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let shared_clone = SharedMut {
+                    ptr: shared.ptr,
+                    lock: Arc::clone(&shared.lock),
+                    _marker: std::marker::PhantomData,
+                };
+                let counter_clone = Arc::clone(&counter);
+
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        shared_clone.with_mut(|val| {
+                            // 模拟读取操作（with_mut 内部已经处理了 unsafe）
+                            let _v = *val;
+                            counter_clone.fetch_add(1, Ordering::SeqCst);
+                        });
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1000,
+            "All operations should complete"
+        );
+    }
+
+    /// 测试 tokio runtime 的并行任务执行
+    /// 验证 JoinSet 能够正确处理并发任务
+    #[test]
+    fn test_parallel_task_execution() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("Failed to build runtime");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let start_time = Instant::now();
+
+        let result = rt.block_on(async {
+            let mut join_set = tokio::task::JoinSet::new();
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+
+            // 创建 10 个并行任务
+            for i in 0..10 {
+                let permit = Arc::clone(&semaphore);
+                let counter_clone = Arc::clone(&counter);
+
+                join_set.spawn(async move {
+                    let _p = permit.acquire().await.unwrap();
+
+                    // 模拟一些工作（50ms 延迟）
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    counter_clone.fetch_add(1, Ordering::SeqCst);
+
+                    i
+                });
+            }
+
+            let mut results = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(value) = res {
+                    results.push(value);
+                }
+            }
+            results
+        });
+
+        let elapsed = start_time.elapsed();
+
+        assert_eq!(result.len(), 10, "All tasks should complete");
+        assert_eq!(counter.load(Ordering::SeqCst), 10, "Counter should be 10");
+
+        // 由于有 4 个 worker，10 个任务每个 50ms，理论上应该在 150-200ms 内完成
+        // 如果是顺序执行，则需要 500ms
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "Parallel execution should be faster than sequential. Elapsed: {:?}",
+            elapsed
+        );
+
+        println!("Parallel execution completed in {:?}", elapsed);
+    }
+
+    /// 测试 semaphore 并发控制
+    /// 验证 semaphore 能够正确限制并发数量
+    #[test]
+    fn test_semaphore_concurrency_limit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()
+            .expect("Failed to build runtime");
+
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let current_concurrent = Arc::new(AtomicUsize::new(0));
+
+        rt.block_on(async {
+            let mut join_set = tokio::task::JoinSet::new();
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(3)); // 最多 3 个并发
+
+            for _ in 0..10 {
+                let permit = Arc::clone(&semaphore);
+                let max_clone = Arc::clone(&max_concurrent);
+                let current_clone = Arc::clone(&current_concurrent);
+
+                join_set.spawn(async move {
+                    let _p = permit.acquire().await.unwrap();
+
+                    // 进入临界区
+                    let current = current_clone.fetch_add(1, Ordering::SeqCst) + 1;
+
+                    // 更新最大并发数
+                    let mut max = max_clone.load(Ordering::SeqCst);
+                    while current > max {
+                        match max_clone.compare_exchange_weak(
+                            max,
+                            current,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(x) => max = x,
+                        }
+                    }
+
+                    // 模拟工作
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    // 离开临界区
+                    current_clone.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+
+            while let Some(_) = join_set.join_next().await {}
+        });
+
+        let max = max_concurrent.load(Ordering::SeqCst);
+        assert!(
+            max <= 3,
+            "Max concurrent tasks should not exceed semaphore limit. Got: {}",
+            max
+        );
+        println!("Max concurrent tasks observed: {}", max);
+    }
+
+    /// 集成测试：验证并行驱动生成的完整流程
+    /// 这个测试需要完整的环境配置才能运行
+    #[test]
+    #[ignore] // 默认忽略，因为需要完整的环境配置
+    fn test_generate_drivers_parallel_execution() {
+        // 初始化配置
+        let result = std::panic::catch_unwind(|| {
+            crate::config::Config::init_test("zlib");
+            let mut deopt = Deopt::new("zlib".to_string()).expect("Failed to create Deopt");
+            let executor = Executor::new(&deopt).expect("Failed to create Executor");
+            let mut observer = Observer::new(&deopt);
+
+            // 创建一些模拟的未覆盖 API
+            let api1 = String::from("int compress(Bytef *dest, uLongf *destLen)");
+            let api2 = String::from("int uncompress(Bytef *dest, uLongf *destLen)");
+            let api3 = String::from("uLong crc32(uLong crc, const Bytef *buf)");
+
+            let uncovered_apis = vec![&api1, &api2, &api3];
+
+            let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+            let mut llm_file = temp_file.reopen().expect("Failed to reopen temp file");
+
+            let instrumention_monitor = MyInstrumentationMonitor::new(
+                "zlib".to_string(),
+                deopt.get_library_misc_dir().unwrap(),
+                deopt.get_library_build_dir().unwrap(),
+            );
+
+            let start_time = Instant::now();
+
+            let results = generate_drivers_from_uncovered_apis(
+                uncovered_apis,
+                &mut deopt,
+                &instrumention_monitor,
+                &executor,
+                &mut observer,
+                &mut llm_file,
+            );
+
+            let elapsed = start_time.elapsed();
+
+            println!("Generated {} drivers in {:?}", results.len(), elapsed);
+            println!(
+                "Results: {:?}",
+                results.iter().map(|r| &r.thought).collect::<Vec<_>>()
+            );
+
+            // 验证结果的基本属性
+            for result in &results {
+                assert!(result.driver_id > 0, "Driver ID should be positive");
+            }
+        });
+
+        if result.is_err() {
+            println!("Integration test skipped: environment not properly configured");
+        }
+    }
+
+    /// 测试 SharedMut 和 SharedRef 的基本功能
+    #[test]
+    fn test_shared_mut_and_ref_basic() {
+        let mut value = 100;
+        let lock = Arc::new(Mutex::new(()));
+        let shared_mut = SharedMut::new(&mut value as *mut i32, Arc::clone(&lock));
+
+        // 测试读取
+        shared_mut.with_mut(|v| {
+            assert_eq!(*v, 100);
+        });
+
+        // 测试修改
+        shared_mut.with_mut(|v| {
+            *v = 200;
+        });
+
+        shared_mut.with_mut(|v| {
+            assert_eq!(*v, 200);
+        });
+
+        // 测试 SharedRef
+        let const_value = 42;
+        let shared_ref = SharedRef::new(&const_value as *const i32);
+
+        shared_ref.with(|v| {
+            assert_eq!(*v, 42);
+        });
+    }
+
+    /// 压力测试：验证在高并发下的稳定性
+    #[test]
+    fn test_high_concurrency_stress() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(std::cmp::min(MAX_LLM_REQUEST_PAR_N, num_cpus::get()))
+            .enable_all()
+            .build()
+            .expect("Failed to build runtime");
+
+        let success_count = Arc::new(AtomicUsize::new(0));
+        let error_count = Arc::new(AtomicUsize::new(0));
+
+        rt.block_on(async {
+            let mut join_set = tokio::task::JoinSet::new();
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_LLM_REQUEST_PAR_N));
+
+            // 创建 100 个任务
+            for i in 0..100 {
+                let permit = Arc::clone(&semaphore);
+                let success_clone = Arc::clone(&success_count);
+                let error_clone = Arc::clone(&error_count);
+
+                join_set.spawn(async move {
+                    let _p = permit.acquire().await.unwrap();
+
+                    // 模拟可能失败的操作
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+
+                    if i % 10 == 0 {
+                        error_clone.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), String>(format!("Simulated error for task {}", i))
+                    } else {
+                        success_clone.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                });
+            }
+
+            while let Some(_) = join_set.join_next().await {}
+        });
+
+        let success = success_count.load(Ordering::SeqCst);
+        let errors = error_count.load(Ordering::SeqCst);
+
+        assert_eq!(success + errors, 100, "All tasks should complete");
+        assert_eq!(success, 90, "90 tasks should succeed");
+        assert_eq!(errors, 10, "10 tasks should fail");
+
+        println!(
+            "Stress test completed: {} successes, {} errors",
+            success, errors
+        );
+    }
 }

@@ -38,6 +38,8 @@ pub const NEW_DRIVERS_VEC: &str = "new_drivers_vec";
 
 pub const BOTTLENECK_FUNCTIONS: &str = "bottleneck_functions";
 
+pub const API_COVERAGE_PATH: &str = "api_based_driver_coverage";
+
 pub const REFINE_MAX_ITERS: usize = 3; // first time : api-coverage, afterall : bottleneck-fun
 
 pub const MUTATE_LINE: usize = 3;
@@ -63,9 +65,10 @@ pub const EXECUTION_TIMEOUT: u64 = 180;
 
 pub const SANITIZATION_TIMEOUT: u64 = 1200;
 
-pub const MIN_FUZZ_TIME: u64 = 60 * 8;
+// interval for checking coverage no increasing, then the fuzzing loop is considered as converged.
+pub const TIME_FOR_COVERAGE_NO_INCREASING: u64 = 60 * 8;
 
-pub const MAX_FUZZ_TIME: u64 = 600;
+pub const TIME_FOR_CHECKING_PROGRAM_FUZZING_CORRECT: u64 = 60;
 
 pub const MAX_CONTEXT_APIS: usize = 100;
 
@@ -129,7 +132,7 @@ pub const COVERAGE_FLAGS: [&str; 10] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
-pub const ASAN_OPTIONS: [&str; 2] = ["exitcode=168", "alloc_dealloc_mismatch=0"];
+pub const ASAN_OPTIONS: [&str; 3] = ["exitcode=168", "alloc_dealloc_mismatch=0", "detect_leaks=0"];
 
 pub fn get_openai_model_name() -> String {
     OPENAI_MODEL_NAME.get().unwrap().to_string()
@@ -447,6 +450,19 @@ You are a C++ expert and know how to write a fuzz driver for a ``{project}`` pro
 {APIs}
 ----------------------
 ";
+
+pub const SYSTEM_LIGHTWEIGHT_TEMPLATE_FOR_UNCOVERED_APIS: &str =" 
+You are a C++ expert and know how to write a fuzz driver for a ``{project}`` project. Your task is to write a fuzz driver. When writing a fuzz driver, note below rules:
+1. Once you need a `FILE *` variable to read the input data, using `FILE * in_file = fmemopen((void *)data, size, \"rb\")` to produce a `FILE *` variable.
+   Once you need a `FILE *` variable to write output data, using `FILE * out_file = fopen(\"output_file\", \"wb\")` to produce a `FILE *` variable.
+2. Once you need a `int` type file descriptor, using `fileno(in_file)` or `fileno(out_file)` to produce a file descriptor for reading or writing. 
+3. Once you just need a string of file name, directly using \"input_file\" or \"output_file\" as the file name.
+4. Release all allocated resources before return.
+5. Do not use any namespace in the fuzz driver.
+6. The driver should use the exported APIs in the list I provided, and should not use internal functions of the project.
+";
+
+pub const PER_API_DRIVER_USER_TEMPLATE: &str = "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {\"driver\":\"...\",\"thought\":\"...\"}.";
 
 pub const REFINED_DRIVER_GENERATION_TEMPLATE2: &str = "Please help me to Refine or Generate a fuzz driver `LLVMFuzzerTestOneInput` of the `{project}` library that can definitely cover ``{bottleneck_function_signature}`` function. 
 To cover ``{bottleneck_function_signature}``, 

@@ -426,13 +426,15 @@ impl CFG {
         let mut max_callee_path: Vec<usize> = Vec::new();
         let mut equ_max_len_callee_paths: Vec<Vec<usize>> = Vec::new();
 
-        let mut worklist: WorkList<(CFGBlock, Vec<usize>)> = WorkList::new();
+        let mut worklist: WorkList<(CFGBlock, Vec<usize>, HashSet<String>)> = WorkList::new();
         let entry = self.get_entry_node()?;
         let entry_block = self.get_node_weight(entry)?;
-        worklist.push((entry_block, vec![]));
+        let mut initial_visited = HashSet::new();
+        initial_visited.insert(entry_block.get_ident());
+        worklist.push((entry_block, vec![], initial_visited));
 
         while !worklist.empty() {
-            let (cur_block, cur_calls) = worklist.pop();
+            let (cur_block, cur_calls, visited) = worklist.pop();
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_callee_path.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -448,7 +450,13 @@ impl CFG {
             let lines = [cur_calls, cur_block.get_call_lines()].concat();
             let childs = self.get_successors(&cur_block);
             for child in childs {
-                worklist.push((child, lines.clone()));
+                // Skip if this node has already been visited in the current path (cycle detection)
+                if visited.contains(&child.get_ident()) {
+                    continue;
+                }
+                let mut new_visited = visited.clone();
+                new_visited.insert(child.get_ident());
+                worklist.push((child, lines.clone(), new_visited));
             }
         }
         equ_max_len_callee_paths.dedup();
@@ -460,13 +468,15 @@ impl CFG {
         let mut max_caller: Vec<String> = Vec::new();
         let mut equ_max_len_caller: Vec<Vec<String>> = Vec::new();
 
-        let mut worklist: WorkList<(CFGBlock, Vec<String>)> = WorkList::new();
+        let mut worklist: WorkList<(CFGBlock, Vec<String>, HashSet<String>)> = WorkList::new();
         let entry = self.get_entry_node()?;
         let entry_block = self.get_node_weight(entry)?;
-        worklist.push((entry_block, vec![]));
+        let mut initial_visited = HashSet::new();
+        initial_visited.insert(entry_block.get_ident());
+        worklist.push((entry_block, vec![], initial_visited));
 
         while !worklist.empty() {
-            let (cur_block, cur_calls) = worklist.pop();
+            let (cur_block, cur_calls, visited) = worklist.pop();
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_caller.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -482,7 +492,13 @@ impl CFG {
             let lines = [cur_calls, cur_block.get_caller()].concat();
             let childs = self.get_successors(&cur_block);
             for child in childs {
-                worklist.push((child, lines.clone()));
+                // Skip if this node has already been visited in the current path (cycle detection)
+                if visited.contains(&child.get_ident()) {
+                    continue;
+                }
+                let mut new_visited = visited.clone();
+                new_visited.insert(child.get_ident());
+                worklist.push((child, lines.clone(), new_visited));
             }
         }
         equ_max_len_caller.dedup();
@@ -592,20 +608,20 @@ impl CFGBuilder {
 
         let mut worklist = WorkList::new();
         let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry);
         // Bread-first traversal to build graph.
         while !worklist.empty() {
             let curr = worklist.pop_front();
-            if visited.contains(&curr.borrow().get_ident()) {
-                continue;
-            }
             let curr_node = cfg.get_or_add_node(curr.borrow().to_cfg_block());
             for child in curr.borrow().get_succ() {
                 let child_node = cfg.get_or_add_node(child.borrow().to_cfg_block());
                 cfg.add_edge(curr_node, child_node);
-                worklist.push(child.clone());
+                // Only add to worklist if not already visited (prevents redundant processing)
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child.clone());
+                }
             }
-            visited.insert(curr.borrow().get_ident());
         }
         Ok(cfg)
     }
@@ -927,6 +943,8 @@ impl CFGBuilder {
 
         // first traversal to collect labeled block;
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
         while !worklist.empty() {
             let curr = worklist.pop();
@@ -934,12 +952,17 @@ impl CFGBuilder {
                 label_blocks.insert(label_id, curr.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
 
         // second traversal to connect the blocks from goto to label.
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
         while !worklist.empty() {
             let curr = worklist.pop();
@@ -952,7 +975,10 @@ impl CFGBuilder {
                 curr.borrow_mut().add_succ(block.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
         entry
@@ -961,6 +987,8 @@ impl CFGBuilder {
     /// Some return jump cannnot connect during building. Connect Return jump to Exit blocks as a post-process step.
     pub fn add_return_connect(entry: RcBasicBlock, exit: RcBasicBlock) -> RcBasicBlock {
         let mut worklist = WorkList::new();
+        let mut visited = HashSet::new();
+        visited.insert(entry.borrow().get_ident());
         worklist.push(entry.clone());
 
         while !worklist.empty() {
@@ -972,7 +1000,10 @@ impl CFGBuilder {
                 curr.borrow_mut().add_succ(exit.clone());
             }
             for child in curr.borrow().get_succ() {
-                worklist.push(child);
+                // Only add to worklist if not already visited
+                if visited.insert(child.borrow().get_ident()) {
+                    worklist.push(child);
+                }
             }
         }
         entry

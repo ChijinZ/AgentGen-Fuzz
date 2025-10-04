@@ -22,7 +22,7 @@ use crate::{
     config::{self, get_library_name},
     deopt::Deopt,
     execution::Executor,
-    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, Program},
+    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, transform::Transformer, Program},
     request::{self, openai::strip_code_wrapper},
 };
 // use memmap::{Mmap, MmapOptions};
@@ -180,10 +180,11 @@ pub fn extract_useful_error_message(s: &str) -> Option<String> {
     }
 }
 
-pub fn generate_driver_for_bottleneck(
+pub async fn generate_driver_for_bottleneck(
     bottleneck_function: &BottleneckFunction,
     static_info: &StaticInfoFromInstrumentation,
-    monitor: &MyInstrumentationMonitor,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
     prompt_record_file: &mut std::fs::File,
     last_error_msg: &Option<String>,
     last_error_program: &Option<String>,
@@ -192,13 +193,9 @@ pub fn generate_driver_for_bottleneck(
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
-    let mut driver_path: PathBuf = monitor
-        .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
+    let mut driver_path: PathBuf = driver_path_cc;
     if !driver_path.exists() {
-        driver_path = monitor.get_driver_file_path_for_monitor(
-            bottleneck_function.most_relevant_driver_id,
-            &Some("c".to_string()),
-        );
+        driver_path = driver_path_c;
     }
 
     // open driver file and get the driver content
@@ -353,9 +350,8 @@ pub fn generate_driver_for_bottleneck(
         )
     });
 
-    let rt = get_shared_runtime();
-    let llm_result = rt
-        .block_on(request::openai::get_chat_response(req))
+    let llm_result = request::openai::get_chat_response(req)
+        .await
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: String = llm_result.choices[0]
         .message
@@ -433,6 +429,11 @@ pub fn get_api_based_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBu
     return file_path;
 }
 
+pub fn get_api_coverage_file_path(misc_dir_path: &PathBuf) -> PathBuf {
+    let file_path = misc_dir_path.join(config::API_COVERAGE_PATH.to_string() + ".json");
+    return file_path;
+}
+
 pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
     let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
     return file_path;
@@ -464,6 +465,10 @@ impl MiscStorage {
 
     pub fn driver_vec_path(&self) -> PathBuf {
         get_new_driver_vec_file_path(&self.base)
+    }
+
+    pub fn api_coverage_path(&self) -> PathBuf {
+        get_api_coverage_file_path(&self.base)
     }
 
     pub fn llm_record_path(&self) -> PathBuf {
@@ -1627,7 +1632,7 @@ impl MyInstrumentationMonitor {
         return dir_path;
     }
 
-    fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
+    pub fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
         let tmp_path = self.get_driver_file_path_tmp_for_monitor(program_id);
         let ext_str = match ext {
             Some(ext) => ext,
@@ -1635,6 +1640,12 @@ impl MyInstrumentationMonitor {
         };
         let file_path = tmp_path.with_extension(ext_str);
         return file_path;
+    }
+
+    pub fn get_driver_cov_profdata_path(&self, program_id: usize) -> PathBuf {
+        let work_dir = self.get_program_dir_for_monitor(program_id);
+        let profdata_path = crate::deopt::Deopt::get_coverage_file_by_dir(&work_dir);
+        return profdata_path;
     }
 
     fn get_driver_file_path_tmp_for_monitor(&self, program_id: usize) -> PathBuf {
@@ -1649,6 +1660,12 @@ impl MyInstrumentationMonitor {
         let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
         let normal_binary_path: PathBuf = driver_path.with_extension("out");
         return normal_binary_path;
+    }
+
+    fn get_driver_cov_binary_path(&self, program_id: usize) -> PathBuf {
+        let driver_path: PathBuf = self.get_driver_file_path_tmp_for_monitor(program_id);
+        let cov_binary_path: PathBuf = driver_path.with_extension("cov.out");
+        return cov_binary_path;
     }
 
     fn get_normal_run_corpus_dir(&self, program_id: usize) -> PathBuf {
@@ -1685,17 +1702,36 @@ impl MyInstrumentationMonitor {
         deopt: &Deopt,
         fuzz_time_out: u64,
     ) {
-        let mut driver_paths: Vec<PathBuf> = Vec::new();
-        for program in drivers.iter() {
-            let temp_path: PathBuf =
-                self.get_driver_file_path_for_monitor(program.id, &program.ext);
+        // parallel processing of driver file preparation
+        let driver_paths: Vec<PathBuf> = drivers
+            .par_iter()
+            .map(|program| {
+                let temp_path: PathBuf =
+                    self.get_driver_file_path_for_monitor(program.id, &program.ext);
 
-            let mut content: String = String::new();
-            content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
-            content.push_str(&program.serialize());
-            std::fs::write(&temp_path, content).unwrap();
-            driver_paths.push(temp_path);
-        }
+                let mut content: String = String::new();
+                content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
+                content.push_str(&program.serialize());
+                std::fs::write(&temp_path, content).unwrap();
+
+                if let Ok(mut transformer) = Transformer::new(&temp_path, &deopt) {
+                    match transformer.add_fd_sanitizer() {
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!("failed to add fd sanitizer: {:?}", err);
+                        }
+                    }
+                    match transformer.preprocess() {
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!("failed to preprocess: {:?}", err);
+                        }
+                    }
+                }
+
+                temp_path
+            })
+            .collect();
 
         // normal execution for all drivers **in parallel**
         let normal_execution_tasks: Vec<(&Program, &PathBuf)> =
@@ -1704,6 +1740,7 @@ impl MyInstrumentationMonitor {
             .par_iter()
             .for_each(|(driver, driver_path)| {
                 let fuzzer_binary_path: PathBuf = self.get_driver_normal_binary_path(driver.id);
+                let cov_fuzzer_binary_path: PathBuf = self.get_driver_cov_binary_path(driver.id);
                 let corpus_dir: PathBuf = self.get_normal_run_corpus_dir(driver.id);
 
                 executor
@@ -1714,13 +1751,21 @@ impl MyInstrumentationMonitor {
                     )
                     .unwrap();
 
+                executor
+                    .compile(
+                        vec![driver_path],
+                        &cov_fuzzer_binary_path,
+                        crate::execution::Compile::COVERAGE,
+                    )
+                    .unwrap();
+
                 // execute fuzzer for duration timeout.
                 // let res = executor.execute_fuzzer_until_timeout(
                 //     &fuzzer_binary_path,
                 //     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 //     fuzz_time_out,
                 // );
-                let res = executor.execute_fuzzer(
+                let res = executor.execute_fuzzer_long_term_with_fork(
                     &fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                     fuzz_time_out,
@@ -1735,9 +1780,27 @@ impl MyInstrumentationMonitor {
                 let start_time = std::time::Instant::now();
                 let cov_res = executor.collect_code_coverage(
                     Some(driver_path),
-                    &fuzzer_binary_path,
+                    &cov_fuzzer_binary_path,
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 );
+                // the coverage profile data is stored in the "misc/monitor_normal_fuzz/program_id/default.profdata"
+                // we need to move it to the "work/idxxx/default.profdata", so that deopt.get_seed_coverage can find it, 
+                // and update_observer_and_queue_and_its_quality works.
+                let current_cov_profdata_path: PathBuf = self.get_driver_cov_profdata_path(driver.id);
+                if current_cov_profdata_path.exists() {
+                    let old_cov_profdata_path: PathBuf = deopt.get_seed_coverage_file(driver.id).unwrap();
+                    if old_cov_profdata_path.exists() {
+                        info!("update old coverage profile data from {:?} to {:?}", old_cov_profdata_path, current_cov_profdata_path);
+                        std::fs::remove_file(&old_cov_profdata_path).unwrap();
+                    } else {
+                        info!("old coverage profile data not found, copy from {:?} to {:?}", current_cov_profdata_path, old_cov_profdata_path);
+                    }
+                    std::fs::copy(&current_cov_profdata_path, &old_cov_profdata_path).unwrap();
+                    std::fs::remove_file(&current_cov_profdata_path).unwrap();
+                } else {
+                    warn!("coverage profile data not found after running driver over a while: {:?}", current_cov_profdata_path);
+                }
+
                 if let Err(err) = cov_res {
                     info!(
                         "id: {}, error: {:?}, time: {:?}",
