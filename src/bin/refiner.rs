@@ -1361,8 +1361,12 @@ fn main() -> Result<()> {
         let mut usable_drivers: Vec<Program> =
             check_and_save_and_update_for_programs(&drivers, &mut deopt, &mut observer, &executor);
         stage_end("Initial driver extraction", _t_stage);
-        let _t_stage = stage_begin("dynamic collection");
         info!("usable drivers: {}/{}", usable_drivers.len(), drivers.len());
+        if usable_drivers.is_empty() {
+            error!("no usable drivers found, exit");
+            return Err(eyre::eyre!("no usable drivers found, exit"));
+        }
+        let _t_stage = stage_begin("dynamic collection");
         // run each driver for a while to collect their corpus,
         // and then use the corpus to collect dynamic information.
         // In this way, for each driver, we can collect the dynamic information
