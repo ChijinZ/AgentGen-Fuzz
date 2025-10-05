@@ -123,6 +123,13 @@ impl Executor {
 
         // Run the fuzzer on the previous synthesized corpus and collect coverage.
         let corpus_dir: PathBuf = [work_dir.clone(), "corpus".into()].iter().collect();
+
+        // check if the corpus dir is empty
+        if corpus_dir.read_dir()?.next().is_none() {
+            // create a file that has one letter "a" in the corpus dir
+            std::fs::write(corpus_dir.join("a"), "a").unwrap();
+        }
+
         let _coverage = self.collect_code_coverage(
             Some(program_path),
             &fuzzer_binary,
@@ -136,11 +143,12 @@ impl Executor {
         //     &coverage,
         // )?;
         time_logger.log("coverage")?;
+
         // check if the corpus dir is empty
-        if corpus_dir.read_dir()?.next().is_none() {
-            // create a file that has one letter "a" in the corpus dir
-            std::fs::write(corpus_dir.join("a"), "a").unwrap();
-        }
+        // if corpus_dir.read_dir()?.next().is_none() {
+        //     // create a file that has one letter "a" in the corpus dir
+        //     std::fs::write(corpus_dir.join("a"), "a").unwrap();
+        // }
 
         self.evolve_corpus(program_path)?;
         // remove the profraw dir to avoid the huge disk cost.
