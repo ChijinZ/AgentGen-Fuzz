@@ -152,6 +152,15 @@ impl<'de> Deserializer<'de> {
             }
         }
 
+        // If we didn't match any valid token characters, skip the first character
+        // to avoid infinite loops when encountering unexpected characters
+        if index == 0 && !self.input.is_empty() {
+            let first_char = self.input.chars().next().unwrap();
+            log::warn!("Skipping unexpected character '{}' in input: '{}'", first_char, self.input);
+            self.input = &self.input[first_char.len_utf8()..].trim();
+            return Ok("");
+        }
+
         let token = &self.input[..index];
         self.input = self.input[index..].trim();
         Ok(token)
