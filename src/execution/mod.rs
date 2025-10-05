@@ -16,10 +16,15 @@ use crate::{
 };
 use eyre::Result;
 use log::debug;
+use rayon::ThreadPoolBuilder;
 use regex::Regex;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::ChildStderr;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::{
     ffi::OsStr,
     fmt::Debug,
@@ -30,11 +35,8 @@ use std::{
 };
 use sysinfo::System;
 use wait_timeout::ChildExt;
-use rayon::ThreadPoolBuilder;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+
+use std::fmt::Write;
 
 #[derive(Debug, Clone, clap::ValueEnum)]
 pub enum Compile {
@@ -141,8 +143,9 @@ impl Executor {
         let success = output.status.success();
         if !success {
             eyre::bail!(
-                "fail to compile {programs:?}\n, {}",
-                String::from_utf8_lossy(&output.stderr)
+                "fail to compile {programs:?}\n, {}, \n{}",
+                String::from_utf8_lossy(&output.stderr),
+                pretty_command(&cmd)
             );
         }
         Ok(())
@@ -333,7 +336,7 @@ impl Executor {
             let dict_arg = format!("-dict={}", dict.to_string_lossy());
             extra_args.push(OsString::from(dict_arg));
         }
-        
+
         // disable leak detection
         // extra_args.push(OsString::from(format!("-detect_leaks=0")));
         // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
@@ -404,7 +407,12 @@ impl Executor {
         }
     }
 
-    pub fn execute_fuzzer_long_term_with_fork(&self, fuzzer: &Path, corpus: Vec<&Path>, timeout: u64) -> Result<()> {
+    pub fn execute_fuzzer_long_term_with_fork(
+        &self,
+        fuzzer: &Path,
+        corpus: Vec<&Path>,
+        timeout: u64,
+    ) -> Result<()> {
         // make up corpus for each standalone fuzzer.
         let dict = self.deopt.get_library_build_dict_path()?;
 
@@ -653,7 +661,9 @@ impl Executor {
                     ]
                     .iter()
                     .collect();
-                    if let Err(e) = executor.execute_cov_fuzzer(&binary, &corpus_file, &profraw_file) {
+                    if let Err(e) =
+                        executor.execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
+                    {
                         log::error!("execute fuzz_cov failed for {}: {}", corpus_name, e);
                     } else {
                         log::trace!("execute fuzz_cov on corpus finished {}/{}", id + 1, len);
@@ -1146,4 +1156,71 @@ mod tests {
         println!("{res:#?}");
         Ok(())
     }
+}
+
+fn escape_arg(arg: &str) -> String {
+    if arg.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '\\') {
+        format!("{:?}", arg)
+    } else {
+        arg.to_string()
+    }
+}
+
+fn format_one_line(cmd: &Command) -> String {
+    let program = escape_arg(&cmd.get_program().to_string_lossy());
+    let args = cmd
+        .get_args()
+        .map(|a| escape_arg(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{} {}", program, args)
+}
+
+pub fn pretty_command(cmd: &Command) -> String {
+    let mut output = String::new();
+
+    writeln!(&mut output, "Command:").unwrap();
+    writeln!(&mut output, "  Program: {:?}", cmd.get_program()).unwrap();
+
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+    if args.is_empty() {
+        writeln!(&mut output, "  Args: (none)").unwrap();
+    } else {
+        writeln!(&mut output, "  Args:").unwrap();
+        for (i, arg) in args.iter().enumerate() {
+            writeln!(&mut output, "    [{}] {:?}", i, arg).unwrap();
+        }
+    }
+
+    let envs: Vec<_> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    if !envs.is_empty() {
+        writeln!(&mut output, "  ExtraEnv:").unwrap();
+        for (k, v) in envs {
+            match v {
+                Some(val) => writeln!(&mut output, "    {} = {:?}", k, val).unwrap(),
+                None => writeln!(&mut output, "    {} = (removed)", k).unwrap(),
+            }
+        }
+    }
+
+    if let Some(dir) = cmd.get_current_dir() {
+        writeln!(&mut output, "  CurrentDir: {:?}", dir).unwrap();
+    }
+
+    writeln!(
+        &mut output,
+        "  OneLineReproduciableCommand: {}",
+        format_one_line(cmd)
+    )
+    .unwrap();
+
+    output
 }
