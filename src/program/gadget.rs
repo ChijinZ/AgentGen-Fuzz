@@ -819,6 +819,9 @@ pub mod ctype {
             return Ok(format!("FnPointer<{unalias_ty}>"));
         }
 
+        let mut last_input_len = de.input.len();
+        let mut stuck_count = 0;
+        
         while !de.is_empty() {
             if de.peek_char()? == '*' || de.peek_char()? == '[' {
                 if is_const {
@@ -847,8 +850,25 @@ pub mod ctype {
                 de.eat_token("__restrict")?;
                 continue;
             }
+            
             let next_token = de.next_token()?;
-            ty_name.push(next_token);
+            
+            // Check if we're making progress
+            let current_input_len = de.input.len();
+            if current_input_len >= last_input_len {
+                stuck_count += 1;
+                if stuck_count > 3 {
+                    log::error!("Infinite loop detected in to_gadget_type for input: '{}', remaining: '{}'", input, de.input);
+                    return Err(eyre::eyre!("Failed to parse type: infinite loop detected"));
+                }
+            } else {
+                stuck_count = 0;
+            }
+            last_input_len = current_input_len;
+            
+            if !next_token.is_empty() {
+                ty_name.push(next_token);
+            }
         }
         let mut ty_name = ty_name.join(" ");
         for pointer in pointer_layers.iter().rev() {
