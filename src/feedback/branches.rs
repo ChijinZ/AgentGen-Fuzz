@@ -198,6 +198,17 @@ impl GlobalBranches {
                 continue;
             }
             let global_states = tmp.unwrap();
+
+
+            if global_states.get_branches().len() != func_states.len() {
+                log::error!("global_states.len() != func_branches.len(), func_name: {func_name}");
+                log::error!("global_states.len(): {}", global_states.get_branches().len());
+                log::error!("func_branches.len(): {}", func_states.len());
+                log::error!("global_states: {:?}", global_states.get_branches());
+                log::error!("func_branches: {:?}", func_states);
+                continue;
+            }
+
             let has_new = Self::check_branch_states(global_states, &func_states);
             if !has_new.is_empty() {
                 new_branches.insert(func_name.to_string(), has_new);

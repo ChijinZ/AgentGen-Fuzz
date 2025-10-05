@@ -22,7 +22,10 @@ use crate::{
     config::{self, get_library_name},
     deopt::Deopt,
     execution::Executor,
-    program::{gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, transform::Transformer, Program},
+    program::{
+        gadget::dump_func_gadgets_tostr, serde::Serialize as PSerialize, transform::Transformer,
+        Program,
+    },
     request::{self, openai::strip_code_wrapper},
 };
 // use memmap::{Mmap, MmapOptions};
@@ -48,7 +51,6 @@ pub const MAX_REFINE_ITERATION: u64 = 10;
 
 pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
-
 
 // Global concurrency limit for parallel LLM requests
 pub const MAX_LLM_REQUEST_PAR_N: usize = 30;
@@ -256,8 +258,8 @@ pub async fn generate_driver_for_bottleneck(
     let system_prompt_str: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE2
         .replace("{project}", &project_name)
         .replace("{APIs}", &dump_func_gadgets_tostr());
-        // .replace("{EXAMPLES}", &examples);
-        // .replace("{APIs}", &dump_func_gadgets_tostr());
+    // .replace("{EXAMPLES}", &examples);
+    // .replace("{APIs}", &dump_func_gadgets_tostr());
     // Format source code from bottleneck function
     let source_code_str = if let Some(sources) = &bottleneck_function.function_source_code {
         sources
@@ -294,8 +296,8 @@ pub async fn generate_driver_for_bottleneck(
     if last_error_msg.is_some() {
         info!("last_error_msg: {:?}", last_error_msg);
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
-        let concise_err_msg: String = extract_useful_error_message(full_err_msg)
-            .unwrap_or_else(|| full_err_msg.clone());
+        let concise_err_msg: String =
+            extract_useful_error_message(full_err_msg).unwrap_or_else(|| full_err_msg.clone());
         // let truncated_err_msg: String = if full_err_msg.len() > 700 {
         //     format!("{}...", &full_err_msg[..700])
         // } else {
@@ -307,7 +309,10 @@ pub async fn generate_driver_for_bottleneck(
             // "{}\n{}",
             // user_prompt_str, remove the user prompt, only keep the error message and the error program
             config::ADJUST_ERROR_GENERATION_TEMPLATE2
-                .replace("{bottleneck_function_signature}", &bottleneck_func_signature)
+                .replace(
+                    "{bottleneck_function_signature}",
+                    &bottleneck_func_signature
+                )
                 .replace("{error_message}", &concise_err_msg)
                 .replace("{error_program}", last_error_program.as_ref().unwrap())
         );
@@ -326,9 +331,13 @@ pub async fn generate_driver_for_bottleneck(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
-            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
+        config::get_openai_model_name(),
+        vec![system_msg, user_msg],
+        None,
+        None,
+    )
+    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -404,7 +413,11 @@ pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<Bottl
     bottleneck_functions
 }
 
-pub fn save_driver_vec(driver_vec_path: &str, driver_vec: &Vec<BottleneckAndDriver>, misc_dir_path: &PathBuf) {
+pub fn save_driver_vec(
+    driver_vec_path: &str,
+    driver_vec: &Vec<BottleneckAndDriver>,
+    misc_dir_path: &PathBuf,
+) {
     let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
     let file = std::fs::File::create(file_path).unwrap();
     let writer = std::io::BufWriter::new(file);
@@ -674,7 +687,11 @@ pub fn validate_no_bad_string_escapes(code: &str) -> Result<(), RefineError> {
                             // allowed by our unescape_string
                         }
                         'u' | 'U' => {
-                            return Err(mk_err(line, col, "\\u/\\U unicode escapes are not supported"));
+                            return Err(mk_err(
+                                line,
+                                col,
+                                "\\u/\\U unicode escapes are not supported",
+                            ));
                         }
                         'x' => {
                             return Err(mk_err(line, col, "\\x hex escapes are not supported"));
@@ -708,7 +725,11 @@ pub fn validate_no_bad_string_escapes(code: &str) -> Result<(), RefineError> {
 
     // If literal ended with a trailing backslash
     if matches!(state, State::String | State::Char) && pending_escape {
-        return Err(mk_err(line, col.saturating_sub(1), "dangling backslash at end of literal"));
+        return Err(mk_err(
+            line,
+            col.saturating_sub(1),
+            "dangling backslash at end of literal",
+        ));
     }
 
     Ok(())
@@ -817,9 +838,13 @@ fn is_easy_to_cover_via_llm(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest =
-        request::openai::create_chat_request(config::get_openai_model_name(), vec![system_msg, user_msg], None, None)
-            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
+        config::get_openai_model_name(),
+        vec![system_msg, user_msg],
+        None,
+        None,
+    )
+    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -1632,7 +1657,11 @@ impl MyInstrumentationMonitor {
         return dir_path;
     }
 
-    pub fn get_driver_file_path_for_monitor(&self, program_id: usize, ext: &Option<String>) -> PathBuf {
+    pub fn get_driver_file_path_for_monitor(
+        &self,
+        program_id: usize,
+        ext: &Option<String>,
+    ) -> PathBuf {
         let tmp_path = self.get_driver_file_path_tmp_for_monitor(program_id);
         let ext_str = match ext {
             Some(ext) => ext,
@@ -1784,21 +1813,32 @@ impl MyInstrumentationMonitor {
                     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
                 );
                 // the coverage profile data is stored in the "misc/monitor_normal_fuzz/program_id/default.profdata"
-                // we need to move it to the "work/idxxx/default.profdata", so that deopt.get_seed_coverage can find it, 
+                // we need to move it to the "work/idxxx/default.profdata", so that deopt.get_seed_coverage can find it,
                 // and update_observer_and_queue_and_its_quality works.
-                let current_cov_profdata_path: PathBuf = self.get_driver_cov_profdata_path(driver.id);
+                let current_cov_profdata_path: PathBuf =
+                    self.get_driver_cov_profdata_path(driver.id);
                 if current_cov_profdata_path.exists() {
-                    let old_cov_profdata_path: PathBuf = deopt.get_seed_coverage_file(driver.id).unwrap();
+                    let old_cov_profdata_path: PathBuf =
+                        deopt.get_seed_coverage_file(driver.id).unwrap();
                     if old_cov_profdata_path.exists() {
-                        info!("update old coverage profile data from {:?} to {:?}", old_cov_profdata_path, current_cov_profdata_path);
+                        info!(
+                            "update old coverage profile data from {:?} to {:?}",
+                            old_cov_profdata_path, current_cov_profdata_path
+                        );
                         std::fs::remove_file(&old_cov_profdata_path).unwrap();
                     } else {
-                        info!("old coverage profile data not found, copy from {:?} to {:?}", current_cov_profdata_path, old_cov_profdata_path);
+                        info!(
+                            "old coverage profile data not found, copy from {:?} to {:?}",
+                            current_cov_profdata_path, old_cov_profdata_path
+                        );
                     }
                     std::fs::copy(&current_cov_profdata_path, &old_cov_profdata_path).unwrap();
                     std::fs::remove_file(&current_cov_profdata_path).unwrap();
                 } else {
-                    warn!("coverage profile data not found after running driver over a while: {:?}", current_cov_profdata_path);
+                    warn!(
+                        "coverage profile data not found after running driver over a while: {:?}",
+                        current_cov_profdata_path
+                    );
                 }
 
                 if let Err(err) = cov_res {
@@ -2605,10 +2645,12 @@ impl StaticInfoFromInstrumentation {
                 {
                     // check the jumps inside the functions are the same
                     let empty_vec: Vec<usize> = Vec::new();
-                    let old_jump_ids: &Vec<usize> =
-                        old_func_to_jumps_map.get(&old_func_id).unwrap_or(&empty_vec);
-                    let new_jump_ids: &Vec<usize> =
-                        new_func_to_jumps_map.get(&new_func_id).unwrap_or(&empty_vec);
+                    let old_jump_ids: &Vec<usize> = old_func_to_jumps_map
+                        .get(&old_func_id)
+                        .unwrap_or(&empty_vec);
+                    let new_jump_ids: &Vec<usize> = new_func_to_jumps_map
+                        .get(&new_func_id)
+                        .unwrap_or(&empty_vec);
                     if old_jump_ids.len() != new_jump_ids.len() {
                         error!(
                             "although the functions are the same, the jumps inside are different\n
@@ -2631,6 +2673,41 @@ impl StaticInfoFromInstrumentation {
                             );
                         }
                         continue;
+                    } else {
+                        let mut has_different_jump = false;
+                        for (old_jump_id, new_jump_id) in
+                            old_jump_ids.iter().zip(new_jump_ids.iter())
+                        {
+                            if !(other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
+                                && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
+                                && other.jumps[*old_jump_id].jump_type
+                                    == self.jumps[*new_jump_id].jump_type)
+                            {
+                                // "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
+                                // old_jump_id,
+                                // new_jump_id,
+                                // other.jumps[*old_jump_id],
+                                // self.jumps[*new_jump_id]
+                                error!(
+                                    "although the functions are the same and the length of jumps inside them are the same, the jumps are different. function signature: \n
+                                    old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",old_jump_ids,
+                                    new_jump_ids,
+                                    other.funcs[old_func_id],
+                                    self.funcs[new_func_id]
+                                );
+                                error!(
+                                    "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
+                                    old_jump_id,
+                                    new_jump_id,
+                                    other.jumps[*old_jump_id],
+                                    self.jumps[*new_jump_id]
+                                );
+                                has_different_jump = true;
+                            }
+                        }
+                        if has_different_jump {
+                            continue;
+                        }
                     }
 
                     old_new_func_id_map.insert(old_func_id, new_func_id);
