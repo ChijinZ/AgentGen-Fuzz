@@ -62,6 +62,7 @@ pub fn get_func_gadgets_enhanced() -> &'static Vec<FuncGadget> {
     static ENHANCED_GADGETS: OnceCell<Vec<FuncGadget>> = OnceCell::new();
     ENHANCED_GADGETS.get_or_init(|| {
         info!("Extracting function gadgets using enhanced method (AST + LLM)...");
+        info!("the USE_LLM_TO_EXTRACT_GADGETS is {}", USE_LLM_TO_EXTRACT_GADGETS);
         let deopt = Deopt::new(config::get_library_name()).unwrap();
 
         // Load cached enhanced gadgets if present
@@ -485,6 +486,7 @@ pub mod func_gadget {
         let headers = deopt.obtain_library_include_headers()?;
         let mut gadgets = Vec::new();
         for header in headers {
+            log::debug!("parsing func gadgets from header: {}", header.to_string_lossy());
             if let Some(ext) = header.extension() {
                 if ext != "h" && ext != "hpp" && ext != "hxx" {
                     continue;
@@ -803,6 +805,7 @@ pub mod ctype {
 
     use crate::{deopt::Deopt, program::serde::Deserializer};
 
+    use std::collections::HashSet;
     use super::{get_type_gadget, TypeClass};
 
     pub fn to_gadget_type(input: &str) -> eyre::Result<String> {
@@ -1085,9 +1088,18 @@ pub mod ctype {
 
     /// Recover the canonical type for a human wrappered type.
     pub fn retrieve_canonical_type(ty: &str) -> String {
+        
         let mut full_type = String::from(ty);
         let mut ty_name = get_unsugared_unqualified_type(ty);
+        let mut visited = HashSet::new();
+        
         while let Some(ty_gadget) = get_type_gadget(&ty_name) {
+            // Check for circular typedef to prevent infinite loop
+            if !visited.insert(ty_name.clone()) {
+                log::warn!("Circular typedef detected for type: {}", ty_name);
+                break;
+            }
+            
             if matches!(&ty_gadget.class, TypeClass::Typedef) {
                 if let Some(underly_ty) = &ty_gadget.underly_ty {
                     let re = Regex::new(&format!(r"\b{ty_name}\b")).unwrap();
