@@ -536,6 +536,11 @@ impl Deopt {
             .collect();
         if !corpus_dir.exists() {
             utils::copy_corpus(&self.get_library_build_corpus_dir()?, &corpus_dir)?;
+            // if the corpus dir is empty, create a file that has one letter "a" in the corpus dir
+            if corpus_dir.read_dir()?.next().is_none() {
+                log::warn!("In get_library_shared_corpus_dir phase, corpus directory {:?} is empty", corpus_dir);
+                std::fs::write(corpus_dir.join("a"), "a").unwrap();
+            }
         }
         Ok(corpus_dir)
     }

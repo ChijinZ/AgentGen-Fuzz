@@ -726,13 +726,13 @@ impl Executor {
             "-merge_control_file={}",
             control_file.to_string_lossy().to_string()
         );
-        debug!("fuzz binary: {fuzzer_binary:?}, mcf_arg: {mcf_arg:?}");
         let extra_args = vec![
             OsStr::new("-merge=1"),
             OsStr::new(&mcf_arg),
             minimize_dir.as_os_str(),
             corpus.as_os_str(),
         ];
+        debug!("fuzz binary: {fuzzer_binary:?}, extra_args: {extra_args:?}");
         let child = self.spawn(fuzzer_binary, extra_args, vec![], None, None, true);
         let output = child.wait_with_output()?;
         if !output.status.success() {

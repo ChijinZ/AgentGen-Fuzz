@@ -6,7 +6,7 @@ use crate::{
     Deopt,
 };
 use eyre::Result;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use rayon::prelude::*;
 use std::{
     path::{Path, PathBuf},
@@ -303,6 +303,11 @@ impl Executor {
         };
 
         let corpus: PathBuf = [work_dir.clone(), "corpus".into()].iter().collect();
+        if !corpus.exists() {
+            // create a file that has one letter "a" in the corpus dir
+            warn!("In evolve_corpus phase, corpus directory {:?} does not exist", corpus);
+            std::fs::write(corpus.join("a"), "a").unwrap();
+        }
         let control_file: PathBuf = [work_dir, "merge_control_file".into()].iter().collect();
         self.minimize_by_control_file(&fuzzer_binary, &corpus, &control_file)?;
         let start_time = std::time::Instant::now();
