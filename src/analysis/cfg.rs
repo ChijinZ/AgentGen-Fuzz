@@ -210,9 +210,17 @@ impl CFGBlock {
         let mut line_locs = Vec::new();
         for stmt in &self.stmts {
             let mut worklist = WorkList::new();
+            let mut visited = HashSet::new();
             worklist.push(stmt.as_ref());
             while !worklist.empty() {
                 let cur = worklist.pop();
+                // Use pointer address as unique identifier for cycle detection
+                let node_id = cur as *const _ as usize;
+                if visited.contains(&node_id) {
+                    continue;
+                }
+                visited.insert(node_id);
+                
                 if let Clang::CallExpr(ce) = &cur.kind {
                     let call_name = ce.get_name_as_string(cur);
                     if is_library_api(&call_name) {
