@@ -210,9 +210,17 @@ impl CFGBlock {
         let mut line_locs = Vec::new();
         for stmt in &self.stmts {
             let mut worklist = WorkList::new();
+            let mut visited = HashSet::new();
             worklist.push(stmt.as_ref());
             while !worklist.empty() {
                 let cur = worklist.pop();
+                // Use pointer address as unique identifier for cycle detection
+                let node_id = cur as *const _ as usize;
+                if visited.contains(&node_id) {
+                    continue;
+                }
+                visited.insert(node_id);
+                
                 if let Clang::CallExpr(ce) = &cur.kind {
                     let call_name = ce.get_name_as_string(cur);
                     if is_library_api(&call_name) {
@@ -441,8 +449,17 @@ impl CFG {
         initial_visited.insert(entry_block.get_ident());
         worklist.push((entry_block, vec![], initial_visited));
 
+        // Pruning: for each node ident, remember the best (largest) path length we've seen.
+        // If a new path to the same node is not longer, skip exploring it.
+        let mut best_len: HashMap<String, usize> = HashMap::new();
+        // Lightweight metrics for diagnostics
+        let mut popped_count: usize = 0;
+        let mut pushed_count: usize = 0;
+        let mut pruned_by_bestlen: usize = 0;
+
         while !worklist.empty() {
             let (cur_block, cur_calls, visited) = worklist.pop();
+            popped_count += 1;
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_callee_path.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -455,19 +472,46 @@ impl CFG {
                 }
                 continue;
             }
-            let lines = [cur_calls, cur_block.get_call_lines()].concat();
+            // Compute block contribution once; only build concatenated vector if we actually push
+            let block_call_lines = cur_block.get_call_lines();
+            let next_len = cur_calls.len() + block_call_lines.len();
+            let mut lines_for_push: Option<Vec<usize>> = None;
             let childs = self.get_successors(&cur_block);
             for child in childs {
                 // Skip if this node has already been visited in the current path (cycle detection)
                 if visited.contains(&child.get_ident()) {
                     continue;
                 }
+                // Best-length pruning for the child
+                let child_ident = child.get_ident();
+                if let Some(prev_best) = best_len.get(&child_ident) {
+                    if *prev_best >= next_len {
+                        pruned_by_bestlen += 1;
+                        continue;
+                    }
+                }
+                // Update best known length for child
+                best_len.insert(child_ident, next_len);
+
+                // Lazily build the concatenated vector once
+                if lines_for_push.is_none() {
+                    let mut tmp = cur_calls.clone();
+                    tmp.extend(block_call_lines.clone());
+                    lines_for_push = Some(tmp);
+                }
                 let mut new_visited = visited.clone();
                 new_visited.insert(child.get_ident());
-                worklist.push((child, lines.clone(), new_visited));
+                worklist.push((child, lines_for_push.as_ref().unwrap().clone(), new_visited));
+                pushed_count += 1;
             }
         }
         equ_max_len_callee_paths.dedup();
+        if pruned_by_bestlen > 0 || popped_count > 100_000 {
+            log::warn!(
+                "visit_max_caller_path diagnostics: popped={}, pushed={}, pruned_by_bestlen={}",
+                popped_count, pushed_count, pruned_by_bestlen
+            );
+        }
         Ok(equ_max_len_callee_paths)
     }
 
@@ -483,8 +527,15 @@ impl CFG {
         initial_visited.insert(entry_block.get_ident());
         worklist.push((entry_block, vec![], initial_visited));
 
+        // Pruning and diagnostics
+        let mut best_len: HashMap<String, usize> = HashMap::new();
+        let mut popped_count: usize = 0;
+        let mut pushed_count: usize = 0;
+        let mut pruned_by_bestlen: usize = 0;
+
         while !worklist.empty() {
             let (cur_block, cur_calls, visited) = worklist.pop();
+            popped_count += 1;
             if cur_block.is_exit() {
                 match cur_calls.len().cmp(&max_caller.len()) {
                     std::cmp::Ordering::Less => continue,
@@ -497,19 +548,46 @@ impl CFG {
                 }
                 continue;
             }
-            let lines = [cur_calls, cur_block.get_caller()].concat();
+            // Compute block contribution once; only build concatenated vector if we actually push
+            let block_callers = cur_block.get_caller();
+            let next_len = cur_calls.len() + block_callers.len();
+            let mut lines_for_push: Option<Vec<String>> = None;
             let childs = self.get_successors(&cur_block);
             for child in childs {
                 // Skip if this node has already been visited in the current path (cycle detection)
                 if visited.contains(&child.get_ident()) {
                     continue;
                 }
+                // Best-length pruning for the child
+                let child_ident = child.get_ident();
+                if let Some(prev_best) = best_len.get(&child_ident) {
+                    if *prev_best >= next_len {
+                        pruned_by_bestlen += 1;
+                        continue;
+                    }
+                }
+                // Update best known length for child
+                best_len.insert(child_ident, next_len);
+
+                // Lazily build the concatenated vector once
+                if lines_for_push.is_none() {
+                    let mut tmp = cur_calls.clone();
+                    tmp.extend(block_callers.clone());
+                    lines_for_push = Some(tmp);
+                }
                 let mut new_visited = visited.clone();
                 new_visited.insert(child.get_ident());
-                worklist.push((child, lines.clone(), new_visited));
+                worklist.push((child, lines_for_push.as_ref().unwrap().clone(), new_visited));
+                pushed_count += 1;
             }
         }
         equ_max_len_caller.dedup();
+        if pruned_by_bestlen > 0 || popped_count > 100_000 {
+            log::warn!(
+                "visit_max_caller diagnostics: popped={}, pushed={}, pruned_by_bestlen={}",
+                popped_count, pushed_count, pruned_by_bestlen
+            );
+        }
         Ok(equ_max_len_caller)
     }
 
