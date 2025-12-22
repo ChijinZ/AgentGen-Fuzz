@@ -1176,41 +1176,74 @@ fn save_deopt_monitor_observer(
         .unwrap();
 }
 
-/// Compute aggregated library coverage over all current seeds by merging their
-/// individual coverage profiles.
+/// Compute aggregated library coverage by merging coverage profiles.
+/// If `program_ids` is non-empty, only those drivers' coverage profiles
+/// (identified by their `id`) are merged. Otherwise, this falls back to
+/// enumerating all seeds from `seeds/` as before.
 fn compute_library_coverage_from_seeds(
     deopt: &Deopt,
     executor: &Executor,
+    program_ids: &[usize],
 ) -> eyre::Result<Option<CodeCoverage>> {
-    let seed_dir = deopt.get_library_seed_dir()?;
-    let seed_files = prompt_fuzz::deopt::utils::read_sort_dir(&seed_dir)?;
-
     let mut prof_files: Vec<PathBuf> = Vec::new();
-    for seed in &seed_files {
-        let program = match Program::load_from_path(seed) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("failed to load seed program from {:?}: {:?}", seed, e);
+
+    if !program_ids.is_empty() {
+        // Use only the explicitly provided program ids (deduplicated)
+        let mut seen = HashSet::new();
+        for id in program_ids {
+            if !seen.insert(*id) {
                 continue;
             }
-        };
-        let prof = match deopt.get_seed_coverage_file(program.id) {
-            Ok(p) => p,
-            Err(e) => {
+            let prof = match deopt.get_seed_coverage_file(*id) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(
+                        "failed to get coverage file for driver id {}: {:?}",
+                        id, e
+                    );
+                    continue;
+                }
+            };
+            if prof.exists() {
+                prof_files.push(prof);
+            } else {
                 warn!(
-                    "failed to get coverage file for seed {} ({:?}): {:?}",
-                    program.id, seed, e
+                    "coverage file does not exist for driver id {} at {:?}",
+                    id, prof
                 );
-                continue;
             }
-        };
-        if prof.exists() {
-            prof_files.push(prof);
-        } else {
-            warn!(
-                "coverage file does not exist for seed {} at {:?}",
-                program.id, prof
-            );
+        }
+    } else {
+        // Backward-compatible behavior: merge coverage of all seeds
+        let seed_dir = deopt.get_library_seed_dir()?;
+        let seed_files = prompt_fuzz::deopt::utils::read_sort_dir(&seed_dir)?;
+
+        for seed in &seed_files {
+            let program = match Program::load_from_path(seed) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("failed to load seed program from {:?}: {:?}", seed, e);
+                    continue;
+                }
+            };
+            let prof = match deopt.get_seed_coverage_file(program.id) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(
+                        "failed to get coverage file for seed {} ({:?}): {:?}",
+                        program.id, seed, e
+                    );
+                    continue;
+                }
+            };
+            if prof.exists() {
+                prof_files.push(prof);
+            } else {
+                warn!(
+                    "coverage file does not exist for seed {} at {:?}",
+                    program.id, prof
+                );
+            }
         }
     }
 
@@ -1390,6 +1423,9 @@ fn main() -> Result<()> {
     let mut total_lib_lines: u64 = 0;
     let mut total_lib_branches: u64 = 0;
 
+    // record which drivers have been run with coverage collection so far
+    let mut coverage_program_ids: Vec<usize> = Vec::new();
+
     // test OpenAI connection
     test_openai_connection()?;
 
@@ -1462,6 +1498,9 @@ fn main() -> Result<()> {
             update_observer_and_queue_and_its_quality(driver, &mut deopt, &mut observer);
         }
 
+        // record these drivers as contributing to library coverage
+        coverage_program_ids.extend(usable_drivers.iter().map(|p| p.id));
+
         save_deopt_monitor_observer(&deopt, &instrumention_monitor, &observer);
     } else {
         load_deopt_monitor_observer(&mut deopt, &mut instrumention_monitor, &mut observer);
@@ -1475,7 +1514,9 @@ fn main() -> Result<()> {
     }
 
     // compute aggregated library coverage (lines & branches) before refine
-    if let Ok(Some(cov_before)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+    if let Ok(Some(cov_before)) =
+        compute_library_coverage_from_seeds(&deopt, &executor, &coverage_program_ids)
+    {
         let summary = cov_before.get_total_summary();
         total_lib_lines = summary.count_total_lines() as u64;
         total_lib_branches = summary.count_total_branches() as u64;
@@ -1565,7 +1606,14 @@ fn main() -> Result<()> {
     }
 
     // compute aggregated library coverage after API-based driver extraction
-    if let Ok(Some(cov_mid)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+    coverage_program_ids.extend(
+        api_based_new_driver_programs
+            .iter()
+            .map(|p| p.id),
+    );
+    if let Ok(Some(cov_mid)) =
+        compute_library_coverage_from_seeds(&deopt, &executor, &coverage_program_ids)
+    {
         let summary = cov_mid.get_total_summary();
         let covered_lines_mid = summary.count_covered_lines() as u64;
         let covered_branches_mid = summary.count_covered_branches() as u64;
@@ -1714,7 +1762,11 @@ fn main() -> Result<()> {
     }
 
     // compute aggregated library coverage after refine (final)
-    if let Ok(Some(cov_after)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+    // NOTE: Here we intentionally use *all* historical seeds' coverage
+    coverage_program_ids.extend(refined_driver_programs.iter().map(|p| p.id));
+    if let Ok(Some(cov_after)) =
+        compute_library_coverage_from_seeds(&deopt, &executor, &[])
+    {
         let summary = cov_after.get_total_summary();
         total_lib_lines = summary.count_total_lines() as u64;
         total_lib_branches = summary.count_total_branches() as u64;
