@@ -30,7 +30,7 @@ use prompt_fuzz::{
     deopt::Deopt,
     execution::{logger::init_gtl, Executor},
     feedback::{
-        // clang_coverage::{CodeCoverage, CovFunction},
+        clang_coverage::CodeCoverage,
         observer::Observer,
     },
     init_logger,
@@ -1176,6 +1176,72 @@ fn save_deopt_monitor_observer(
         .unwrap();
 }
 
+/// Compute aggregated library coverage over all current seeds by merging their
+/// individual coverage profiles.
+fn compute_library_coverage_from_seeds(
+    deopt: &Deopt,
+    executor: &Executor,
+) -> eyre::Result<Option<CodeCoverage>> {
+    let seed_dir = deopt.get_library_seed_dir()?;
+    let seed_files = prompt_fuzz::deopt::utils::read_sort_dir(&seed_dir)?;
+
+    let mut prof_files: Vec<PathBuf> = Vec::new();
+    for seed in &seed_files {
+        let program = match Program::load_from_path(seed) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("failed to load seed program from {:?}: {:?}", seed, e);
+                continue;
+            }
+        };
+        let prof = match deopt.get_seed_coverage_file(program.id) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(
+                    "failed to get coverage file for seed {} ({:?}): {:?}",
+                    program.id, seed, e
+                );
+                continue;
+            }
+        };
+        if prof.exists() {
+            prof_files.push(prof);
+        } else {
+            warn!(
+                "coverage file does not exist for seed {} at {:?}",
+                program.id, prof
+            );
+        }
+    }
+
+    if prof_files.is_empty() {
+        warn!("no seed coverage profiles found when computing library coverage");
+        return Ok(None);
+    }
+
+    let mut merged_profdata: PathBuf = deopt.get_library_misc_dir()?;
+    merged_profdata.push("refiner_seeds_merged.profdata");
+
+    if let Err(e) = Executor::merge_profdata(&prof_files, &merged_profdata) {
+        warn!(
+            "failed to merge seed coverage profiles into {:?}: {:?}",
+            merged_profdata, e
+        );
+        return Ok(None);
+    }
+
+    match executor.obtain_cov_from_profdata(&merged_profdata) {
+        Ok(cov) => Ok(Some(cov)),
+        Err(e) => {
+            warn!(
+                "failed to obtain merged code coverage from {:?}: {:?}",
+                merged_profdata, e
+            );
+            Ok(None)
+        }
+    }
+}
+
 fn load_deopt_monitor_observer(
     deopt: &mut Deopt,
     monitor: &mut MyInstrumentationMonitor,
@@ -1307,11 +1373,22 @@ fn main() -> Result<()> {
     let mut time_generate_api_based_new_drivers_secs: u64 = 0;
     let time_run_new_drivers_secs: u64;
 
-    // record coverage counts
+    // record coverage counts (observer-based branch coverage)
     let covered_branches_before_refine: u64;
     let covered_branches_after_refine: u64;
     let covered_branches_after_api_based_driver_extraction: u64;
-    let total_branches: u64;
+    let total_observer_branches: u64;
+
+    // aggregated code coverage COUNTS from CodeCoverage (library-level)
+    // these are all "covered X count", not ratios
+    let mut line_coverage_before_refine: u64 = 0;
+    let mut line_coverage_after_api_based_driver_extraction: u64 = 0;
+    let mut line_coverage_after_refine: u64 = 0;
+    let mut branch_coverage_before_refine: u64 = 0;
+    let mut branch_coverage_after_api_based_driver_extraction: u64 = 0;
+    let mut branch_coverage_after_refine: u64 = 0;
+    let mut total_lib_lines: u64 = 0;
+    let mut total_lib_branches: u64 = 0;
 
     // test OpenAI connection
     test_openai_connection()?;
@@ -1397,6 +1474,17 @@ fn main() -> Result<()> {
         covered_branches_before_refine = covered as u64;
     }
 
+    // compute aggregated library coverage (lines & branches) before refine
+    if let Ok(Some(cov_before)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+        let summary = cov_before.get_total_summary();
+        total_lib_lines = summary.count_total_lines() as u64;
+        total_lib_branches = summary.count_total_branches() as u64;
+        let covered_lines = summary.count_covered_lines() as u64;
+        let covered_branches = summary.count_covered_branches() as u64;
+        line_coverage_before_refine = covered_lines;
+        branch_coverage_before_refine = covered_branches;
+    }
+
     // API_COVERAGE BASED Driver generation
     let api_based_new_driver_vec_path: PathBuf = storage.api_based_driver_vec_path();
     let _t_stage = stage_begin("Load API coverage generated new drivers");
@@ -1474,6 +1562,15 @@ fn main() -> Result<()> {
     {
         let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
         covered_branches_after_api_based_driver_extraction = covered as u64;
+    }
+
+    // compute aggregated library coverage after API-based driver extraction
+    if let Ok(Some(cov_mid)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+        let summary = cov_mid.get_total_summary();
+        let covered_lines_mid = summary.count_covered_lines() as u64;
+        let covered_branches_mid = summary.count_covered_branches() as u64;
+        line_coverage_after_api_based_driver_extraction = covered_lines_mid;
+        branch_coverage_after_api_based_driver_extraction = covered_branches_mid;
     }
 
     // find the uncovered *bottleneck functions* that can largely increase
@@ -1613,7 +1710,18 @@ fn main() -> Result<()> {
     {
         let (covered, total) = observer.get_global_branches().compute_branch_coverage();
         covered_branches_after_refine = covered as u64;
-        total_branches = total as u64;
+        total_observer_branches = total as u64;
+    }
+
+    // compute aggregated library coverage after refine (final)
+    if let Ok(Some(cov_after)) = compute_library_coverage_from_seeds(&deopt, &executor) {
+        let summary = cov_after.get_total_summary();
+        total_lib_lines = summary.count_total_lines() as u64;
+        total_lib_branches = summary.count_total_branches() as u64;
+        let covered_lines_after = summary.count_covered_lines() as u64;
+        let covered_branches_after = summary.count_covered_branches() as u64;
+        line_coverage_after_refine = covered_lines_after;
+        branch_coverage_after_refine = covered_branches_after;
     }
 
     // check if the bottleneck functions are covered by the new drivers
@@ -1674,7 +1782,19 @@ fn main() -> Result<()> {
             "covered_before_refine": covered_branches_before_refine,
             "covered_after_api_based_driver_extraction": covered_branches_after_api_based_driver_extraction,
             "covered_after_refine": covered_branches_after_refine,
-            "total_branches": total_branches
+            "total_branches": total_observer_branches
+        },
+        "CodeCoverage": {
+            "line_coverage_before_refine": line_coverage_before_refine,
+            "line_coverage_after_api_based_driver_extraction": line_coverage_after_api_based_driver_extraction,
+            "line_coverage_after_refine": line_coverage_after_refine,
+            "total_line_coverage": line_coverage_after_refine,
+            "branch_coverage_before_refine": branch_coverage_before_refine,
+            "branch_coverage_after_api_based_driver_extraction": branch_coverage_after_api_based_driver_extraction,
+            "branch_coverage_after_refine": branch_coverage_after_refine,
+            "total_branch_coverage": branch_coverage_after_refine,
+            "total_lines": total_lib_lines,
+            "total_branches": total_lib_branches
         },
         "bottlenecks": {
             "covered_count": covered_func_num,
