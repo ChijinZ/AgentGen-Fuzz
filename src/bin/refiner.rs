@@ -1212,73 +1212,108 @@ fn save_deopt_monitor_observer(
 }
 
 /// Compute aggregated library coverage by merging coverage profiles.
-/// If `program_ids` is non-empty, only those drivers' coverage profiles
-/// (identified by their `id`) are merged. Otherwise, this falls back to
-/// enumerating all seeds from `seeds/` as before.
+/// At each call, we consider the union of:
+///   - all historical seeds under `seeds/`
+///   - all historical successful drivers under `succ_seeds/`
+///   - all `program_ids` passed in from the current refiner session.
 fn compute_library_coverage_from_seeds(
     deopt: &Deopt,
     executor: &Executor,
     program_ids: &[usize],
 ) -> eyre::Result<Option<CodeCoverage>> {
     let mut prof_files: Vec<PathBuf> = Vec::new();
+    let mut seen_ids: HashSet<usize> = HashSet::new();
 
-    if !program_ids.is_empty() {
-        // Use only the explicitly provided program ids (deduplicated)
-        let mut seen = HashSet::new();
-        for id in program_ids {
-            if !seen.insert(*id) {
+    // 1) Historical seeds under seeds/
+    let seed_dir = deopt.get_library_seed_dir()?;
+    let seed_files = prompt_fuzz::deopt::utils::read_sort_dir(&seed_dir)?;
+    for seed in &seed_files {
+        let program = match Program::load_from_path(seed) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("failed to load seed program from {:?}: {:?}", seed, e);
                 continue;
             }
-            let prof = match deopt.get_seed_coverage_file(*id) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(
-                        "failed to get coverage file for driver id {}: {:?}",
-                        id, e
-                    );
-                    continue;
-                }
-            };
-            if prof.exists() {
-                prof_files.push(prof);
-            } else {
-                warn!(
-                    "coverage file does not exist for driver id {} at {:?}",
-                    id, prof
-                );
-            }
+        };
+        if !seen_ids.insert(program.id) {
+            continue;
         }
-    } else {
-        // Backward-compatible behavior: merge coverage of all seeds
-        let seed_dir = deopt.get_library_seed_dir()?;
-        let seed_files = prompt_fuzz::deopt::utils::read_sort_dir(&seed_dir)?;
-
-        for seed in &seed_files {
-            let program = match Program::load_from_path(seed) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!("failed to load seed program from {:?}: {:?}", seed, e);
-                    continue;
-                }
-            };
-            let prof = match deopt.get_seed_coverage_file(program.id) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(
-                        "failed to get coverage file for seed {} ({:?}): {:?}",
-                        program.id, seed, e
-                    );
-                    continue;
-                }
-            };
-            if prof.exists() {
-                prof_files.push(prof);
-            } else {
+        let prof = match deopt.get_seed_coverage_file(program.id) {
+            Ok(p) => p,
+            Err(e) => {
                 warn!(
-                    "coverage file does not exist for seed {} at {:?}",
-                    program.id, prof
+                    "failed to get coverage file for seed {} ({:?}): {:?}",
+                    program.id, seed, e
                 );
+                continue;
             }
+        };
+        if prof.exists() {
+            prof_files.push(prof);
+        } else {
+            warn!(
+                "coverage file does not exist for seed {} at {:?}",
+                program.id, prof
+            );
+        }
+    }
+
+    // 2) Historical successful drivers under succ_seeds/
+    let succ_dir = deopt.get_library_succ_seed_dir()?;
+    let succ_files = prompt_fuzz::deopt::utils::read_sort_dir(&succ_dir)?;
+    for succ in &succ_files {
+        let program = match Program::load_from_path(succ) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("failed to load succ_seed program from {:?}: {:?}", succ, e);
+                continue;
+            }
+        };
+        if !seen_ids.insert(program.id) {
+            continue;
+        }
+        let prof = match deopt.get_seed_coverage_file(program.id) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(
+                    "failed to get coverage file for succ_seed {} ({:?}): {:?}",
+                    program.id, succ, e
+                );
+                continue;
+            }
+        };
+        if prof.exists() {
+            prof_files.push(prof);
+        } else {
+            warn!(
+                "coverage file does not exist for succ_seed {} at {:?}",
+                program.id, prof
+            );
+        }
+    }
+
+    // 3) Drivers run in the current refiner session (program_ids)
+    for id in program_ids {
+        if !seen_ids.insert(*id) {
+            continue;
+        }
+        let prof = match deopt.get_seed_coverage_file(*id) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(
+                    "failed to get coverage file for driver id {}: {:?}",
+                    id, e
+                );
+                continue;
+            }
+        };
+        if prof.exists() {
+            prof_files.push(prof);
+        } else {
+            warn!(
+                "coverage file does not exist for driver id {} at {:?}",
+                id, prof
+            );
         }
     }
 
@@ -1543,8 +1578,12 @@ fn main() -> Result<()> {
     let mut branch_coverage_before_refine: u64 = 0;
     let mut branch_coverage_after_api_based_driver_extraction: u64 = 0;
     let mut branch_coverage_after_refine: u64 = 0;
+    let mut func_coverage_before_refine: u64 = 0;
+    let mut func_coverage_after_api_based_driver_extraction: u64 = 0;
+    let mut func_coverage_after_refine: u64 = 0;
     let mut total_lib_lines: u64 = 0;
     let mut total_lib_branches: u64 = 0;
+    let mut total_lib_functions: u64 = 0;
 
     // record which drivers have been run with coverage collection so far
     let mut coverage_program_ids: Vec<usize> = Vec::new();
@@ -1650,10 +1689,13 @@ fn main() -> Result<()> {
         let summary = cov_before.get_total_summary();
         total_lib_lines = summary.count_total_lines() as u64;
         total_lib_branches = summary.count_total_branches() as u64;
+        total_lib_functions = summary.count_total_functions() as u64;
         let covered_lines = summary.count_covered_lines() as u64;
         let covered_branches = summary.count_covered_branches() as u64;
+        let covered_funcs = summary.count_covered_functions() as u64;
         line_coverage_before_refine = covered_lines;
         branch_coverage_before_refine = covered_branches;
+        func_coverage_before_refine = covered_funcs;
     }
 
     // API_COVERAGE BASED Driver generation
@@ -1752,8 +1794,10 @@ fn main() -> Result<()> {
         let summary = cov_mid.get_total_summary();
         let covered_lines_mid = summary.count_covered_lines() as u64;
         let covered_branches_mid = summary.count_covered_branches() as u64;
+        let covered_funcs_mid = summary.count_covered_functions() as u64;
         line_coverage_after_api_based_driver_extraction = covered_lines_mid;
         branch_coverage_after_api_based_driver_extraction = covered_branches_mid;
+        func_coverage_after_api_based_driver_extraction = covered_funcs_mid;
     }
 
     // find the uncovered *bottleneck functions* that can largely increase
@@ -1897,18 +1941,20 @@ fn main() -> Result<()> {
     }
 
     // compute aggregated library coverage after refine (final)
-    // NOTE: Here we intentionally use *all* historical seeds' coverage
     coverage_program_ids.extend(refined_driver_programs.iter().map(|p| p.id));
     if let Ok(Some(cov_after)) =
-        compute_library_coverage_from_seeds(&deopt, &executor, &[])
+        compute_library_coverage_from_seeds(&deopt, &executor, &coverage_program_ids)
     {
         let summary = cov_after.get_total_summary();
         total_lib_lines = summary.count_total_lines() as u64;
         total_lib_branches = summary.count_total_branches() as u64;
+        total_lib_functions = summary.count_total_functions() as u64;
         let covered_lines_after = summary.count_covered_lines() as u64;
         let covered_branches_after = summary.count_covered_branches() as u64;
+        let covered_funcs_after = summary.count_covered_functions() as u64;
         line_coverage_after_refine = covered_lines_after;
         branch_coverage_after_refine = covered_branches_after;
+        func_coverage_after_refine = covered_funcs_after;
     }
 
     // check if the bottleneck functions are covered by the new drivers
@@ -1976,12 +2022,17 @@ fn main() -> Result<()> {
             "line_coverage_after_api_based_driver_extraction": line_coverage_after_api_based_driver_extraction,
             "line_coverage_after_refine": line_coverage_after_refine,
             "total_line_coverage": line_coverage_after_refine,
+            "function_coverage_before_refine": func_coverage_before_refine,
+            "function_coverage_after_api_based_driver_extraction": func_coverage_after_api_based_driver_extraction,
+            "function_coverage_after_refine": func_coverage_after_refine,
+            "total_function_coverage": func_coverage_after_refine,
             "branch_coverage_before_refine": branch_coverage_before_refine,
             "branch_coverage_after_api_based_driver_extraction": branch_coverage_after_api_based_driver_extraction,
             "branch_coverage_after_refine": branch_coverage_after_refine,
             "total_branch_coverage": branch_coverage_after_refine,
             "total_lines": total_lib_lines,
-            "total_branches": total_lib_branches
+            "total_branches": total_lib_branches,
+            "total_functions": total_lib_functions
         },
         "bottlenecks": {
             "covered_count": covered_func_num,
