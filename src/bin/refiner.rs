@@ -21,7 +21,10 @@ use prompt_fuzz::dynamic_analysis_helper::{
     MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
     USEFUL_BOTTLENECK_THRESHOLD,
 };
-use prompt_fuzz::execution::logger::ProgramError;
+use prompt_fuzz::execution::logger::{
+    add_driver_check_record, get_driver_check_history, init_driver_check_history,
+    DriverCheckCategory, DriverCheckRecord, ProgramError,
+};
 use prompt_fuzz::program::gadget::{dump_func_gadgets_tostr, FuncGadget};
 // use prompt_fuzz::program::serde::Serialize;
 use prompt_fuzz::program::Quality;
@@ -274,7 +277,7 @@ fn select_apis_from_uncovered(
             let selection_user_cloned = selection_user.clone();
             let llm_file_arc = Arc::clone(&llm_file_arc);
             let h = rt_handle.spawn(async move {
-                let req = match request::openai::create_chat_request(
+                let req = match request::create_chat_request_with_model(
                     config::get_model_for_api_gen(),
                     vec![
                         // ChatCompletionRequestMessage::System(selection_system.clone().into()),
@@ -300,7 +303,7 @@ fn select_apis_from_uncovered(
                     );
                 }
 
-                let selection_resp_str = match request::openai::get_chat_response(req).await {
+                let selection_resp_str = match request::get_chat_response(req).await {
                     Ok(v) => v.choices[0].message.content.clone().unwrap_or_default(),
                     Err(e) => {
                         error!("failed to get selection response: {:?}", e);
@@ -510,8 +513,9 @@ fn generate_drivers_from_bottlenecks(
                     program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
                     
                     // Step 1: check_program with read lock (can run in parallel, takes >10 minutes)
+                    // Use check_program_with_tracking to track LLM-generated drivers
                     let deopt_cloned = shared_deopt.with_read(|d| d.clone());
-                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program(&program, &deopt_cloned, e));
+                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program_with_tracking(&program, &deopt_cloned, e));
                     
                     // Step 2: save_program with write lock (fast, needs exclusive access)
                     let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| save_program(&program, has_err, d));
@@ -524,6 +528,15 @@ fn generate_drivers_from_bottlenecks(
                             return Some(BottleneckAndDriver { bottleneck_function: bottleneck.clone(), driver_id: program.id, thought: driver_from_llm.thought });
                         } else {
                             info!("driver {} compiled and fuzzed but brought no new coverage; continue refining", program.id);
+                            // Track "coverage not increased" error
+                            let timestamp = chrono::Utc::now().to_rfc3339();
+                            let record = DriverCheckRecord {
+                                program_id: program.id,
+                                category: DriverCheckCategory::CoverageNotIncreasedError,
+                                error_message: Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string()),
+                                timestamp,
+                            };
+                            add_driver_check_record(record);
                             last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
                             last_err_program = Some(driver_from_llm.driver);
                             continue;
@@ -660,7 +673,7 @@ fn generate_drivers_from_uncovered_apis(
                         user_prompt = format!("{}\n{}", user_prompt, adjust);
                     }
 
-                    let req = match request::openai::create_chat_request(
+                    let req = match request::create_chat_request_with_model(
                         config::get_model_for_api_gen(),
                         vec![
                             ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
@@ -684,7 +697,7 @@ fn generate_drivers_from_uncovered_apis(
                         );
                     }
 
-                    let resp = request::openai::get_chat_response(req).await;
+                    let resp = request::get_chat_response(req).await;
                     let resp = match resp {
                         Ok(v) => v,
                         Err(e) => { error!("failed to get per-api response: {:?}", e); continue; }
@@ -714,9 +727,10 @@ fn generate_drivers_from_uncovered_apis(
                     let mut program: Program = Program::new(&raw_code);
                     program.id = shared_deopt.with_mut(|d| d.inc_seed_id());
                     
-                    // Step 1: check_program with read lock (can run in parallel, takes >10 minutes)      
+                    // Step 1: check_program with read lock (can run in parallel, takes >10 minutes)
+                    // Use check_program_with_tracking to track LLM-generated drivers
                     let deopt_cloned = shared_deopt.with_read(|d| d.clone());
-                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program(&program, &deopt_cloned, e));
+                    let has_err: Option<ProgramError> = shared_exec.with(|e| check_program_with_tracking(&program, &deopt_cloned, e));
                     
                     // Step 2: save_program with write lock (fast, needs exclusive access)
                     let check_res: std::result::Result<(), ProgramError> = shared_deopt.with_mut(|d| save_program(&program, has_err, d));
@@ -730,6 +744,15 @@ fn generate_drivers_from_uncovered_apis(
 
                     let has_new_cov: bool = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)));
                     if !has_new_cov {
+                        // Track "coverage not increased" error
+                        let timestamp = chrono::Utc::now().to_rfc3339();
+                        let record = DriverCheckRecord {
+                            program_id: program.id,
+                            category: DriverCheckCategory::CoverageNotIncreasedError,
+                            error_message: Some("Driver compiled and ran but did not bring new coverage".to_string()),
+                            timestamp,
+                        };
+                        add_driver_check_record(record);
                         last_err_program = Some(raw_code);
                         last_err_msg = Some("Driver compiled and ran but did not bring new coverage".to_string());
                         continue;
@@ -841,8 +864,7 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                     .replace("{driver}", &driver_content);
                 let msg: ChatCompletionRequestMessage =
                     ChatCompletionRequestMessage::System(prompt_str.into());
-                let req: CreateChatCompletionRequest = request::openai::create_chat_request(
-                    config::get_openai_model_name(),
+                let req: CreateChatCompletionRequest = request::create_chat_request(
                     vec![msg],
                     None,
                     None,
@@ -850,7 +872,7 @@ fn extract_drivers_from_dir(dir_path: &Path, deopt: &mut Deopt) -> Result<Vec<Pr
                 .unwrap();
 
                 let llm_result = rt
-                    .block_on(request::openai::get_chat_response(req))
+                    .block_on(request::get_chat_response(req))
                     .unwrap();
 
                 assert_eq!(llm_result.choices.len(), 1);
@@ -947,10 +969,23 @@ fn persist_new_drivers(
     }
 }
 
-fn check_program(program: &Program, deopt: &Deopt, executor: &Executor) -> Option<ProgramError> {
+// fn check_program(program: &Program, deopt: &Deopt, executor: &Executor) -> Option<ProgramError> {
+//     let programs: Vec<Program> = vec![program.clone()];
+//     let mut has_errs = executor
+//         .check_programs_are_correct(&programs, &deopt)
+//         .unwrap();
+//     let has_err = has_errs.pop().unwrap();
+//     has_err
+// }
+
+fn check_program_with_tracking(
+    program: &Program,
+    deopt: &Deopt,
+    executor: &Executor,
+) -> Option<ProgramError> {
     let programs: Vec<Program> = vec![program.clone()];
     let mut has_errs = executor
-        .check_programs_are_correct(&programs, &deopt)
+        .check_programs_are_correct_with_tracking(&programs, &deopt, true)
         .unwrap();
     let has_err = has_errs.pop().unwrap();
     has_err
@@ -1390,12 +1425,100 @@ fn test_openai_connection() -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
+fn test_dmx_connection() -> Result<()> {
+    let _t = stage_begin("DMX connection test");
+
+    // Check environment variable
+    let api_key = std::env::var("DMX_API_KEY");
+    if api_key.is_err() {
+        warn!("DMX_API_KEY environment variable is not set");
+        return Err(eyre::eyre!(
+            "DMX_API_KEY environment variable is not set"
+        ));
+    }
+    info!("DMX API Key is configured");
+
+    // Check model configuration
+    let model_name = config::DMX_MODEL_NAME.get().unwrap();
+    info!("Using DMX model: {}", model_name);
+
+    // Create runtime
+    let rt: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("Failed to create DMX runtime"));
+
+    // Create test messages
+    let system_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::System(
+        "You are a helpful assistant. Please reply briefly."
+            .to_string()
+            .into(),
+    );
+
+    let user_msg: ChatCompletionRequestMessage = ChatCompletionRequestMessage::User(
+        "Please reply 'DMX connection test succeeded'"
+            .to_string()
+            .into(),
+    );
+
+    // Create request
+    let req: CreateChatCompletionRequest = match request::dmx::create_chat_request(
+        config::get_dmx_model_name(),
+        vec![system_msg, user_msg],
+        None,
+        None,
+    ) {
+        Ok(req) => req,
+        Err(e) => {
+            error!("Failed to create DMX request: {:?}", e);
+            return Err(eyre::eyre!("Failed to create DMX request: {:?}", e));
+        }
+    };
+
+    info!("Sending test request to DMX API...");
+
+    // Send request and get response
+    let llm_result = match rt.block_on(request::dmx::get_chat_response(req)) {
+        Ok(result) => result,
+        Err(e) => {
+            error!("DMX request failed: {:?}", e);
+            return Err(eyre::eyre!("DMX request failed: {:?}", e));
+        }
+    };
+
+    // Verify response
+    if llm_result.choices.is_empty() {
+        error!("DMX returned an empty response");
+        return Err(eyre::eyre!("DMX returned an empty response"));
+    }
+
+    let content: String = llm_result.choices[0]
+        .message
+        .content
+        .clone()
+        .unwrap_or_default();
+    info!("DMX connection test succeeded!");
+    info!("LLM response: {}", content);
+
+    // Check if response contains expected content
+    if content.to_lowercase().contains("success") {
+        info!("✅ Response content verification passed");
+    } else {
+        warn!("⚠️  Response content may not match expectations, but connection is working");
+    }
+
+    stage_end("DMX connection test", _t);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let _t_main = stage_begin("Refiner main");
-    config::init_openai_env();
+    config::init_llm_env();  // Initialize based on PROVIDER env var
     config::parse_config()?;
     init_logger()?;
     init_gtl();
+    init_driver_check_history();
     init_some_configurations();
 
     // record timings for each step
@@ -1426,8 +1549,15 @@ fn main() -> Result<()> {
     // record which drivers have been run with coverage collection so far
     let mut coverage_program_ids: Vec<usize> = Vec::new();
 
-    // test OpenAI connection
-    test_openai_connection()?;
+    // Test LLM provider connection
+    if config::is_provider_dmx() {
+        test_dmx_connection()?;
+    } else if config::is_provider_openai() {
+        test_openai_connection()?;
+    } else {
+        error!("Unknown provider: {}", config::get_llm_provider());
+        return Err(eyre::eyre!("Unknown provider: {}", config::get_llm_provider()));
+    }
 
     let dir_path = config::CONFIG_INSTANCE
         .get()
@@ -1450,7 +1580,7 @@ fn main() -> Result<()> {
 
     let executor: Executor = Executor::new(&deopt)?;
     let mut observer: Observer = Observer::new(&deopt);
-    // let llm_handler: Box<dyn request::Handler> = Box::<request::openai::OpenAIHanler>::default();
+    // let llm_handler: Box<dyn request::Handler> = request::create_handler();
     let current_cov = observer.dump_global_states();
     info!("initial coverage: {:?}", current_cov);
 
@@ -1598,7 +1728,12 @@ fn main() -> Result<()> {
     let time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
     stage_end("API based driver dynamic collection", _t_stage);
 
-
+    // Export and print LLM driver check history
+    let driver_history = get_driver_check_history();
+    let driver_history_path: PathBuf = misc_path.join("api_based_llm_driver_check_history.json");
+    let driver_history_json = driver_history.export_to_json_string()?;
+    std::fs::write(&driver_history_path, &driver_history_json)?;
+    info!("save LLM driver check history to {:?}", driver_history_path);
     info!("coverage after API based driver extraction: {:?}", current_cov);
     {
         let (covered, _total) = observer.get_global_branches().compute_branch_coverage();
@@ -1872,6 +2007,17 @@ fn main() -> Result<()> {
     let final_observer_path: PathBuf = misc_path.join(format!("observer_final.json"));
     observer.save_to_path(&final_observer_path).unwrap();
     info!("save final observer to {:?}", final_observer_path);
+    
+    // Export and print LLM driver check history
+    let driver_history = get_driver_check_history();
+    let driver_history_path: PathBuf = misc_path.join("final_llm_driver_check_history.json");
+    let driver_history_json = driver_history.export_to_json_string()?;
+    std::fs::write(&driver_history_path, &driver_history_json)?;
+    info!("save LLM driver check history to {:?}", driver_history_path);
+    
+    // Print summary to console and log
+    driver_history.print_summary();
+    
     stage_end("Persist artifacts", _t_stage);
     stage_end("Refiner main", _t_main);
     Ok(())

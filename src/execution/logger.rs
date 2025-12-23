@@ -1,5 +1,6 @@
 use std::{
     path::PathBuf,
+    sync::Mutex,
     time::{self, Instant},
 };
 
@@ -411,4 +412,205 @@ pub fn get_gtl() -> &'static GlobalTimeLogger {
 #[allow(static_mut_refs)]
 pub fn get_gtl_mut() -> &'static mut GlobalTimeLogger {
     unsafe { GTL.get_mut().expect("GTL should not be None") }
+}
+
+/// Category of driver check result for tracking purposes
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum DriverCheckCategory {
+    Success,
+    SyntaxError,
+    LinkError,
+    ExecutionError,
+    FuzzError,
+    CoverageCollectionError,
+    CoverageNotIncreasedError,
+}
+
+impl DriverCheckCategory {
+    pub fn from_program_error(err: &ProgramError) -> Self {
+        match err {
+            ProgramError::Syntax(_) => DriverCheckCategory::SyntaxError,
+            ProgramError::Link(_) => DriverCheckCategory::LinkError,
+            ProgramError::Execute(_) => DriverCheckCategory::ExecutionError,
+            ProgramError::Fuzzer(_) => DriverCheckCategory::FuzzError,
+            ProgramError::Coverage(_) => DriverCheckCategory::CoverageCollectionError,
+            ProgramError::Hang(_) => DriverCheckCategory::ExecutionError,
+        }
+    }
+}
+
+/// Record of a single driver check attempt
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DriverCheckRecord {
+    pub program_id: usize,
+    pub category: DriverCheckCategory,
+    pub error_message: Option<String>,
+    pub timestamp: String,
+}
+
+/// Global history tracker for LLM-generated driver checks
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DriverCheckHistory {
+    pub records: Vec<DriverCheckRecord>,
+    pub statistics: DriverCheckStatistics,
+}
+
+/// Statistics summary for driver checks
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DriverCheckStatistics {
+    pub total: usize,
+    pub success: usize,
+    pub syntax_error: usize,
+    pub link_error: usize,
+    pub execution_error: usize,
+    pub fuzz_error: usize,
+    pub coverage_collection_error: usize,
+    pub coverage_not_increased_error: usize,
+}
+
+impl DriverCheckHistory {
+    pub fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            statistics: DriverCheckStatistics::default(),
+        }
+    }
+
+    pub fn add_record(&mut self, record: DriverCheckRecord) {
+        self.statistics.total += 1;
+        match record.category {
+            DriverCheckCategory::Success => self.statistics.success += 1,
+            DriverCheckCategory::SyntaxError => self.statistics.syntax_error += 1,
+            DriverCheckCategory::LinkError => self.statistics.link_error += 1,
+            DriverCheckCategory::ExecutionError => self.statistics.execution_error += 1,
+            DriverCheckCategory::FuzzError => self.statistics.fuzz_error += 1,
+            DriverCheckCategory::CoverageCollectionError => {
+                self.statistics.coverage_collection_error += 1
+            }
+            DriverCheckCategory::CoverageNotIncreasedError => {
+                self.statistics.coverage_not_increased_error += 1
+            }
+        }
+        self.records.push(record);
+    }
+
+    pub fn export_to_json_string(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn print_summary(&self) {
+        log::info!("========== LLM Driver Check History Summary ==========");
+        log::info!("Total checks: {}", self.statistics.total);
+        log::info!("Success: {}", self.statistics.success);
+        log::info!("Syntax errors: {}", self.statistics.syntax_error);
+        log::info!("Link errors: {}", self.statistics.link_error);
+        log::info!("Execution errors: {}", self.statistics.execution_error);
+        log::info!("Fuzz errors: {}", self.statistics.fuzz_error);
+        log::info!(
+            "Coverage collection errors: {}",
+            self.statistics.coverage_collection_error
+        );
+        log::info!(
+            "Coverage not increased errors: {}",
+            self.statistics.coverage_not_increased_error
+        );
+        log::info!("======================================================");
+    }
+}
+
+pub static DRIVER_CHECK_HISTORY: OnceCell<Mutex<DriverCheckHistory>> = OnceCell::new();
+
+pub fn init_driver_check_history() {
+    DRIVER_CHECK_HISTORY
+        .set(Mutex::new(DriverCheckHistory::new()))
+        .unwrap();
+}
+
+pub fn add_driver_check_record(record: DriverCheckRecord) {
+    if let Some(history) = DRIVER_CHECK_HISTORY.get() {
+        let mut history = history.lock().unwrap();
+        history.add_record(record);
+    }
+}
+
+pub fn get_driver_check_history() -> DriverCheckHistory {
+    if let Some(history) = DRIVER_CHECK_HISTORY.get() {
+        let history_guard = history.lock().unwrap();
+        (*history_guard).clone()
+    } else {
+        DriverCheckHistory::new()
+    }
+}
+
+#[cfg(test)]
+mod driver_tracking_tests {
+    use super::*;
+
+    #[test]
+    fn test_driver_check_history_basic() {
+        let mut history = DriverCheckHistory::new();
+        
+        // Add a success record
+        let success_record = DriverCheckRecord {
+            program_id: 1,
+            category: DriverCheckCategory::Success,
+            error_message: None,
+            timestamp: "2025-12-22T10:00:00Z".to_string(),
+        };
+        history.add_record(success_record);
+        
+        // Add a syntax error record
+        let syntax_error_record = DriverCheckRecord {
+            program_id: 2,
+            category: DriverCheckCategory::SyntaxError,
+            error_message: Some("Missing semicolon".to_string()),
+            timestamp: "2025-12-22T10:01:00Z".to_string(),
+        };
+        history.add_record(syntax_error_record);
+        
+        // Verify statistics
+        assert_eq!(history.statistics.total, 2);
+        assert_eq!(history.statistics.success, 1);
+        assert_eq!(history.statistics.syntax_error, 1);
+        assert_eq!(history.records.len(), 2);
+    }
+
+    #[test]
+    fn test_driver_check_category_from_program_error() {
+        let syntax_err = ProgramError::Syntax("test".to_string());
+        assert_eq!(
+            DriverCheckCategory::from_program_error(&syntax_err),
+            DriverCheckCategory::SyntaxError
+        );
+        
+        let link_err = ProgramError::Link("test".to_string());
+        assert_eq!(
+            DriverCheckCategory::from_program_error(&link_err),
+            DriverCheckCategory::LinkError
+        );
+        
+        let exec_err = ProgramError::Execute("test".to_string());
+        assert_eq!(
+            DriverCheckCategory::from_program_error(&exec_err),
+            DriverCheckCategory::ExecutionError
+        );
+    }
+
+    #[test]
+    fn test_export_to_json() {
+        let mut history = DriverCheckHistory::new();
+        
+        let record = DriverCheckRecord {
+            program_id: 123,
+            category: DriverCheckCategory::Success,
+            error_message: None,
+            timestamp: "2025-12-22T10:00:00Z".to_string(),
+        };
+        history.add_record(record);
+        
+        let json = history.export_to_json_string().unwrap();
+        assert!(json.contains("\"program_id\": 123"));
+        assert!(json.contains("\"total\": 1"));
+        assert!(json.contains("\"success\": 1"));
+    }
 }

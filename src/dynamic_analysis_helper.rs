@@ -331,8 +331,7 @@ pub async fn generate_driver_for_bottleneck(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
-        config::get_openai_model_name(),
+    let req: CreateChatCompletionRequest = request::create_chat_request(
         vec![system_msg, user_msg],
         None,
         None,
@@ -359,7 +358,7 @@ pub async fn generate_driver_for_bottleneck(
         )
     });
 
-    let llm_result = request::openai::get_chat_response(req)
+    let llm_result = request::get_chat_response(req)
         .await
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: String = llm_result.choices[0]
@@ -838,8 +837,7 @@ fn is_easy_to_cover_via_llm(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::openai::create_chat_request(
-        config::get_openai_model_name(),
+    let req: CreateChatCompletionRequest = request::create_chat_request(
         vec![system_msg, user_msg],
         None,
         None,
@@ -864,7 +862,7 @@ fn is_easy_to_cover_via_llm(
 
     let rt = get_shared_runtime();
     let llm_result = rt
-        .block_on(request::openai::get_chat_response(req))
+        .block_on(request::get_chat_response(req))
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
     let response: String = llm_result.choices[0]
         .message
