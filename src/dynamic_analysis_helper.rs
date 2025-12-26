@@ -45,11 +45,11 @@ pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 40;
 
 pub const NORMAL_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
-pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 2; // in seconds
+pub const NEW_DRIVER_FUZZ_TIME_OUT: u64 = 60 * 60 * 6; // in seconds
 
 pub const MAX_REFINE_ITERATION: u64 = 10;
 
-pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 20;
+pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 30;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
 
 // Global concurrency limit for parallel LLM requests
