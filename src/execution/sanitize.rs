@@ -163,20 +163,90 @@ impl Executor {
     }
 
     pub fn check_program_is_correct(&self, seed_path: &Path) -> Result<Option<ProgramError>> {
+        self.check_program_is_correct_with_tracking(seed_path, None)
+    }
+
+    pub fn check_program_is_correct_with_tracking(
+        &self,
+        seed_path: &Path,
+        program_id: Option<usize>,
+    ) -> Result<Option<ProgramError>> {
         if let Some(err) = self.is_program_syntax_correct(seed_path)? {
+            if let Some(id) = program_id {
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                let record = super::logger::DriverCheckRecord {
+                    program_id: id,
+                    category: super::logger::DriverCheckCategory::from_program_error(&err),
+                    error_message: Some(err.get_err_msg()),
+                    timestamp,
+                };
+                super::logger::add_driver_check_record(record);
+            }
             return Ok(Some(err));
         }
         if let Some(err) = self.is_program_link_correct(seed_path)? {
+            if let Some(id) = program_id {
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                let record = super::logger::DriverCheckRecord {
+                    program_id: id,
+                    category: super::logger::DriverCheckCategory::from_program_error(&err),
+                    error_message: Some(err.get_err_msg()),
+                    timestamp,
+                };
+                super::logger::add_driver_check_record(record);
+            }
             return Ok(Some(err));
         }
         if let Some(err) = self.is_program_execute_correct(seed_path)? {
+            if let Some(id) = program_id {
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                let record = super::logger::DriverCheckRecord {
+                    program_id: id,
+                    category: super::logger::DriverCheckCategory::from_program_error(&err),
+                    error_message: Some(err.get_err_msg()),
+                    timestamp,
+                };
+                super::logger::add_driver_check_record(record);
+            }
             return Ok(Some(err));
         }
         if let Some(err) = self.is_program_fuzz_correct(seed_path)? {
+            if let Some(id) = program_id {
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                let record = super::logger::DriverCheckRecord {
+                    program_id: id,
+                    category: super::logger::DriverCheckCategory::from_program_error(&err),
+                    error_message: Some(err.get_err_msg()),
+                    timestamp,
+                };
+                super::logger::add_driver_check_record(record);
+            }
             return Ok(Some(err));
         }
         if let Some(err) = self.is_program_coverage_correct(seed_path)? {
+            if let Some(id) = program_id {
+                let timestamp = chrono::Utc::now().to_rfc3339();
+                let record = super::logger::DriverCheckRecord {
+                    program_id: id,
+                    category: super::logger::DriverCheckCategory::from_program_error(&err),
+                    error_message: Some(err.get_err_msg()),
+                    timestamp,
+                };
+                super::logger::add_driver_check_record(record);
+            }
             return Ok(Some(err));
+        }
+        
+        // If we reach here, the program passed all checks
+        if let Some(id) = program_id {
+            let timestamp = chrono::Utc::now().to_rfc3339();
+            let record = super::logger::DriverCheckRecord {
+                program_id: id,
+                category: super::logger::DriverCheckCategory::Success,
+                error_message: None,
+                timestamp,
+            };
+            super::logger::add_driver_check_record(record);
         }
         Ok(None)
     }
@@ -185,6 +255,15 @@ impl Executor {
         &self,
         programs: &[Program],
         deopt: &Deopt,
+    ) -> Result<Vec<Option<ProgramError>>> {
+        self.check_programs_are_correct_with_tracking(programs, deopt, false)
+    }
+
+    pub fn check_programs_are_correct_with_tracking(
+        &self,
+        programs: &[Program],
+        deopt: &Deopt,
+        track_llm_drivers: bool,
     ) -> Result<Vec<Option<ProgramError>>> {
         let mut program_paths = Vec::new();
         for program in programs.iter() {
@@ -195,7 +274,11 @@ impl Executor {
             std::fs::write(&temp_path, content)?;
             program_paths.push(temp_path);
         }
-        let res = self.concurrent_check(&program_paths, get_config().cores)?;
+        let res = if track_llm_drivers {
+            self.concurrent_check_with_tracking(&program_paths, programs, get_config().cores)?
+        } else {
+            self.concurrent_check(&program_paths, get_config().cores)?
+        };
         // print the time usage of the sanitization
         match utils::print_san_cost(&program_paths) {
             Ok(_) => {}
@@ -273,6 +356,69 @@ impl Executor {
                     ok_result
                 } else {
                     error!("Failed to check program: {:?}, error: {:?}", program, res);
+                    Some(ProgramError::Syntax(
+                        "Something happened and raise error during check_program_is_correct"
+                            .to_string(),
+                    ))
+                };
+                result_for_return
+            })
+            .collect();
+        Ok(has_errs)
+    }
+
+    ///Utilize multi-process to check the correctness of programs concurrently with tracking.
+    pub fn concurrent_check_with_tracking(
+        &self,
+        program_paths: &[PathBuf],
+        programs: &[Program],
+        _core: usize,
+    ) -> Result<Vec<Option<ProgramError>>> {
+        let has_errs: Vec<Option<ProgramError>> = program_paths
+            .par_iter()
+            .zip(programs.par_iter())
+            .map(|(program_path, program)| {
+                info!("checking program: {:?}", program_path);
+                let start_time = std::time::Instant::now();
+                let res = self.check_program_is_correct_with_tracking(program_path, Some(program.id));
+                info!(
+                    "check program done: {:?}; time: {:?}; result: {:?}",
+                    program_path,
+                    start_time.elapsed(),
+                    res
+                );
+                let result_for_return = if let Ok(ok_result) = res {
+                    if let Some(err) = &ok_result {
+                        match err {
+                            ProgramError::Syntax(e) => {
+                                debug!("syntax error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Link(e) => {
+                                debug!("link error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Execute(e) => {
+                                debug!("execute error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Fuzzer(e) => {
+                                debug!("fuzzer error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Coverage(e) => {
+                                debug!("coverage error");
+                                debug!("{}", e);
+                            }
+                            ProgramError::Hang(e) => {
+                                debug!("hang error");
+                                debug!("{}", e);
+                            }
+                        }
+                    };
+                    ok_result
+                } else {
+                    error!("Failed to check program: {:?}, error: {:?}", program_path, res);
                     Some(ProgramError::Syntax(
                         "Something happened and raise error during check_program_is_correct"
                             .to_string(),

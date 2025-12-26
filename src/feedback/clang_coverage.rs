@@ -109,6 +109,14 @@ impl CovSummary {
         self.functions.covered
     }
 
+    pub fn count_total_functions(&self) -> usize {
+        self.functions.count
+    }
+
+    pub fn count_total_lines(&self) -> usize {
+        self.lines.count
+    }
+
     pub fn count_covered_lines(&self) -> usize {
         self.lines.covered
     }

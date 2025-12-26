@@ -21,6 +21,18 @@ pub static OPENAI_PROXY_BASE: OnceCell<Option<String>> = OnceCell::new();
 // Optional model override for API generation only
 pub static MODEL_FOR_API_GEN: OnceCell<String> = OnceCell::new();
 
+// DMX API configure options
+pub static DMX_MODEL_NAME: OnceCell<String> = OnceCell::new();
+
+pub static DMX_INPUT_PRICE: OnceCell<Option<f32>> = OnceCell::new();
+
+pub static DMX_OUTPUT_PRICE: OnceCell<Option<f32>> = OnceCell::new();
+
+pub static DMX_CONTEXT_LIMIT: OnceCell<Option<u32>> = OnceCell::new();
+
+// LLM Provider selection
+pub static LLM_PROVIDER: OnceCell<String> = OnceCell::new();
+
 // Incoder configure options
 
 pub const INCODER_PATH: &str = "src/extern/incoder.py";
@@ -158,11 +170,50 @@ pub fn get_model_for_api_gen() -> String {
     MODEL_FOR_API_GEN.get().unwrap().to_string()
 }
 
+pub fn get_dmx_model_name() -> String {
+    DMX_MODEL_NAME.get().unwrap().to_string()
+}
+
+pub fn get_dmx_input_price() -> &'static Option<f32> {
+    DMX_INPUT_PRICE.get().unwrap()
+}
+
+pub fn get_dmx_output_price() -> &'static Option<f32> {
+    DMX_OUTPUT_PRICE.get().unwrap()
+}
+
+pub fn get_dmx_context_limit() -> &'static Option<u32> {
+    DMX_CONTEXT_LIMIT.get().unwrap()
+}
+
+pub fn get_llm_provider() -> String {
+    LLM_PROVIDER.get().unwrap().to_string()
+}
+
+pub fn is_provider_dmx() -> bool {
+    let provider = get_llm_provider();
+    provider.eq_ignore_ascii_case("dmx")
+}
+
+pub fn is_provider_openai() -> bool {
+    let provider = get_llm_provider();
+    provider.eq_ignore_ascii_case("openai")
+}
+
 pub fn init_openai_env() {
-    let model =
-        std::env::var("OPENAI_MODEL_NAME").unwrap_or_else(|_| panic!("OPENAI_MODEL not set"));
-    let model_for_api_gen =
-        std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| panic!("MODEL_FOR_API_GEN not set"));
+    // Support both the current and historical env var names
+    // - OPENAI_MODEL_NAME (preferred)
+    // - OPENAI_MODEL (legacy)
+    let model = std::env::var("OPENAI_MODEL_NAME")
+        .or_else(|_| std::env::var("OPENAI_MODEL"))
+        .unwrap_or_else(|_| {
+            panic!(
+                "OPENAI_MODEL_NAME not set (or legacy OPENAI_MODEL). Either set those env vars, or set PROVIDER=dmx."
+            )
+        });
+
+    // If not explicitly provided, default API-generation model to the main model.
+    let model_for_api_gen = std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| model.clone());
 
     let input_price = std::env::var("OPENAI_INPUT_PRICE")
         .ok()
@@ -186,6 +237,73 @@ pub fn init_openai_env() {
     OPENAI_CONTEXT_LIMIT.set(context_limit).unwrap();
     OPENAI_PROXY_BASE.set(proxy_base).unwrap();
     MODEL_FOR_API_GEN.set(model_for_api_gen).unwrap();
+}
+
+pub fn init_dmx_env() {
+    let model =
+        std::env::var("DMX_MODEL_NAME").unwrap_or_else(|_| panic!("DMX_MODEL_NAME not set"));
+
+    let input_price = std::env::var("DMX_INPUT_PRICE")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok());
+
+    let output_price = std::env::var("DMX_OUTPUT_PRICE")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok());
+
+    let context_limit = std::env::var("DMX_CONTEXT_LIMIT")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+
+    DMX_MODEL_NAME.set(model).unwrap();
+    DMX_INPUT_PRICE.set(input_price).unwrap();
+    DMX_OUTPUT_PRICE.set(output_price).unwrap();
+    DMX_CONTEXT_LIMIT.set(context_limit).unwrap();
+
+    // DMX runs also use MODEL_FOR_API_GEN; default it to the DMX model unless provided.
+    let model_for_api_gen =
+        std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| get_dmx_model_name());
+    let _ = MODEL_FOR_API_GEN.set(model_for_api_gen);
+}
+
+/// Initialize LLM provider environment based on PROVIDER environment variable
+/// Defaults to "openai" if PROVIDER is not set
+pub fn init_llm_env() {
+    // Read provider selection from environment.
+    //
+    // If PROVIDER is not set, prefer DMX when its env is present; otherwise fall back to OpenAI.
+    // This avoids surprising panics when the user intended to use DMX but didn't export PROVIDER.
+    let provider = match std::env::var("PROVIDER") {
+        Ok(p) => p,
+        Err(_) => {
+            if std::env::var("DMX_MODEL_NAME").is_ok() {
+                log::warn!("PROVIDER not set; DMX_MODEL_NAME found, defaulting to 'dmx'");
+                "dmx".to_string()
+            } else {
+                log::warn!("PROVIDER not set; defaulting to 'openai'");
+                "openai".to_string()
+            }
+        }
+    };
+
+    log::info!("Initializing LLM provider: {}", provider);
+    LLM_PROVIDER.set(provider.clone()).unwrap();
+
+    // Initialize the selected provider
+    match provider.to_lowercase().as_str() {
+        "dmx" => {
+            init_dmx_env();
+            log::info!("DMX provider initialized");
+        }
+        "openai" => {
+            init_openai_env();
+            log::info!("OpenAI provider initialized");
+        }
+        _ => {
+            log::error!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider);
+            panic!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider);
+        }
+    }
 }
 
 pub fn get_config() -> RwLockReadGuard<'static, Config> {
