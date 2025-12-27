@@ -7,7 +7,7 @@ use std::{
     io::{self, BufRead, Read},
     path::PathBuf,
     // process::exit,
-    sync::Mutex,
+    sync::{atomic::AtomicUsize, Mutex},
     time::Duration,
 };
 
@@ -331,12 +331,9 @@ pub async fn generate_driver_for_bottleneck(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::create_chat_request(
-        vec![system_msg, user_msg],
-        None,
-        None,
-    )
-    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest =
+        request::create_chat_request(vec![system_msg, user_msg], None, None)
+            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -522,8 +519,27 @@ impl MiscStorage {
     }
 }
 
+static FILE_OPEN_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 pub fn get_code_between_lines(file_path: &str, start_line: u64, end_line: u64) -> String {
-    let file = std::fs::File::open(file_path).unwrap();
+    let file = match std::fs::File::open(file_path) {
+        Ok(file) => file,
+        Err(e) => {
+            let count =
+                FILE_OPEN_ERROR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            error!(
+                "inside the get_code_between_lines, failed to open file: {:?}, error: {:?}, failure_count: {}",
+                file_path, e, count
+            );
+            if count > 5 {
+                panic!(
+                    "get_code_between_lines: failed to open file more than 5 times ({}). Aborting.",
+                    count
+                );
+            }
+            return String::new();
+        }
+    };
     let reader = std::io::BufReader::new(file);
     let mut lines: Vec<String> = Vec::new();
     for (line_number, line) in reader.lines().enumerate() {
@@ -837,12 +853,9 @@ fn is_easy_to_cover_via_llm(
     let user_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::User(user_prompt_str.into());
 
-    let req: CreateChatCompletionRequest = request::create_chat_request(
-        vec![system_msg, user_msg],
-        None,
-        None,
-    )
-    .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
+    let req: CreateChatCompletionRequest =
+        request::create_chat_request(vec![system_msg, user_msg], None, None)
+            .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
     let _ = writeln!(
         prompt_record_file,
