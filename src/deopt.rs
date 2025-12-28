@@ -382,7 +382,21 @@ impl Deopt {
     /// get the output directory of the library under test.
     pub fn get_library_output_dir(&self) -> Result<PathBuf> {
         let mut p_out_dir: PathBuf = Self::get_crate_output_dir()?;
-        p_out_dir.push(&self.project_name);
+        // By default we use the library's project_name as the output subdir, i.e.
+        //   <crate>/output/<project_name>
+        //
+        // For experiments that want to keep different runs isolated (e.g. refiner
+        // vs naive_prompt_exp) without duplicating the whole data/<project> setup,
+        // we optionally allow overriding this subdir via an environment variable.
+        //
+        // Example:
+        //   LIB_OUTPUT_SUBDIR="zlib_naive" cargo run --bin naive_prompt_exp -- --target zlib
+        //
+        // This will place all runtime artifacts under:
+        //   <crate>/output/zlib_naive
+        // while still reusing the same data/zlib configuration and build artifacts.
+        let output_subdir = std::env::var("LIB_OUTPUT_SUBDIR").unwrap_or_else(|_| self.project_name.clone());
+        p_out_dir.push(output_subdir);
         utils::create_dir_if_nonexist(&p_out_dir)?;
         Ok(p_out_dir)
     }
