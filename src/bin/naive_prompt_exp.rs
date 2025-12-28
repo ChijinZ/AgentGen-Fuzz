@@ -518,7 +518,12 @@ fn main() -> Result<()> {
     }
 
     // Persist summary
-    let summary_path: PathBuf = misc_path.join("naive_prompt_exp_summary.json");
+    // Allow overriding the default summary path via environment variable:
+    //   NAIVE_PROMPT_EXP_SUMMARY_PATH=/abs/or/relative/path.json
+    // If not set, fall back to `<misc_path>/naive_prompt_exp_summary.json`.
+    let summary_path: PathBuf = std::env::var("NAIVE_PROMPT_EXP_SUMMARY_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| misc_path.join("naive_prompt_exp_summary.json"));
     let summary_json = serde_json::json!({
         "drivers": {
             "usable_count": usable_drivers.len(),
