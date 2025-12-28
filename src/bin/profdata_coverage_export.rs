@@ -83,7 +83,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 2) Merge them into a single profdata, similar to `compute_library_coverage_from_seeds`
+    // 2) Merge them into a single profdata, similar to `compute_library_coverage_from_seeds`.
     //    All intermediate artifacts are written under /tmp to avoid touching existing
     //    project directories.
     let mut merged_profdata: PathBuf = std::env::temp_dir();
@@ -93,17 +93,23 @@ fn main() -> Result<()> {
     merged_profdata.push("merged_from_dir.profdata");
     Executor::merge_profdata(&prof_files, &merged_profdata)?;
 
-    // 3) Use llvm-cov to export lcov-style coverage for the library under test
+    // 3) Use existing, well-tested JSON-based coverage summary to get global stats
+    //    (covered/total lines, covered/total functions), to avoid re-implementing this logic.
+    let cov = executor.obtain_cov_from_profdata(&merged_profdata)?;
+    let summary = cov.get_total_summary();
+    let covered_lines_count = summary.count_covered_lines() as u64;
+    let total_lines_count = summary.count_total_lines() as u64;
+    let covered_functions_count = summary.count_covered_functions() as u64;
+    let total_functions_count = summary.count_total_functions() as u64;
+
+    // 4) Use llvm-cov to export lcov-style coverage for the library under test
     let cov_lib = deopt::utils::get_cov_lib_path(&executor.deopt, true);
     let lcov_output = export_lcov(&merged_profdata, &cov_lib)?;
 
-    // 4) Parse lcov to get covered lines (file:line) and covered functions (signature),
-    //    as well as global coverage statistics.
+    // 5) Parse lcov to get covered lines (file:line) and covered functions (signature).
     let (line_counts, func_counts) = parse_lcov_lines_and_functions(&lcov_output);
-    let (covered_lines_count, total_lines_count, covered_functions_count, total_functions_count) =
-        extract_coverage_totals(&lcov_output);
 
-    // 5) Build JSON report
+    // 6) Build JSON report
     let mut covered_lines: Vec<LineCoverage> = line_counts
         .into_iter()
         .map(|((file, line), count)| LineCoverage { file, line, count })
@@ -254,42 +260,3 @@ fn parse_lcov_lines_and_functions(
 
     (line_counts, func_counts)
 }
-
-/// Extract global coverage totals from LCOV:
-///   - LH / LF: covered / total lines
-///   - FNH / FNF: covered / total functions
-fn extract_coverage_totals(lcov: &str) -> (u64, u64, u64, u64) {
-    let mut covered_lines: u64 = 0;
-    let mut total_lines: u64 = 0;
-    let mut covered_funcs: u64 = 0;
-    let mut total_funcs: u64 = 0;
-
-    for raw_line in lcov.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("LH:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                covered_lines += v;
-            }
-        } else if let Some(rest) = line.strip_prefix("LF:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                total_lines += v;
-            }
-        } else if let Some(rest) = line.strip_prefix("FNH:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                covered_funcs += v;
-            }
-        } else if let Some(rest) = line.strip_prefix("FNF:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                total_funcs += v;
-            }
-        }
-    }
-
-    (covered_lines, total_lines, covered_funcs, total_funcs)
-}
-
-
