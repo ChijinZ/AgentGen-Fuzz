@@ -269,8 +269,10 @@ The driver should:\n\
 Generate **exactly 10 different** fuzz drivers in one response. Each driver must:\n\
 - Be valid, compilable C or C++ code.\n\
 - Implement `extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)`.\n\
-Return JSON only as {{\"drivers\":[\"driver1_code\",\"driver2_code\",...]}}.\n\
-Do not include any natural language explanation or other fields.",
+- Avoid numeric escape sequences in string literals: do not use sequences like \\0, \\1, \\12 or \\123; if you need a zero byte, write it as \\x00 instead.\n\
+Return a single JSON object only, in the form {{\"drivers\":[\"driver1_code\",\"driver2_code\",...]}}.\n\
+The `drivers` array MUST contain exactly 10 elements (no more, no fewer); if you draft more than 10 drivers, include only the first 10 in the array.\n\
+Do not include any natural language explanation, comments, or extra fields.",
         project = project_name,
         headers = all_headers.join("\n"),
     );
@@ -313,7 +315,7 @@ Do not include any natural language explanation or other fields.",
         );
     }
 
-    let batch: NaiveDriverBatch = serde_json::from_str(&content).map_err(|e| {
+    let mut batch: NaiveDriverBatch = serde_json::from_str(&content).map_err(|e| {
         eyre::eyre!(
             "failed to parse NaiveDriverBatch: {:?}, raw: {}",
             e,
@@ -321,11 +323,18 @@ Do not include any natural language explanation or other fields.",
         )
     })?;
 
-    if batch.drivers.len() != 10 {
+    let driver_len = batch.drivers.len();
+    if driver_len != 10 {
         warn!(
             "naive batch generation returned {} drivers instead of 10",
-            batch.drivers.len()
+            driver_len
         );
+    }
+
+    // Be robust to over-generation: if the model returns more than 10 drivers,
+    // keep only the first 10 so the rest of the pipeline always sees 10 or fewer.
+    if driver_len > 10 {
+        batch.drivers.truncate(10);
     }
 
     Ok(batch.drivers)
