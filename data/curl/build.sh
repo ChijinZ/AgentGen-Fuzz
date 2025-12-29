@@ -37,12 +37,15 @@ function download() {
         tar -xvf zstd.tar.gz && rm zstd.tar.gz
     else
         mkdir ${PROJECT_NAME}
-        git clone --depth 1 https://github.com/curl/curl.git
+	git clone  https://github.com/curl/curl.git
         git clone --depth 1 https://github.com/nghttp2/nghttp2
         git clone --depth 1 https://github.com/madler/zlib.git
         git clone --depth 1 https://github.com/openssl/openssl
         git clone --depth 1 https://github.com/curl/curl-fuzzer.git
         git clone --depth 1 https://github.com/facebook/zstd.git
+        pushd curl
+        git checkout curl-8_4_0
+        popd
     fi
 }
 
@@ -84,6 +87,7 @@ function build_openssl() {
                         --debug \
                         enable-fuzz-libfuzzer \
                         --with-fuzzer-lib=/usr/lib/libFuzzingEngine \
+			#-fsanitize=fuzzer-no-link
                         -DPEDANTIC \
                         -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
                         no-shared \
@@ -211,16 +215,16 @@ function build_oss_fuzz() {
     export INSTALLDIR=$WORK
     CFLAGS="$CFLAGS -fsanitize=address"
     CXXFLAGS="$CXXFLAGS -fsanitize=address"
-    ./buildconf || exit 2
-    ./configure ${CODE_COVERAGE_OPTION} || exit 3
-    make -j$(nproc) || exit 4
-    make check || exit 5
-    make zip
-    export FUZZ_TARGETS="curl_fuzzer_dict curl_fuzzer_file curl_fuzzer_ftp curl_fuzzer_gopher curl_fuzzer_http curl_fuzzer_https curl_fuzzer_imap curl_fuzzer_ldap curl_fuzzer_mqtt curl_fuzzer_pop3 curl_fuzzer_rtmp curl_fuzzer_rtsp curl_fuzzer_scp curl_fuzzer_sftp curl_fuzzer_smb curl_fuzzer_smtp curl_fuzzer_tftp curl_fuzzer_ws curl_fuzzer fuzz_url"
-    for TARGET in $FUZZ_TARGETS
-    do
-        cp -v ${TARGET} ${TARGET}_seed_corpus.zip $OUT/
-    done
+    #./buildconf || exit 2
+    #./configure ${CODE_COVERAGE_OPTION} || exit 3
+ #   make -j$(nproc) || exit 4
+  #  make check || exit 5
+#    make zip
+#    export FUZZ_TARGETS="curl_fuzzer_dict curl_fuzzer_file curl_fuzzer_ftp curl_fuzzer_gopher curl_fuzzer_http curl_fuzzer_https curl_fuzzer_imap curl_fuzzer_ldap curl_fuzzer_mqtt curl_fuzzer_pop3 curl_fuzzer_rtmp curl_fuzzer_rtsp curl_fuzzer_scp curl_fuzzer_sftp curl_fuzzer_smb curl_fuzzer_smtp curl_fuzzer_tftp curl_fuzzer_ws curl_fuzzer fuzz_url"
+ #   for TARGET in $FUZZ_TARGETS
+  #  do
+   #     cp -v ${TARGET} ${TARGET}_seed_corpus.zip $OUT/
+    #done
 }
 
 function copy_include() {

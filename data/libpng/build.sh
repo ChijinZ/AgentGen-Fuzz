@@ -19,7 +19,10 @@ function download() {
         coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/${PROJECT_NAME}.tar.gz ${PROJECT_NAME}.tar.gz
         tar -xvf ${PROJECT_NAME}.tar.gz && rm ${PROJECT_NAME}.tar.gz
     else
-        git clone --depth 1 https://github.com/pnggroup/libpng.git
+        git clone  https://github.com/pnggroup/libpng.git
+	pushd libpng
+	git checkout v1.6.40
+	popd
     fi
     cd libpng
     # See in https://github.com/glennrp/libpng/blob/libpng16/contrib/oss-fuzz/libpng_read_fuzzer.cc.
