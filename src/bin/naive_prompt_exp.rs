@@ -17,7 +17,7 @@ use prompt_fuzz::dynamic_analysis_helper::{
     MAX_LLM_REQUEST_PAR_N,
 };
 use prompt_fuzz::execution::logger::{
-    add_driver_check_record, init_driver_check_history, DriverCheckCategory, DriverCheckRecord,
+    add_driver_check_record, get_driver_check_history, init_driver_check_history, DriverCheckCategory, DriverCheckRecord,
     ProgramError,
 };
 use prompt_fuzz::execution::{logger::init_gtl, Executor};
@@ -935,6 +935,18 @@ fn main() -> Result<()> {
     }
 
     stage_end("API-based naive driver generation", _t_gen);
+
+    // Export and print LLM driver check history
+    let driver_history = get_driver_check_history();
+    let driver_history_path: PathBuf = misc_path.join("naive_llm_driver_check_history.json");
+    let driver_history_json = driver_history.export_to_json_string()?;
+    std::fs::write(&driver_history_path, &driver_history_json)?;
+    info!("save LLM driver check history to {:?}", driver_history_path);
+    
+    // Print summary to console and log
+    info!("===== LLM Driver Check Summary =====");
+    driver_history.print_summary();
+    info!("====================================");
 
     if usable_drivers.is_empty() {
         error!("no usable drivers were generated in naive experiment");
