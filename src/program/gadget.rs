@@ -1179,8 +1179,13 @@ pub fn get_func_gadget(func: &str) -> Option<&'static FuncGadget> {
 }
 
 pub fn dump_func_gadgets_tostr() -> String {
+    dump_func_gadgets_tostr_with_limit(None)
+}
+
+pub fn dump_func_gadgets_tostr_with_limit(max_apis: Option<usize>) -> String {
     let gadgets = get_func_gadgets();
-    let gadgets = random_sample(gadgets, crate::config::MAX_CONTEXT_APIS);
+    let limit = max_apis.unwrap_or(crate::config::MAX_CONTEXT_APIS);
+    let gadgets = random_sample(gadgets, limit);
     let mut dump_str = vec![];
     for gadget in gadgets {
         dump_str.push(gadget.gen_signature());
