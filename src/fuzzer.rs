@@ -39,7 +39,8 @@ impl Fuzzer {
         let deopt = Deopt::new(get_library_name())?;
         let executor = Executor::new(&deopt)?;
         let observer = Observer::new(&deopt);
-        let handler: Box<dyn request::Handler> = Box::<request::openai::OpenAIHanler>::default();
+        // Choose LLM handler based on PROVIDER (OpenAI / DMX), same as refiner.rs
+        let handler: Box<dyn request::Handler> = request::create_handler();
 
         init_gtl();
         let fuzzer = Self {
