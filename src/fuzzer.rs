@@ -2,7 +2,10 @@ use crate::{
     config::{self, get_config, get_library_name},
     deopt::Deopt,
     execution::{
-        logger::{init_gtl, ProgramLogger},
+        logger::{
+            add_driver_check_record, get_driver_check_history, init_gtl, DriverCheckCategory,
+            DriverCheckRecord, ProgramLogger,
+        },
         Executor,
     },
     feedback::{
@@ -18,6 +21,7 @@ use crate::{
     },
 };
 use eyre::Result;
+use chrono::Utc;
 
 pub struct Fuzzer {
     pub deopt: Deopt,
@@ -146,9 +150,27 @@ impl Fuzzer {
                 if let Some(err_msg) = has_err {
                     self.deopt.save_err_program(program, err_msg)?;
                     logger.log_err(err_msg);
+
+                    // Track driver check failure using DriverCheckHistory
+                    let record = DriverCheckRecord {
+                        program_id: program.id,
+                        category: DriverCheckCategory::from_program_error(err_msg),
+                        error_message: Some(err_msg.get_err_msg()),
+                        timestamp: Utc::now().to_rfc3339(),
+                    };
+                    add_driver_check_record(record);
                 } else {
                     succ_programs.push(program.clone());
                     logger.log_succ();
+
+                    // Track successful driver generation
+                    let record = DriverCheckRecord {
+                        program_id: program.id,
+                        category: DriverCheckCategory::Success,
+                        error_message: None,
+                        timestamp: Utc::now().to_rfc3339(),
+                    };
+                    add_driver_check_record(record);
                 }
             }
             logger.print_succ_round();
@@ -250,6 +272,92 @@ impl Fuzzer {
             );
         }
         log::info!("Global branch states converged!");
+        minimize(&self.deopt)?;
+        Ok(())
+    }
+
+    /// A variant of `fuzz_loop` that stops after generating/checking
+    /// at least `max_checks` drivers (based on DriverCheckHistory.total).
+    /// This is mainly used by the statistics binary to collect stable ratios.
+    pub fn fuzz_loop_with_driver_limit(&mut self, max_checks: usize) -> Result<()> {
+        let mut logger = ProgramLogger::default();
+        let initial_combination = rand_choose_combination(rand_comb_len());
+        let mut prompt = if let Some(prompt) = load_prompt(&self.deopt) {
+            prompt
+        } else {
+            Prompt::from_combination(initial_combination)
+        };
+        let mut loop_cnt = 0;
+        let mut has_checked = false;
+
+        self.sync_from_previous_state(&mut logger)?;
+
+        loop {
+            // Stop if we've generated enough drivers
+            let current_total = get_driver_check_history().statistics.total;
+            if current_total >= max_checks {
+                log::info!(
+                    "Reached driver check limit: {current_total} / {max_checks}, stop fuzzing loop."
+                );
+                break;
+            }
+
+            // Also honour the original convergence/budget condition
+            if self.is_converge() {
+                break;
+            }
+
+            let before_round_total = get_driver_check_history().statistics.total;
+            let programs = self.generate_until_n_success(&mut prompt, &mut logger)?;
+            let after_round_total = get_driver_check_history().statistics.total;
+            let _generated_this_round = after_round_total.saturating_sub(before_round_total);
+
+            let is_stuck = self.is_stuck(programs.len());
+            let mut has_new = false;
+            for mut program in programs {
+                self.deopt.save_succ_program(&program)?;
+                let coverage = self.deopt.get_seed_coverage(program.id)?;
+                let unique_branches = self.observer.has_unique_branch(&coverage);
+                has_new = !unique_branches.is_empty();
+                program.update_quality(unique_branches, &self.deopt)?;
+                self.deopt.update_seed_queue(program, &coverage, has_new)?;
+                self.observer.merge_coverage(&coverage);
+            }
+            if !get_config().disable_power_schedule {
+                self.mutate_prompt(&mut prompt)?;
+            } else {
+                let new_comb = rand_choose_combination(config::DEFAULT_COMB_LEN);
+                prompt = Prompt::from_combination(new_comb);
+            }
+
+            if has_new {
+                self.quiet_round = 0;
+            } else if !is_stuck {
+                self.quiet_round += 1;
+            }
+
+            // Recheck seeds on evolved corpus if necessary
+            if self.should_recheck() && !has_checked {
+                self.executor.recheck_seed(&mut self.deopt)?;
+                self.observer.recompute_global_coverage()?;
+                self.deopt.load_programs_from_seeds()?;
+                has_checked = true;
+                self.quiet_round = 0;
+                crate::mutation::prompt_shuffle(&mut prompt);
+            }
+
+            loop_cnt += 1;
+            logger.reset_round();
+            log::info!(
+                "[Mutate Loop With Limit]: loop: {loop_cnt}, quiet_round: {}, {}, driver_checks: {} / {}",
+                self.quiet_round,
+                self.observer.dump_global_states(),
+                get_driver_check_history().statistics.total,
+                max_checks
+            );
+        }
+
+        log::info!("Driver limit loop finished. Current driver checks: {}", get_driver_check_history().statistics.total);
         minimize(&self.deopt)?;
         Ok(())
     }
