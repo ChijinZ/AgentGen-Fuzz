@@ -12,6 +12,9 @@ fn main() -> Result<()> {
     config::parse_config()?;
     init_logger()?;
 
+    // Disable callgraph usage for this statistics run to avoid requiring callgraph.dot
+    std::env::set_var("PROMPTFUZZ_DISABLE_CALLGRAPH", "1");
+
     // Initialize global driver check history for tracking
     init_driver_check_history();
 

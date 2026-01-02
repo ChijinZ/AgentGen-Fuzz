@@ -100,10 +100,12 @@ impl CallGraph {
     }
 
     pub fn get_direct_callees(&self, func: &str) -> Vec<&str> {
-        let node = self
-            .node_map
-            .get(func)
-            .unwrap_or_else(|| panic!("{func} not in callgraph!"));
+        // If the function is not present in the callgraph (or callgraph is disabled),
+        // treat it as having no callees instead of panicking.
+        let node = match self.node_map.get(func) {
+            Some(n) => n,
+            None => return Vec::new(),
+        };
         let mut callees = Vec::new();
         for neighbor in self
             .graph
@@ -149,6 +151,19 @@ impl CallGraph {
 pub fn get_lib_call_graph() -> &'static CallGraph {
     static GRAPH: OnceCell<CallGraph> = OnceCell::new();
     GRAPH.get_or_init(|| {
+        // Allow disabling callgraph usage entirely via env var.
+        // This is useful for runs (e.g. promptfuzz_driver_stats) where callgraph.bc/dot
+        // may not be prepared, and we prefer to skip inter-procedural aggregation
+        // instead of crashing.
+        let disable_callgraph = std::env::var("PROMPTFUZZ_DISABLE_CALLGRAPH")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if disable_callgraph {
+            log::warn!("PROMPTFUZZ_DISABLE_CALLGRAPH is set; using empty callgraph (no inter-procedural aggregation).");
+            return CallGraph::new();
+        }
+
         let deopt = Deopt::new(get_library_name()).unwrap();
         let dot_path: PathBuf = [
             deopt.get_library_build_dir().unwrap(),
@@ -157,7 +172,17 @@ pub fn get_lib_call_graph() -> &'static CallGraph {
         ]
         .iter()
         .collect();
-        let (nodes, edges) = dot_parser(&dot_path).unwrap();
+        let (nodes, edges) = match dot_parser(&dot_path) {
+            Ok(ne) => ne,
+            Err(e) => {
+                log::warn!(
+                    "Failed to load callgraph from {:?}: {}. Using empty callgraph.",
+                    dot_path,
+                    e
+                );
+                return CallGraph::new();
+            }
+        };
         let mut call_graph = CallGraph::new();
         call_graph.construct(nodes, edges);
         call_graph
