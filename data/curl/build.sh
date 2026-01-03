@@ -87,6 +87,7 @@ function build_openssl() {
                         --debug \
                         enable-fuzz-libfuzzer \
                         --with-fuzzer-lib=/usr/lib/libFuzzingEngine \
+			#-fsanitize=fuzzer-no-link
                         -DPEDANTIC \
                         -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
                         no-shared \

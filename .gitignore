@@ -1,3 +1,6 @@
+acl_final
+huawei_final*
+experiment_results*
 /target
 /output
 /output_*
