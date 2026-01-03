@@ -778,42 +778,60 @@ impl CFGBuilder {
                 }
                 ast::Clang::IfStmt(ifstmt) => {
                     let has_else = ifstmt.has_else;
-                    if has_else {
-                        // Three childs: Condition, Then, Else
-                        assert_eq!(
-                            curr.inner.len(),
-                            3,
-                            "The if stmt should has three child stmts."
+                    let child_len = curr.inner.len();
+
+                    // Expected structure:
+                    // - At least two children: Cond and Then.
+                    // - If has_else is true, there should be a third child: Else.
+                    if child_len < 2 {
+                        // Malformed/unsupported IfStmt: not enough children to build a CFG path.
+                        // Skip this statement instead of panicking.
+                        log::warn!(
+                            "Skip malformed IfStmt with less than 2 children (len = {}): {curr:#?}",
+                            child_len
                         );
-                    } else {
-                        // Three childs: Condition, Then
-                        assert_eq!(
-                            curr.inner.len(),
-                            2,
-                            "The if stmt should has two child stmts."
+                        continue;
+                    }
+
+                    if has_else && child_len < 3 {
+                        // has_else flag says there is an else branch, but we do not see it in children.
+                        // Treat this IfStmt as if it has no else, to avoid crashing.
+                        log::warn!(
+                            "IfStmt has_else=true but children < 3 (len = {}), treating as no-else: {curr:#?}",
+                            child_len
+                        );
+                    } else if !has_else && child_len > 2 {
+                        // has_else is false, but there are extra children.
+                        // Ignore extra children beyond index 1 for CFG building.
+                        log::warn!(
+                            "IfStmt has_else=false but children > 2 (len = {}), ignoring extra children: {curr:#?}",
+                            child_len
                         );
                     }
 
                     let cond = Rc::new(curr.inner[0].clone());
                     let then = Rc::new(curr.inner[1].clone());
-                    // push cond child to current block.
+                    // Push Cond child into the current basic block.
                     block.borrow_mut().append_stmt(cond.clone());
-                    // build basic blocks for the Then child.
+                    // Build basic blocks for the Then child.
                     let (then_entry, then_exit) = self.build_block_for_ast(then)?;
-                    // build next wroking block.
+                    // Build the next working block.
                     let new_block = self.create_empty_bb();
-                    // add cfg edges: block->then_block->new_block
+                    // Add CFG edges: block -> then_entry -> new_block.
                     self.connect_bb(block.clone(), then_entry.clone());
                     self.connect_bb(then_exit, new_block.clone());
-                    // build and add the else block.
-                    if has_else {
+
+                    // Build and add the Else block only if both:
+                    // - has_else is true, and
+                    // - we actually have a third child in the AST.
+                    if has_else && child_len >= 3 {
                         let else_block = Rc::new(curr.inner[2].clone());
                         let (else_entry, else_exit) = self.build_block_for_ast(else_block)?;
-                        // has eles, connect block->else_block->new_block;
+                        // Connect block -> else_entry -> new_block.
                         self.connect_bb(block.clone(), else_entry.clone());
                         self.connect_bb(else_exit, new_block.clone());
                     } else {
-                        // hasn't else, connect block->new_block
+                        // No else branch: connect block directly to new_block.
                         self.connect_bb(block.clone(), new_block.clone());
                     }
                     block = new_block;
