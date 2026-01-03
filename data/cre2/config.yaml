@@ -3,4 +3,59 @@ static_lib_name: libcre2.a
 dyn_lib_name: libcre2.so
 ban:
   ~ 
+extra_c_flags:
+  - -pthread
+  - -lrt
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_message.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_globals.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_globals.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_severity.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_format.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_nullguard.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_structured_proto.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_log_sink_set.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_sink.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_entry.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_internal_proto.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_strerror.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_vlog_config_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_raw_logging_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_initialize.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_log_flags.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_base.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_strings.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_strings_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_string_view.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_int128.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_throw_delegate.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_time.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_civil_time.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_time_zone.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_synchronization.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_graphcycles_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_kernel_timeout_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_stacktrace.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_symbolize.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_debugging_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_demangle_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_demangle_rust.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_decode_rust_punycode.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_utf8_for_code_point.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_malloc_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_tracing_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_cord.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_cordz_info.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_cord_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_cordz_functions.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_cordz_handle.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_crc_cord_state.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_crc32c.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_crc_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_crc_cpu_detect.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_hashtablez_sampler.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_exponential_biased.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_hash.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_city.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_str_format_internal.a
+  - /root/modified_prompt_fuzz_new/output/build/cre2/work/lib/absl_obj/libabsl_raw_hash_set.a
 desc: Cre2 is the offical C language wrapper for RE2 the regular expressions library from Google.

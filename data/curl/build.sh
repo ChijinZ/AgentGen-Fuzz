@@ -87,7 +87,6 @@ function build_openssl() {
                         --debug \
                         enable-fuzz-libfuzzer \
                         --with-fuzzer-lib=/usr/lib/libFuzzingEngine \
-			#-fsanitize=fuzzer-no-link
                         -DPEDANTIC \
                         -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
                         no-shared \
@@ -175,6 +174,8 @@ function build_curl() {
                 --enable-ipv6 \
                 --enable-websockets \
                 --with-random=/dev/null \
+                --without-libpsl \
+                --without-brotli \
                 ${SSLOPTION} \
                 ${NGHTTPOPTION} \
                 ${CODE_COVERAGE_OPTION}

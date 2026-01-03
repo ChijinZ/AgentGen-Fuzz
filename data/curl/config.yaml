@@ -4,8 +4,9 @@ dyn_lib_name: libcurl.so
 ban:
   ~
 extra_c_flags: 
-  - -lssl
-  - -lnghttp2
-  - -lz
-  - -lzstd
+  - /root/modified_prompt_fuzz_new/output/build/curl/work/lib64/libssl.a
+  - /root/modified_prompt_fuzz_new/output/build/curl/work/lib64/libcrypto.a
+  - /root/modified_prompt_fuzz_new/output/build/curl/work/lib/libnghttp2.a
+  - /root/modified_prompt_fuzz_new/output/build/curl/work/lib/libz.a
+  - /root/modified_prompt_fuzz_new/output/build/curl/work/lib/libzstd.a
 desc: Libcurl is the library of curl. It is a free and user-friendly library for client-side URL transfer that supports a wide range of protocols including HTTP, FTP, SMTP, and more. It also provides features such as SSL certificates, HTTP POST, HTTP PUT, file transfer resume, HTTP proxy tunneling, and user authentication.
