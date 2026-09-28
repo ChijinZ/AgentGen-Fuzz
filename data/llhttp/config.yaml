@@ -1,0 +1,4 @@
+project_name: llhttp
+static_lib_name: libllhttp.a
+dyn_lib_name: libllhttp.so
+desc: HTTP/1.1 parser implemented in C and generated from TypeScript with llparse.
