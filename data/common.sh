@@ -17,6 +17,29 @@ function blue_echo() {
     echo -e "${BLUE}$1.${NC}"
 }
 
+function git_clone_retry() {
+    local destination=$1
+    local attempt
+    shift
+
+    for attempt in 1 2 3; do
+        rm -rf "$destination"
+        if git -c http.version=HTTP/1.1 clone "$@" "$destination"; then
+            return 0
+        fi
+        echo "git clone attempt $attempt/3 failed for $destination" >&2
+        sleep "$attempt"
+    done
+
+    echo "git clone failed after 3 attempts: $destination" >&2
+    return 1
+}
+
+function curl_retry() {
+    curl --retry 4 --retry-all-errors --retry-delay 2 \
+        --connect-timeout 30 --max-time 600 "$@"
+}
+
 function init() {
     mkdir -p ../../output/build
     OUTPUT=$(realpath ../../output/build)
@@ -270,16 +293,15 @@ function load_flags() {
 }
 
 function build_all() {
-    init && \
-    download && \
-    # build_san && \
-    build_fuzzer && \
-    build_debug_fuzzer &&\
-    build_custom_fuzzer &&\
-    build_corpus && \
-    build_dict && \
-    build_cov && \
-    copy_include && \
-   build_bc && \ # for promptfuzz
+    init
+    download
+    build_fuzzer
+    build_debug_fuzzer
+    build_custom_fuzzer
+    build_corpus
+    build_dict
+    build_cov
+    copy_include
+    build_bc
     write_magicbytes_to_dict
 }

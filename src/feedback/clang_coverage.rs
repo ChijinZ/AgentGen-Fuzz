@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::File,
-    io::BufReader,
+    io::{BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -385,14 +385,28 @@ impl Executor {
     }
 
     pub fn merge_profdata(profraw_files: &Vec<PathBuf>, profdata: &Path) -> Result<()> {
-        let mut output = Command::new("llvm-profdata");
-        let cmd = output.arg("merge").arg("-sparse");
+        let input_list = profdata.with_extension("profraw.list");
+        let mut list_file = File::create(&input_list)?;
         for prof_file in profraw_files {
-            cmd.arg(prof_file);
+            writeln!(list_file, "{}", prof_file.display())?;
         }
-        let output = cmd.arg("-o").arg(profdata).output()?;
+        drop(list_file);
+
+        let output_result = Command::new("llvm-profdata")
+            .arg("merge")
+            .arg("-sparse")
+            .arg(format!("--input-files={}", input_list.display()))
+            .arg("-o")
+            .arg(profdata)
+            .output();
+        let _ = std::fs::remove_file(&input_list);
+        let output = output_result?;
         if !output.status.success() {
-            eyre::bail!("merge coverage from profraw  files fail! :{profraw_files:?}; cmd: {cmd:?}; error: {output:?}")
+            eyre::bail!(
+                "merge coverage from {} profraw files failed: {}",
+                profraw_files.len(),
+                String::from_utf8_lossy(&output.stderr)
+            )
         }
         Ok(())
     }

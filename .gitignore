@@ -37,3 +37,5 @@ venv
 env.sh
 **/log
 *.log
+
+modified_prompt_fuzz

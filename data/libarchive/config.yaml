@@ -1,0 +1,17 @@
+project_name: libarchive
+static_lib_name: libarchive.a
+dyn_lib_name: libarchive.so
+extra_c_flags:
+  - -Wl,-Bstatic
+  - -llzo2
+  - -Wl,-Bdynamic
+  - -lcrypto
+  - -lacl
+  - -llzma
+  - -llz4
+  - -lbz2
+  - -lz
+  - -lzstd
+  - -lxml2
+  - -lm
+desc: "Libarchive reads and writes streaming archive formats and compression filters."

@@ -36,10 +36,10 @@ use std::sync::OnceLock;
 // they are the constants from instrumentations, should be
 // consistent with the instrumentation code.
 pub const SHM_SIZE: usize = 1 << 28;
-pub const MAX_JUMPS_SIZE: usize = 1 << 20;
+pub const MAX_JUMPS_SIZE: usize = 1 << 19;
 pub const TRUE_FALSE_SIZE: usize = 1 << 1;
 pub const MAX_FUNCS_SIZE: usize = 1 << 20;
-pub const MAX_API_SIZE: usize = 1 << 6;
+pub const MAX_API_SIZE: usize = 1 << 7;
 
 pub const BRANCH_DISTANCE_THRESHOLD: u64 = 3;
 pub const USEFUL_BOTTLENECK_THRESHOLD: u64 = 40;
