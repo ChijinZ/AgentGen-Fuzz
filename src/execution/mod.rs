@@ -101,6 +101,8 @@ impl Executor {
 
     /// compile programs into binary.
     pub fn compile(&self, programs: Vec<&Path>, out: &Path, kind: Compile) -> Result<()> {
+        let disable_exceptions = matches!(kind, Compile::CUSTOM)
+            && config::custom_can_disable_exceptions(&programs);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut use_cpp = false;
@@ -137,8 +139,7 @@ impl Executor {
             .arg(lib);
         self.deopt.add_extra_c_flags(cmd)?;
 
-        let output = cmd
-            .output()
+        let output = compiler_output(cmd, disable_exceptions)
             .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
         let success = output.status.success();
         if !success {
@@ -159,6 +160,8 @@ impl Executor {
         kind: Compile,
         env_vars: HashMap<String, String>,
     ) -> Result<()> {
+        let disable_exceptions = matches!(kind, Compile::CUSTOM)
+            && config::custom_can_disable_exceptions(&programs);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut cmd = Command::new("clang++");
@@ -181,8 +184,7 @@ impl Executor {
             .envs(env_vars);
         self.deopt.add_extra_c_flags(cmd)?;
 
-        let output = cmd
-            .output()
+        let output = compiler_output(cmd, disable_exceptions)
             .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
         let success = output.status.success();
         if !success {
@@ -949,6 +951,27 @@ impl Executor {
     }
 }
 
+fn compiler_output(cmd: &mut Command, disable_exceptions: bool) -> std::io::Result<std::process::Output> {
+    let disable_exceptions = disable_exceptions
+        && !cmd.get_args().any(|arg| arg == "-fexceptions" || arg == "-fcxx-exceptions");
+    if disable_exceptions {
+        cmd.arg("-fno-exceptions");
+    }
+    let output = cmd.output()?;
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    if disable_exceptions && !output.status.success()
+        && (diagnostic.contains("exceptions disabled")
+            || diagnostic.contains("exception handling disabled")
+            || diagnostic.contains("exception support disabled"))
+    {
+        log::warn!("CUSTOM headers require exceptions; retrying with -fexceptions. Installed CallInst-only passes may miss APIs; rebuild the LLVM plugin for InvokeInst support.");
+        // Clang honors the last option. Preserve all arguments, envs and stdio.
+        cmd.arg("-fexceptions").output()
+    } else {
+        Ok(output)
+    }
+}
+
 fn check_clang() -> Result<()> {
     let output = Command::new("clang++")
         .arg("-v")
@@ -1059,6 +1082,55 @@ fn get_idle_cpu_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_exception_guard_checks_every_source_and_keyword_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = dir.path().join("vector.cc");
+        let other = dir.path().join("other.cc");
+        std::fs::write(&safe, "#include <vector>\nvoid entry() { std::vector<int> retry(1); }").unwrap();
+        assert!(config::custom_can_disable_exceptions(&[&safe]));
+        for syntax in ["try {} catch (...) {}", "throw 1;", "void f() try {} catch (...) {}"] {
+            std::fs::write(&other, syntax).unwrap();
+            assert!(!config::custom_can_disable_exceptions(&[&safe, &other]));
+        }
+        assert!(!config::custom_can_disable_exceptions(&[&dir.path().join("missing.cc")]));
+        assert!(!config::custom_can_disable_exceptions(&[]));
+    }
+
+    #[test]
+    fn custom_exception_header_fallback_preserves_command_and_other_errors() {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", r#"
+            mode=enabled
+            for arg in "$@"; do
+                case "$arg" in
+                    -fno-exceptions) mode=disabled ;;
+                    -fexceptions) mode=enabled ;;
+                esac
+            done
+            if [ "$mode" = disabled ]; then
+                echo "header.h: cannot use 'throw' with exceptions disabled" >&2
+                exit 1
+            fi
+            test "$CUSTOM_TEST_ENV" = preserved
+        "#, "compiler"]).env("CUSTOM_TEST_ENV", "preserved");
+        assert!(compiler_output(&mut cmd, true).unwrap().status.success());
+        assert_eq!(cmd.get_args().last().unwrap(), "-fexceptions");
+
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "echo 'unrelated syntax error' >&2; exit 1", "compiler"]);
+        assert!(!compiler_output(&mut cmd, true).unwrap().status.success());
+        assert_eq!(cmd.get_args().last().unwrap(), "-fno-exceptions");
+
+        let mut cmd = Command::new("true");
+        cmd.arg("-fexceptions");
+        assert!(compiler_output(&mut cmd, true).unwrap().status.success());
+        assert!(!cmd.get_args().any(|arg| arg == "-fno-exceptions"));
+        let mut cmd = Command::new("true");
+        assert!(compiler_output(&mut cmd, false).unwrap().status.success());
+        assert_eq!(cmd.get_args().count(), 0);
+    }
     #[test]
     fn test_concurrent_checking() -> Result<()> {
         crate::config::Config::init_test("cJSON");

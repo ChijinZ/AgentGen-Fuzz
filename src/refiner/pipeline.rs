@@ -1,8 +1,8 @@
 use crate::dynamic_analysis_helper::{
-    find_bottleneck_functions, get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
+    find_bottleneck_functions, get_branch_distance_threshold, get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
     get_new_driver_fuzz_timeout_secs, get_normal_fuzz_timeout_secs,
     get_useful_bottleneck_threshold, BottleneckAndDriver, BottleneckFunction, MinBinaryHeap,
-    MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD,
+    MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector,
 };
 use crate::execution::logger::{get_driver_check_history, init_driver_check_history};
 use crate::refiner::coverage::*;
@@ -450,7 +450,7 @@ impl<'a> Run<'a> {
         let queue = find_bottleneck_functions(
             &self.inspector,
             &self.monitor,
-            BRANCH_DISTANCE_THRESHOLD,
+            get_branch_distance_threshold(),
             get_useful_bottleneck_threshold(),
             &mut self.log,
         );
@@ -463,13 +463,6 @@ impl<'a> Run<'a> {
     fn finish(&mut self, new_drivers: &[BottleneckAndDriver], api_count: usize) -> Result<()> {
         let instrumentation_monitor = &self.monitor;
         let introspector = &self.inspector;
-        let _ = find_bottleneck_functions(
-            introspector,
-            instrumentation_monitor,
-            BRANCH_DISTANCE_THRESHOLD,
-            get_useful_bottleneck_threshold(),
-            &mut self.log,
-        );
         // check if the bottleneck functions are covered by the new drivers
         let mut covered_func_num: u64 = 0;
         let mut unique_covered_func: HashSet<usize> = HashSet::new();

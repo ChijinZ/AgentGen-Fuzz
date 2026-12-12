@@ -156,6 +156,10 @@ function copy_lib() {
 
 function copy_share_lib() {
     cd $LIB_STORE_DIR
+    if [ ! -e ${DYNLIB_NAME} ]; then
+        echo "shared lib ${DYNLIB_NAME} not found; skipping copy_share_lib"
+        return 0
+    fi
     NEW_DYNLIB_NAME=${DYNLIB_NAME%.so}_${1}.so
     # get real path to deal with the case that the library is a symbolic link
     REAL_DYNLIB_NAME=$(readlink -f ${DYNLIB_NAME})

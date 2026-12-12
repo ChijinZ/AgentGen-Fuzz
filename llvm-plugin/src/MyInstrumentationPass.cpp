@@ -15,11 +15,17 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Passes/PassPlugin.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 #include <sstream>
 #include <variant>
 
 using namespace llvm;
+
+// Keep implementation symbols private: the installed LLVM also contains an
+// older Instrumentor and MyInstrumentation pass. ELF interposition must not
+// replace this plugin with those implementations.
+namespace {
 
 // define some types
 const std::string FuzzEntryFuncName = "LLVMFuzzerTestOneInput";
@@ -118,7 +124,7 @@ FunctionDeclaration getFunctionInfo(Function &F) {
   DISubprogram *SP = F.getSubprogram();
   assert(SP && "Function does not have debug info");
 
-  auto *FuncType = dyn_cast<DISubroutineType>(SP->getType());
+  auto *FuncType = dyn_cast_or_null<DISubroutineType>(SP->getType());
   if (!FuncType) {
     Name = SP->getName().str();
     ReturnType = "<unknown>";
@@ -135,7 +141,8 @@ FunctionDeclaration getFunctionInfo(Function &F) {
   }
 
   // 返回类型
-  DIType *RetTy = dyn_cast<DIType>(Args[0]);
+  // Void returns and variadic argument sentinels have null debug types.
+  DIType *RetTy = dyn_cast_or_null<DIType>(Args[0]);
   ReturnType = getDITypeName(RetTy);
 
   // 函数名
@@ -143,7 +150,7 @@ FunctionDeclaration getFunctionInfo(Function &F) {
 
   // 参数类型
   for (size_t I = 1; I < Args.size(); ++I) {
-    DIType *ArgTy = dyn_cast<DIType>(Args[I]);
+    DIType *ArgTy = dyn_cast_or_null<DIType>(Args[I]);
     ParamTypes.push_back(getDITypeName(ArgTy));
   }
 
@@ -260,8 +267,8 @@ void tracePaths(
 
   // Check for function calls
   for (Instruction &I : *BB) {
-    if (auto *CI = dyn_cast<CallInst>(&I)) {
-      Function *CalledFunc = CI->getCalledFunction();
+    if (auto *CI = dyn_cast<CallBase>(&I)) {
+      Function *CalledFunc = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
       if (CalledFunc && isInstrumentedFunc(CalledFunc)) {
         ConditionalJumpPath NewJumpStack;
 
@@ -585,28 +592,32 @@ private:
   // instrumentation for fuzz driver
   void instrumentApiInvocations() {
     for (Function *F : SortedFunctionsOfTheModule) {
-      SmallVector<CallInst *, 16> CallInsts;
+      SmallVector<CallBase *, 16> Calls;
 
       if (isDriverFunction(F)) {
         // find all the API invocations in the fuzz entry function
         for (BasicBlock &BB : *F) {
           for (Instruction &I : BB) {
-            if (CallInst *CI = dyn_cast<CallInst>(&I)) {
-              Function *Callee = CI->getCalledFunction();
+            if (auto *CI = dyn_cast<CallBase>(&I)) {
+              if (!isa<CallInst>(CI) && !isa<InvokeInst>(CI))
+                continue;
+              Function *Callee = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
               // we assume the API we instrumented is not LLVM intrinsic and has
               // debug info
               if (isInstrumentedFunc(Callee)) {
-                CallInsts.push_back(CI);
+                Calls.push_back(CI);
               }
             }
           }
         }
 
-        for (CallInst *CI : CallInsts) {
-          Function *Callee = CI->getCalledFunction();
+        for (CallBase *CI : Calls) {
+          Function *Callee = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
           if (!isInstrumentedFunc(Callee)) {
             continue;
           }
+          // ABI: one-based API slot, NOT RecordedFunctions' function ID.
+          // APIs[slot - 1] in staticinfo.json resolves it to a function ID.
           unsigned CalleeID = InvokedAPIFunctions.insert(Callee);
           if (EnableDebugInfo) {
             outs() << "[MyPass] "
@@ -614,12 +625,51 @@ private:
           }
 
           // Insert call before CI
+          SmallVector<OperandBundleDef, 1> FuncletBundles;
+          if (auto Bundle = CI->getOperandBundle(LLVMContext::OB_funclet))
+            FuncletBundles.emplace_back(*Bundle);
           IRBuilder<> IRB(CI);
-          IRB.CreateCall(APIInvocationEnterCallBack, IRB.getInt64(CalleeID));
+          IRB.CreateCall(APIInvocationEnterCallBack, {IRB.getInt64(CalleeID)},
+                         FuncletBundles);
 
-          // Insert call after CI
-          IRBuilder<> IRB2(CI->getNextNode());
-          IRB2.CreateCall(APIInvocationExitCallBack, IRB2.getInt64(CalleeID));
+          if (auto *Invoke = dyn_cast<InvokeInst>(CI)) {
+            // Exit only on this invoke's edges. Inserting in a shared successor
+            // would pop another API's context (or an unrelated throwing call).
+            // SplitEdge also updates normal-destination PHIs using invoke results.
+            BasicBlock *Normal = SplitEdge(Invoke->getParent(), Invoke->getNormalDest());
+            IRBuilder<> NormalBuilder(&*Normal->getFirstInsertionPt());
+            NormalBuilder.CreateCall(APIInvocationExitCallBack,
+                                     {NormalBuilder.getInt64(CalleeID)}, FuncletBundles);
+
+            BasicBlock *Unwind = Invoke->getUnwindDest();
+            if (Unwind->isLandingPad()) {
+              if (!Unwind->getSinglePredecessor()) {
+                SmallVector<BasicBlock *, 2> NewBlocks;
+                SplitLandingPadPredecessors(Unwind, {Invoke->getParent()},
+                                            ".api_exit", ".other", NewBlocks,
+                                            static_cast<DominatorTree *>(nullptr));
+                Unwind = Invoke->getUnwindDest();
+              }
+              // A landingpad must remain the first non-PHI instruction.
+              IRBuilder<> UnwindBuilder(Unwind->getLandingPadInst()->getNextNode());
+              UnwindBuilder.CreateCall(APIInvocationExitCallBack,
+                                       UnwindBuilder.getInt64(CalleeID));
+            } else {
+              // Windows EH uses funclets rather than Itanium landingpads.
+              BasicBlock *Cleanup = ehAwareSplitEdge(Invoke->getParent(), Unwind);
+              auto *Pad = cast<CleanupPadInst>(Cleanup->getFirstNonPHI());
+              IRBuilder<> UnwindBuilder(Pad->getNextNode());
+              UnwindBuilder.CreateCall(APIInvocationExitCallBack,
+                  {UnwindBuilder.getInt64(CalleeID)},
+                  {OperandBundleDef("funclet", Pad)});
+            }
+          } else {
+            // A trailing callback prevents this from being a tail call.
+            cast<CallInst>(CI)->setTailCallKind(CallInst::TCK_None);
+            IRBuilder<> IRB2(CI->getNextNode());
+            IRB2.CreateCall(APIInvocationExitCallBack, {IRB2.getInt64(CalleeID)},
+                           FuncletBundles);
+          }
         }
       }
     }
@@ -796,7 +846,7 @@ private:
   void instrumentFunctions() {
     for (Function *F : SortedFunctionsOfTheModule) {
       if (isDriverFunction(F)) {
-        unsigned _FuncID = RecordedFunctions.insert(F);
+        if (!F->empty() && F->getSubprogram()) RecordedFunctions.insert(F);
         continue;
       }
       if (!isInstrumentedFunc(F)) {
@@ -917,6 +967,25 @@ private:
     for (Function *F : RecordedFunctions) {
       unsigned CallerIndex = RecordedFunctions.idFor(F);
       json::Object CalleePathsMap;
+      if (isDriverFunction(F)) {
+        // Driver branches are not instrumented. Preserve its direct call edges
+        // without referring to nonexistent jump IDs.
+        for (BasicBlock &BB : *F) {
+          for (Instruction &I : BB) {
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+              Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+              unsigned CalleeIndex = Callee ? RecordedFunctions.idFor(Callee) : 0;
+              if (CalleeIndex) {
+                json::Array Paths;
+                Paths.push_back(json::Array());
+                CalleePathsMap[std::to_string(CalleeIndex)] = std::move(Paths);
+              }
+            }
+          }
+        }
+        (*Res)[std::to_string(CallerIndex)] = std::move(CalleePathsMap);
+        continue;
+      }
       auto CalleeJumpPathMap = findCalleeConditionalJumpPath(*F);
       for (auto &Pair : CalleeJumpPathMap) {
         Function *Callee = Pair.first;
@@ -979,7 +1048,9 @@ void setGlobalSettingsFromEnv() {
       << "EnableDebugInfoFlag: " << EnableDebugInfoFlag << "\n";
 }
 
-PreservedAnalyses MyInstrumentation::run(Module &M, ModuleAnalysisManager &MA) {
+} // namespace
+
+PreservedAnalyses AgentGenInstrumentation::run(Module &M, ModuleAnalysisManager &MA) {
   outs().changeColor(raw_ostream::GREEN, true);
 
   setGlobalSettingsFromEnv();
@@ -1004,9 +1075,16 @@ PreservedAnalyses MyInstrumentation::run(Module &M, ModuleAnalysisManager &MA) {
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "AgentGenInstrumentation", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, ModulePassManager &MPM,
+                   ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name != "agentgen-instrumentation") return false;
+                  MPM.addPass(AgentGenInstrumentation());
+                  return true;
+                });
             PB.registerFullLinkTimeOptimizationEarlyEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel) {
-                  MPM.addPass(MyInstrumentation());
+                  MPM.addPass(AgentGenInstrumentation());
                 });
           }};
 }

@@ -569,7 +569,15 @@ pub mod func_gadget {
     pub fn load_func_gadgets(deopt: &Deopt) -> Result<Vec<FuncGadget>> {
         let save_path = deopt.get_library_func_gadget_path()?.with_extension("json");
         let content = std::fs::read_to_string(save_path)?;
-        let gadgets: Vec<FuncGadget> = serde_json::from_str(&content)?;
+        parse_cached_func_gadgets(&content)
+    }
+
+    pub(super) fn parse_cached_func_gadgets(content: &str) -> Result<Vec<FuncGadget>> {
+        let gadgets: Vec<FuncGadget> = serde_json::from_str(content)?;
+        eyre::ensure!(
+            !gadgets.is_empty(),
+            "empty function gadget cache; reparse headers"
+        );
         Ok(gadgets)
     }
 }
@@ -1212,6 +1220,26 @@ pub fn get_fuzzable_funcs() -> &'static HashMap<String, Vec<usize>> {
 mod tests {
     use super::{typed_gadget::parse_type_gadgets, *};
     use crate::config::Config;
+
+    #[test]
+    fn empty_function_cache_requests_reparse() {
+        assert!(func_gadget::parse_cached_func_gadgets("[]").is_err());
+        let gadget = FuncGadget::new(
+            "public_api".into(),
+            vec![],
+            vec![],
+            vec![],
+            "void".into(),
+            "void".into(),
+        );
+        let serialized = serde_json::to_string(&vec![gadget]).unwrap();
+        assert_eq!(
+            func_gadget::parse_cached_func_gadgets(&serialized)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn test_fuzzable_funcs() {

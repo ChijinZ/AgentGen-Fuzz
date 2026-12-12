@@ -73,15 +73,22 @@ impl TreeNode {
     }
 }
 
+fn header_dependency_command(header: &Path, include_dir: &Path, deopt: &Deopt) -> Result<Command> {
+    let mut command = Command::new("clang++");
+    command
+        .current_dir(include_dir)
+        .args(["-fsyntax-only", "-H", "-I."])
+        .arg(header);
+    // Dependency discovery and AST extraction must use the same library macros.
+    deopt.add_extra_c_flags(&mut command)?;
+    Ok(command)
+}
+
 impl Executor {
     fn extract_header_dependency(&self, header: &Path) -> Result<TreeNode> {
         let header_path = self.deopt.get_library_build_header_path()?;
-        let output = Command::new("clang++")
-            .current_dir(&header_path)
-            .arg("-fsyntax-only")
-            .arg("-H")
-            .arg("-I.")
-            .arg(header)
+        let mut command = header_dependency_command(header, &header_path, &self.deopt)?;
+        let output = command
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
@@ -131,11 +138,11 @@ fn get_layer_child(layered_nodes: Vec<(usize, &str)>, depth: usize) -> Vec<TreeN
 fn parse_dependency_tree(output: &str, base_name: &str) -> Result<TreeNode> {
     let mut node_layer: Vec<(usize, &str)> = Vec::new();
     for line in output.lines() {
-        let sep = line
-            .find(' ')
-            .ok_or_else(|| eyre::eyre!("Expect an spece in line: {line}"))?;
-        let layer = sep;
-        let header = line[sep..].trim();
+        let layer = line.bytes().take_while(|b| *b == b'.').count();
+        if layer == 0 || line.as_bytes().get(layer) != Some(&b' ') {
+            continue; // clang diagnostics and -H footer are not dependency edges
+        }
+        let header = line[layer..].trim();
         node_layer.push((layer, header));
     }
     let mut tree = TreeNode::new(base_name.to_owned());
@@ -297,4 +304,35 @@ fn test_library_header() {
     let deopt = Deopt::new("libtiff".to_string()).unwrap();
     let headers = get_include_lib_headers(&deopt).unwrap();
     println!("{headers:?}");
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    #[test]
+    fn dependency_scan_applies_library_macros() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let header = dir.path().join("api.h");
+        std::fs::write(&header, "#ifndef REQUIRED_HEADER_CONFIG\n#error missing library configuration\n#endif\nint public_api(void);\n")?;
+        let mut deopt = Deopt::default();
+        deopt.config.extra_c_flags = Some(vec!["-DREQUIRED_HEADER_CONFIG".into()]);
+        let output = header_dependency_command(&header, dir.path(), &deopt)?.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        deopt.config.extra_c_flags = None;
+        let output = header_dependency_command(&header, dir.path(), &deopt)?.output()?;
+        assert!(!output.status.success());
+        Ok(())
+    }
+    #[test]
+    fn dependency_parser_ignores_diagnostics_and_footer() -> Result<()> {
+        let tree = parse_dependency_tree("clang++: warning: c++-header\n. lib.h\n.. /usr/include/stddef.h\nMultiple include guards may be useful for:\n/usr/include/stddef.h\n", "api.h")?;
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].name, "lib.h");
+        assert_eq!(tree.children[0].children[0].name, "/usr/include/stddef.h");
+        Ok(())
+    }
 }

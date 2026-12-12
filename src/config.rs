@@ -114,6 +114,8 @@ pub const FUZZER_FLAGS: [&str; 6] = [
     "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
+// -fno-exceptions is added per compilation in execution, after checking the
+// sources. A global flag would break drivers that explicitly handle exceptions.
 pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
     let runtime_lib_path = std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
         "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
@@ -133,6 +135,20 @@ pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
         runtime_lib_str,
     ]
 });
+
+/// Compatibility with installed passes that only instrument CallInst. Be
+/// conservative about unreadable sources and explicit exception syntax; headers
+/// needing exceptions are handled by the compiler diagnostic fallback.
+pub fn custom_can_disable_exceptions(programs: &[&std::path::Path]) -> bool {
+    static EXCEPTION_SYNTAX: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"\b(try|catch|throw)\b").unwrap());
+    !programs.is_empty()
+        && programs.iter().all(|path| {
+            std::fs::read_to_string(path)
+                .map(|source| !EXCEPTION_SYNTAX.is_match(&source))
+                .unwrap_or(false)
+        })
+}
 
 // pub static RUNTIME_SO_PATH: Lazy<String> = Lazy::new(|| {
 //     std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(

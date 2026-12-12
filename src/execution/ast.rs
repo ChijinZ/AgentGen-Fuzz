@@ -85,9 +85,15 @@ impl Executor {
     }
 
     pub fn parse_header_ast(header: &Path, deopt: &Deopt) -> eyre::Result<Node> {
-        let mut ast = Executor::extract_header_ast(header, deopt)?;
+        // Clang emits canonical/absolute and relative paths in the same AST.
+        let header = header.canonicalize()?;
+        let mut ast = Executor::extract_header_ast(&header, deopt)?;
         let headers =
             crate::deopt::utils::read_all_files_in_dir(&deopt.get_library_build_header_path()?)?;
+        let headers = headers
+            .into_iter()
+            .map(|h| h.canonicalize().unwrap_or(h))
+            .collect();
         let _ = eliminate_irrelative_ast(&mut ast, &headers);
         Ok(ast)
     }
@@ -100,6 +106,8 @@ impl Executor {
             .arg("-fsyntax-only")
             .arg("-Xclang")
             .arg("-ast-dump=json")
+            // Public C headers (including lcms2.h) still use register parameters.
+            .arg("-Wno-register")
             .arg(include_path)
             .arg(header);
         deopt.add_extra_c_flags(binding)?;
@@ -150,12 +158,11 @@ fn eliminate_irrelative_ast<'a>(ast: &'a mut Node, headers: &Vec<PathBuf>) -> &'
         Clang::RecordDecl(rd) => is_defined_in_headers(&rd.loc, headers),
         Clang::CXXRecordDecl(crd) => is_defined_in_headers(&crd.loc, headers),
         Clang::TypedefDecl(td) => is_defined_in_headers(&td.loc, headers),
-        Clang::LinkageSpecDecl(lsd) => {
-            if is_defined_in_headers(&lsd.loc, headers) {
-                eliminate_irrelative_ast(child, headers);
-                return true;
-            }
-            false
+        Clang::LinkageSpecDecl(_) => {
+            // A linkage wrapper can originate in a macro outside the library.
+            // Its children have their own source locations.
+            eliminate_irrelative_ast(child, headers);
+            !child.inner.is_empty()
         }
         _ => false,
     });
@@ -164,21 +171,11 @@ fn eliminate_irrelative_ast<'a>(ast: &'a mut Node, headers: &Vec<PathBuf>) -> &'
 
 /// whether the ast element is definied inside the header file
 fn is_defined_in_headers(loc: &SourceLocation, headers: &Vec<PathBuf>) -> bool {
-    for header in headers {
-        if let Some(loc) = &loc.spelling_loc {
-            let file_path = PathBuf::from(loc.file.to_string());
-            if file_path.eq(header) {
-                return true;
-            }
-        }
-        if let Some(loc) = &loc.expansion_loc {
-            let file_path = PathBuf::from(loc.file.to_string());
-            if file_path.eq(header) {
-                return true;
-            }
-        }
-    }
-    false
+    loc.spelling_loc.iter().chain(loc.expansion_loc.iter()).any(|loc| {
+        let path = PathBuf::from(loc.file.as_ref());
+        let path = path.canonicalize().unwrap_or(path);
+        headers.contains(&path)
+    })
 }
 
 /// LLMs tends to re-declare the provided API in code.
@@ -240,4 +237,64 @@ fn test_ast_dump_filter() -> Result<()> {
     }
 
     eyre::bail!("Unable to extract the ast")
+}
+
+#[test]
+#[ignore = "requires local lcms build artifacts"]
+fn lcms_header_artifact_probe() -> Result<()> {
+    crate::config::Config::init_test("lcms");
+    let deopt = Deopt::new("lcms".into())?;
+    let header = deopt.get_library_build_header_path()?.join("lcms2.h");
+    let ast = Executor::extract_header_ast(&header, &deopt)?;
+    fn count(ast: &Node) -> usize {
+        usize::from(matches!(ast.kind, Clang::FunctionDecl(_)))
+            + ast.inner.iter().map(count).sum::<usize>()
+    }
+    eprintln!("before filter {}", count(&ast));
+    let filtered = Executor::parse_header_ast(&header, &deopt)?;
+    eprintln!("after filter {}", count(&filtered));
+    assert!(count(&filtered) > 100);
+    let gadgets = crate::program::gadget::func_gadget::parse_func_gadgets(&deopt)?;
+    eprintln!(
+        "header dependency + AST pipeline: {} gadgets",
+        gadgets.len()
+    );
+    assert!(gadgets.iter().any(|g| g.name == "cmsCreateTransform"));
+    assert!(gadgets.len() > 100);
+    Ok(())
+}
+
+#[test]
+fn linkage_wrapper_outside_headers_keeps_library_declarations() -> Result<()> {
+    let json = r#"{
+        "id":"0x1", "kind":"TranslationUnitDecl", "inner":[{
+            "id":"0x2", "kind":"LinkageSpecDecl", "loc":{
+                "offset":0,"file":"/system/macros.h","line":1,"col":1,"tokLen":1
+            }, "range":{"begin":{},"end":{}}, "language":"C", "inner":[{
+                "id":"0x3", "kind":"FunctionDecl", "name":"public_api",
+                "loc":{"offset":0,"file":"/lib/api.h","line":1,"col":1,"tokLen":1},
+                "type":{"qualType":"int ()"}
+            }]
+        }]
+    }"#;
+    let mut ast: Node = serde_json::from_str(json)?;
+    eliminate_irrelative_ast(&mut ast, &vec![PathBuf::from("/lib/api.h")]);
+    assert_eq!(ast.inner.len(), 1);
+    assert_eq!(ast.inner[0].inner.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn canonical_header_aliases_match() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let header = dir.path().join("api.h");
+    let alias = dir.path().join("alias.h");
+    std::fs::write(&header, "int public_api(void);")?;
+    std::os::unix::fs::symlink(&header, &alias)?;
+    let file = serde_json::to_string(&alias.to_string_lossy())?;
+    let loc: SourceLocation = serde_json::from_str(&format!(
+        "{{\"offset\":0,\"file\":{file},\"line\":1,\"col\":1,\"tokLen\":3}}"
+    ))?;
+    assert!(is_defined_in_headers(&loc, &vec![header.canonicalize()?]));
+    Ok(())
 }

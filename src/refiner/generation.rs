@@ -281,7 +281,9 @@ pub fn generate_drivers_from_bottlenecks(
 ) -> Result<Vec<BottleneckAndDriver>> {
     let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
     while let Some(b) = bottleneck_prior_queue.pop_min() {
-        bottlenecks.push(b);
+        if b.has_uncovered_branches() {
+            bottlenecks.push(b);
+        }
     }
     if bottlenecks.is_empty() {
         return Ok(vec![]);

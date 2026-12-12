@@ -147,7 +147,13 @@ pub fn extract_uncovered_branch_conditions(
                 jump_id: jump.jump_id,
                 line: jinfo.line,
                 col: jinfo.col,
-                required_direction: if jump.jump_direction == 1 {
+                required_direction: if jump.jump_type == "switch" {
+                    if jump.jump_direction == -1 {
+                        "default".to_string()
+                    } else {
+                        format!("case {}", jump.jump_direction)
+                    }
+                } else if jump.jump_direction == 1 {
                     "true".to_string()
                 } else {
                     "false".to_string()
@@ -204,24 +210,14 @@ pub fn rank_bottleneck_candidates(
     let mut filtered: Vec<&BottleneckFunction> = bottlenecks
         .iter()
         .filter(|b| {
-            max_remaining_jumps
-                .map(|thr| b.number_of_uncover_jumps_along_the_path <= thr)
-                .unwrap_or(true)
+            b.has_uncovered_branches()
+                && max_remaining_jumps
+                    .map(|thr| b.number_of_uncover_jumps_along_the_path <= thr)
+                    .unwrap_or(true)
         })
         .collect();
 
-    filtered.sort_by(|a, b| {
-        a.distance_to_main_entry
-            .cmp(&b.distance_to_main_entry)
-            .then_with(|| {
-                a.number_of_uncover_jumps_along_the_path
-                    .cmp(&b.number_of_uncover_jumps_along_the_path)
-            })
-            .then_with(|| {
-                b.number_of_lines_this_func_will_increase
-                    .cmp(&a.number_of_lines_this_func_will_increase)
-            })
-    });
+    filtered.sort_by(|a, b| a.cmp(b));
 
     filtered
         .into_iter()
@@ -582,11 +578,12 @@ impl LoadedTargetState {
             if let Some(mon) = &self.monitor {
                 let s = mon.static_info.lock().unwrap();
                 let d = mon.dynamic_info.lock().unwrap();
-                let total = s.funcs.len();
+                // Index zero is the instrumentation ABI's placeholder.
+                let total = s.funcs.iter().filter(|f| f.func_index != 0).count();
                 let covered = s
                     .funcs
                     .iter()
-                    .filter(|f| d.is_function_covered(f.func_index))
+                    .filter(|f| f.func_index != 0 && d.is_function_covered(f.func_index))
                     .count();
                 (total, covered)
             } else {

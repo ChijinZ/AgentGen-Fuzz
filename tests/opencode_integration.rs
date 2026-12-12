@@ -25,6 +25,28 @@ use prompt_fuzz::{
 };
 use serde_json::{json, Value};
 
+#[test]
+fn coverage_summary_excludes_instrumentation_zero_slot() {
+    use prompt_fuzz::agentgen::analysis::LoadedTargetState;
+    use prompt_fuzz::dynamic_analysis_helper::MyInstrumentationMonitor;
+    let root = tempfile::tempdir().unwrap();
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name": "fixture", "misc_dir": root.path(), "shm_tmp_dir": root.path(),
+        "static_info": {"APIs": [1], "CallGraph": {}, "Jumps": [],
+            "Funcs": [{}, {"name": "api", "signature": "void api()", "returnType": "void",
+                "parameters": [], "start_line": 1, "start_scope_line": 1, "end_line": 1,
+                "file_path": "fixture.c", "func_index": 1}]},
+        "dynamic_info": {"traces_for_function": {"1": {"inner_map": {"[]": [[0, 1]]}}}}
+    })).unwrap();
+    let state = LoadedTargetState {
+        deopt: Default::default(), misc_dir: root.path().into(), monitor: Some(monitor),
+        bottlenecks: vec![], observer: None,
+    };
+    let summary = state.coverage_summary();
+    assert_eq!(summary.instrumented_functions_total, 1);
+    assert_eq!(summary.instrumented_functions_covered, 1);
+}
+
 fn make_sample_static_and_bottlenecks(
     src_file: &str,
 ) -> (
@@ -261,6 +283,10 @@ fn test_path_aware_ranking_and_nearest_path() {
     assert_eq!(ranked[1].coverage_gain_lines, 300);
     assert_eq!(ranked[2].coverage_gain_lines, 120);
 
+    let mut stale = bottlenecks[0].clone();
+    stale.number_of_uncover_jumps_along_the_path = 0;
+    assert!(rank_bottleneck_candidates(&[stale], &static_info, None, 10).is_empty());
+
     // Filter by max_remaining_jumps=1 excludes b2 (remaining=2)
     let filtered = rank_bottleneck_candidates(&bottlenecks, &static_info, Some(1), 10);
     assert_eq!(filtered.len(), 2);
@@ -373,4 +399,19 @@ fn test_mcp_stdio_protocol_roundtrip() {
 
     assert_eq!(lines[4]["id"], 5);
     assert_eq!(lines[4]["error"]["code"], -32601);
+}
+
+#[test]
+fn branch_conditions_distinguish_switch_cases_from_booleans() {
+    let (static_info, _, mut bottlenecks) = make_sample_static_and_bottlenecks("");
+    let b = &mut bottlenecks[0];
+    b.most_relevant_path[1].jump_type = "switch".into();
+    b.most_relevant_path[1].jump_direction = 42;
+    let conditions =
+        prompt_fuzz::agentgen::analysis::extract_uncovered_branch_conditions(b, &static_info);
+    assert_eq!(conditions[0].required_direction, "case 42");
+    b.most_relevant_path[1].jump_direction = -1;
+    let conditions =
+        prompt_fuzz::agentgen::analysis::extract_uncovered_branch_conditions(b, &static_info);
+    assert_eq!(conditions[0].required_direction, "default");
 }
