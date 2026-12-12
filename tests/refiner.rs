@@ -798,6 +798,9 @@ fn iterative_frontier_deduplicates_targets_and_exposes_new_directions() -> eyre:
         }
         state.phase = RefinementPhase::Discover;
         progress.rounds.push(RoundSummary {
+            duration_secs: 0.0,
+            new_branches: None,
+            roi_branches_per_min: None,
             round,
             discovered_bottlenecks: count,
             accepted_drivers: usize::from(round == 1),
@@ -842,6 +845,9 @@ fn refinement_stops_on_empty_discovery_or_round_limit() {
     let mut progress = Progress::default();
     assert_eq!(progress.next_refinement_round(1), Some(1));
     progress.rounds.push(RoundSummary {
+        duration_secs: 0.0,
+        new_branches: None,
+        roi_branches_per_min: None,
         round: 1,
         discovered_bottlenecks: 2,
         accepted_drivers: 1,
@@ -852,6 +858,9 @@ fn refinement_stops_on_empty_discovery_or_round_limit() {
     assert_eq!(progress.next_refinement_round(1), None);
     assert_eq!(progress.next_refinement_round(10), Some(2));
     progress.rounds.push(RoundSummary {
+        duration_secs: 0.0,
+        new_branches: None,
+        roi_branches_per_min: None,
         round: 2,
         discovered_bottlenecks: 0,
         accepted_drivers: 0,
@@ -870,6 +879,9 @@ fn later_round_checkpoint_restores_phase_attempts_and_summaries() -> eyre::Resul
     fixture_files(misc, "refined_collected");
     let mut progress: Progress = serde_json::from_slice(&std::fs::read(misc.join(PROGRESS))?)?;
     progress.rounds.push(RoundSummary {
+        duration_secs: 0.0,
+        new_branches: None,
+        roi_branches_per_min: None,
         round: 1,
         discovered_bottlenecks: 3,
         accepted_drivers: 1,
@@ -878,6 +890,7 @@ fn later_round_checkpoint_restores_phase_attempts_and_summaries() -> eyre::Resul
         covered_functions_after: Some(2),
     });
     progress.refinement = Some(RefinementProgress {
+        duration_secs: 0.0,
         phase: RefinementPhase::Discovered,
         attempted_targets: [(1, None), (2, None)].into_iter().collect(),
         driver_start: 1,
@@ -962,5 +975,177 @@ fn interprocedural_targets_deduplicate_across_reference_callers() -> eyre::Resul
         |_| panic!("attempted function was selected again"),
     );
     assert!(next.is_empty());
+    Ok(())
+}
+
+#[test]
+fn p1_round_and_api_roi_serialization_and_two_zero_round_stop() -> eyre::Result<()> {
+    let mut progress = Progress {
+        api_duration_secs: 120.0,
+        ..Default::default()
+    };
+    for (name, branches) in [
+        ("before_refine", 10),
+        ("after_api", 16),
+        ("after_refine", 20),
+    ] {
+        let mut snapshot = CoverageSnapshot::from_result(&Ok(Some(coverage_fixture())));
+        snapshot.branches = Some(branches);
+        progress.record(name, snapshot, 999, 2000); // ROI must use measured profiles, not Observer.
+    }
+    progress.rounds.push(RoundSummary {
+        round: 1,
+        discovered_bottlenecks: 2,
+        accepted_drivers: 1,
+        covered_branches_after: Some(20),
+        new_branches: Some(4),
+        duration_secs: 30.0,
+        roi_branches_per_min: branch_roi(Some(4), 30.0),
+        ..Default::default()
+    });
+    let value = progress.summary("same_run", None, vec![])?;
+    assert_eq!(value["rounds"][0]["duration_secs"], 30.0);
+    assert_eq!(value["rounds"][0]["roi_branches_per_min"], 8.0);
+    assert_eq!(value["api_stage"]["new_branches"], 6);
+    assert_eq!(value["api_stage"]["duration_secs"], 120.0);
+    assert_eq!(value["api_stage"]["roi_branches_per_min"], 3.0);
+    for round in [2, 3] {
+        progress.rounds.push(RoundSummary {
+            round,
+            discovered_bottlenecks: 2,
+            accepted_drivers: 0,
+            new_branches: Some(0),
+            duration_secs: 10.0,
+            roi_branches_per_min: branch_roi(Some(0), 10.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            progress.next_refinement_round(10),
+            if round == 2 { Some(3) } else { None }
+        );
+    }
+    assert_eq!(branch_roi(Some(0), 0.0), None);
+    assert_eq!(branch_roi(None, 60.0), None);
+    let old: RoundSummary = serde_json::from_value(serde_json::json!({
+        "round":1,"discovered_bottlenecks":1,"accepted_drivers":1,
+        "covered_branches_after":null,"covered_lines_after":null,"covered_functions_after":null
+    }))?;
+    assert_eq!(old.duration_secs, 0.0);
+    assert_eq!(old.roi_branches_per_min, None);
+    assert_eq!(old.new_branches, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn p1_target_deadline_is_shared_across_requests_and_reports_retry_failures(
+) -> eyre::Result<()> {
+    use prompt_fuzz::refiner::{
+        budget::*,
+        error::{record_failure, FailureKind},
+    };
+    assert_eq!(target_budget(None), Duration::from_secs(240));
+    for invalid in ["0", "bad", "-1"] {
+        assert_eq!(target_budget(Some(invalid)), Duration::from_secs(240));
+    }
+    assert_eq!(target_budget(Some("12")), Duration::from_secs(12));
+    let dir = tempfile::tempdir()?;
+    let mut batch = TaskBatch::<usize>::open(dir.path(), "same_run", "bottlenecks")?;
+    batch.spawn("target".into(), async {
+        let deadline = TargetDeadline::after(Duration::from_millis(250));
+        let result: eyre::Result<()> = with_deadline(deadline, async {
+            let before = TargetDeadline::current().remaining()?;
+            request_with_deadline(async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(())
+            })
+            .await?;
+            let after = TargetDeadline::current().remaining()?;
+            assert!(after < before);
+            record_failure(FailureKind::JsonError);
+            record_failure(FailureKind::CompileError);
+            record_failure(FailureKind::TargetMiss);
+            request_with_deadline(std::future::pending::<eyre::Result<()>>()).await
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        prompt_fuzz::refiner::error::record_request_failure(&error.to_string());
+        // Intermediate failures survive even if a task eventually produces a driver.
+        Ok(Some(7))
+    })?;
+    assert_eq!(batch.finish().await?, [7]);
+    let records = read_records(&dir.path().join(TASKS))?;
+    let counts = &records[0].failure_counts;
+    assert_eq!(
+        (
+            counts.timeout,
+            counts.json_error,
+            counts.compile_error,
+            counts.target_miss
+        ),
+        (1, 1, 1, 1)
+    );
+    fixture_files(dir.path(), "complete");
+    let progress: Progress = serde_json::from_slice(&std::fs::read(dir.path().join(PROGRESS))?)?;
+    let value = progress.summary("same_run", None, records)?;
+    assert_eq!(value["failure_counts"]["json_error"], 1);
+    assert_eq!(value["failure_counts"]["timeout"], 1);
+    Ok(())
+}
+
+#[test]
+fn p1_bottleneck_round_snapshots_keep_latest_and_survive_checkpoint() -> eyre::Result<()> {
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, BottleneckFunction,
+    };
+    use prompt_fuzz::refiner::pipeline::save_bottleneck_snapshot;
+    let root = tempfile::tempdir()?;
+    let misc = root.path();
+    fixture_files(misc, "bottlenecks");
+    let value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json"))?;
+    let s: StaticInfoFromInstrumentation = serde_json::from_value(value["static_info"].clone())?;
+    let d: DynamicInfoForAnalysis = serde_json::from_value(value["dynamic_info"].clone())?;
+    let mut queue = find_intraprocedural_branch_bottlenecks(&s, &d);
+    let latest = misc.join("bottleneck_functions.json");
+    save_bottleneck_snapshot(misc, &latest, 1, &queue)?;
+    let first = std::fs::read(&latest)?;
+    queue.pop_min();
+    save_bottleneck_snapshot(misc, &latest, 2, &queue)?;
+    let second = std::fs::read(&latest)?;
+    assert_ne!(first, second);
+    assert_eq!(
+        std::fs::read(misc.join("bottleneck_functions_round_1.json"))?,
+        first
+    );
+    assert_eq!(
+        std::fs::read(misc.join("bottleneck_functions_round_2.json"))?,
+        second
+    );
+    let deopt = Deopt::default();
+    let cp = Checkpoint::publish(
+        misc,
+        "same_run",
+        "bottlenecks",
+        &serde_json::json!({}),
+        &deopt,
+        &monitor_fixture(misc),
+        &Observer::new(&deopt),
+    )?;
+    std::fs::remove_file(misc.join("bottleneck_functions_round_1.json"))?;
+    std::fs::write(&latest, "corrupt")?;
+    cp.restore_outputs(misc)?;
+    assert_eq!(std::fs::read(&latest)?, second);
+    assert_eq!(
+        std::fs::read(misc.join("bottleneck_functions_round_1.json"))?,
+        first
+    );
+    // Newly serialized metadata is optional when reading a legacy artifact.
+    let mut legacy: serde_json::Value = serde_json::from_slice(&first)?;
+    for b in legacy.as_array_mut().unwrap() {
+        b.as_object_mut().unwrap().remove("branch_value");
+    }
+    let loaded: MinBinaryHeap<BottleneckFunction> = serde_json::from_value(legacy)?;
+    assert_eq!(loaded.len(), 3);
     Ok(())
 }

@@ -886,6 +886,14 @@ private:
 
       if (isa<BranchInst>(JumpI)) {
         JumpInfo["type"] = "br";
+        // IR polarity is explicit; debug locations alone cannot calibrate it to
+        // a C predicate (negation, short circuiting and optimizations differ).
+        auto *BI = cast<BranchInst>(JumpI);
+        std::string Condition;
+        raw_string_ostream OS(Condition);
+        BI->getCondition()->print(OS);
+        JumpInfo["ir_condition"] = OS.str();
+        JumpInfo["direction_confidence"] = "ir_raw";
       } else if (SwitchInst *SI = dyn_cast<SwitchInst>(JumpI)) {
         JumpInfo["type"] = "switch";
 

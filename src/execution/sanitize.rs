@@ -240,7 +240,16 @@ impl Executor {
             }
             return Ok(Some(err));
         }
-        if let Some(err) = self.is_program_coverage_correct(seed_path)? {
+        // Coverage infrastructure failures must retain their stage so callers
+        // can report an unknown measurement rather than a target miss.
+        let coverage_error = self
+            .is_program_coverage_correct(seed_path)
+            .unwrap_or_else(|error| {
+                Some(ProgramError::Coverage(format!(
+                    "Coverage compilation/collection failed: {error:#}"
+                )))
+            });
+        if let Some(err) = coverage_error {
             if let Some(id) = program_id {
                 let timestamp = chrono::Utc::now().to_rfc3339();
                 let record = super::logger::DriverCheckRecord {
@@ -253,7 +262,7 @@ impl Executor {
             }
             return Ok(Some(err));
         }
-        
+
         // If we reach here, the program passed all checks
         if let Some(id) = program_id {
             let timestamp = chrono::Utc::now().to_rfc3339();
@@ -373,7 +382,10 @@ impl Executor {
                     ok_result
                 } else {
                     error!("Failed to check program: {:?}, error: {:?}", program, res);
-                    return Err(res.err().unwrap().wrap_err(format!("check program {:?}", program) ));
+                    return Err(res
+                        .err()
+                        .unwrap()
+                        .wrap_err(format!("check program {:?}", program)));
                 };
                 Ok(result_for_return)
             })
@@ -394,7 +406,8 @@ impl Executor {
             .map(|(program_path, program)| {
                 info!("checking program: {:?}", program_path);
                 let start_time = std::time::Instant::now();
-                let res = self.check_program_is_correct_with_tracking(program_path, Some(program.id));
+                let res =
+                    self.check_program_is_correct_with_tracking(program_path, Some(program.id));
                 info!(
                     "check program done: {:?}; time: {:?}; result: {:?}",
                     program_path,
@@ -432,8 +445,14 @@ impl Executor {
                     };
                     ok_result
                 } else {
-                    error!("Failed to check program: {:?}, error: {:?}", program_path, res);
-                    return Err(res.err().unwrap().wrap_err(format!("check program {}", program_path.display())));
+                    error!(
+                        "Failed to check program: {:?}, error: {:?}",
+                        program_path, res
+                    );
+                    return Err(res
+                        .err()
+                        .unwrap()
+                        .wrap_err(format!("check program {}", program_path.display())));
                 };
                 Ok(result_for_return)
             })
@@ -462,7 +481,10 @@ impl Executor {
         let corpus: PathBuf = [work_dir.clone(), "corpus".into()].iter().collect();
         if !corpus.exists() {
             // create a file that has one letter "a" in the corpus dir
-            warn!("In evolve_corpus phase, corpus directory {:?} does not exist", corpus);
+            warn!(
+                "In evolve_corpus phase, corpus directory {:?} does not exist",
+                corpus
+            );
             std::fs::write(corpus.join("a"), "a").unwrap();
         }
         let control_file: PathBuf = [work_dir, "merge_control_file".into()].iter().collect();

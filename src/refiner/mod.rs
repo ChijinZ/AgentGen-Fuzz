@@ -1,4 +1,5 @@
 //! Refiner state ownership, persistence, task outcomes and reporting.
+pub mod budget;
 mod checks;
 pub mod coverage;
 mod drivers;

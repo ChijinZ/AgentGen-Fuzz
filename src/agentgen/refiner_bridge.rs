@@ -21,6 +21,7 @@ use crate::{
 };
 
 use super::analysis::build_nearest_path_context;
+use crate::refiner::budget::TargetDeadline;
 
 #[derive(Debug, Deserialize)]
 struct EasyDecision {
@@ -36,11 +37,15 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .iter()
         .map(|b| {
             format!(
-                "- jump_id={} file={} line={} (must take `{}`): {}\nSource context (±10 lines):\n```cpp\n{}\n```",
+                "- jump_id={} file={} line={} ({}): {}\nSource context (±10 lines):\n```cpp\n{}\n```",
                 b.jump_id,
                 b.file_path,
                 b.line,
-                b.required_direction,
+                if let Some(source) = b.source_direction {
+                    format!("calibrated source condition: {}; LLVM IR direction {}", source, b.raw_direction)
+                } else {
+                    format!("unobserved LLVM IR branch direction {} ({}); observed LLVM IR directions {:?}; source predicate polarity uncalibrated: do not equate IR true/false with the C source expression", b.raw_direction, b.required_direction, b.observed_directions)
+                },
                 if b.source_line.is_empty() {
                     "<source unavailable>"
                 } else {
@@ -167,7 +172,8 @@ pub async fn evaluate_bottleneck_feasibility_with_opencode(
         user_prompt
     )?;
 
-    let opts = pick_branch_options(system_prompt, workspace_dir, mcp_cmd);
+    let mut opts = pick_branch_options(system_prompt, workspace_dir, mcp_cmd);
+    opts.timeout_secs = opts.timeout_secs.min(45);
     let resp = run_opencode(&opts, &user_prompt)
         .await
         .map_err(|e| RefineError::OpenAI(format!("OpenCode pick_branch failed: {}", e)))?;
@@ -235,6 +241,33 @@ pub async fn generate_driver_for_bottleneck_with_opencode_session(
     last_thought: &Option<String>,
     session_id: &mut Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
+    generate_driver_for_bottleneck_with_opencode_feedback(
+        bottleneck,
+        static_info,
+        driver_path_cc,
+        driver_path_c,
+        prompt_record_file,
+        last_error_msg,
+        last_error_program,
+        last_thought,
+        session_id,
+        None,
+    )
+    .await
+}
+
+pub async fn generate_driver_for_bottleneck_with_opencode_feedback(
+    bottleneck: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
+    prompt_record_file: &mut std::fs::File,
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+    last_thought: &Option<String>,
+    session_id: &mut Option<String>,
+    target_feedback: Option<&crate::dynamic_analysis_helper::TargetFeedback>,
+) -> Result<DriverFromLLM, RefineError> {
     let project_name = get_library_name();
     let ctx = build_nearest_path_context(
         bottleneck,
@@ -279,78 +312,14 @@ pub async fn generate_driver_for_bottleneck_with_opencode_session(
         apis = apis_preview
     );
 
-    let branch_text = bundled_branch_context(&ctx);
-    let call_chain = if ctx.call_chain_from_entry.is_empty() {
-        "(unavailable)".to_string()
-    } else {
-        ctx.call_chain_from_entry.join(" -> ")
-    };
-
-    let path_snippets = if ctx.path_source_snippets.is_empty() {
-        "(none)".to_string()
-    } else {
-        ctx.path_source_snippets
-            .iter()
-            .map(|(name, body)| format!("// {}\n{}", name, body))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    };
-
-    let mut user_prompt = format!(
-        "Action: {action}\n\
-         Project: `{project}`\n\
-         Target bottleneck function: `{sig}` (func_index={idx}, file={file})\n\
-         Entry distance: {dist}, matched prefix jumps: {matched}/{total}, remaining uncovered jumps: {rem}\n\
-         Call chain from LLVMFuzzerTestOneInput: {chain}\n\
-         Caller: `{caller}`\n\n\
-         Remaining uncovered branch conditions Delta(d_ref, pi_b):\n{branches}\n\n\
-         Executable reference driver d_ref (id={driver_id}):\n```cpp\n{driver_code}\n```\n\n\
-         Path source context:\n```cpp\n{snippets}\n```",
-        action = if last_error_msg.is_some() {
-            "RefineDriver"
-        } else {
-            "GenerateDriver"
-        },
-        project = project_name,
-        sig = ctx.target_signature,
-        idx = ctx.target_func_index,
-        file = ctx.target_file_path,
-        dist = ctx.entry_distance,
-        matched = ctx.matched_prefix_jumps,
-        total = ctx.total_path_jumps,
-        rem = ctx.remaining_jumps,
-        chain = call_chain,
-        caller = ctx.caller_signature.as_deref().unwrap_or("(unknown)"),
-        branches = branch_text,
-        driver_id = ctx.reference_driver_id,
-        driver_code = ctx
-            .reference_driver_code
-            .as_deref()
-            .unwrap_or("(reference driver unavailable)"),
-        snippets = path_snippets,
-    );
-
-    if let Some(err) = last_error_msg {
-        let concise = extract_useful_error_message(err).unwrap_or_else(|| err.clone());
-        user_prompt.push_str(&format!(
-            "\n\nPrevious attempt verification feedback:\n{}\n",
-            concise
-        ));
-        if let Some(prev_prog) = last_error_program {
-            user_prompt.push_str(&format!(
-                "\nPrevious candidate driver code:\n```cpp\n{}\n```\n",
-                prev_prog
-            ));
-        }
-    }
-
-    if let Some(thought) = last_thought {
-        user_prompt.push_str(&format!("\nPrevious thought:\n{}\n", thought));
-    }
-
-    user_prompt.push_str(
-        "\nInspect the target library headers/source if needed to ensure exact types, constants, and API signatures, \
-         then output ONLY the JSON object {\"driver\": \"...\", \"thought\": \"...\"}.",
+    let user_prompt = build_driver_user_prompt(
+        bottleneck,
+        &ctx,
+        &project_name,
+        last_error_msg,
+        last_error_program,
+        last_thought,
+        target_feedback,
     );
 
     writeln!(
@@ -407,20 +376,160 @@ pub async fn generate_driver_for_bottleneck_with_opencode_session(
     })
 }
 
-/// A session belongs to one target's retry loop. Never share it across parallel
-/// harnesses. Clear failed resumes before trying once more with a fresh session.
+fn build_driver_user_prompt(
+    bottleneck: &BottleneckFunction,
+    ctx: &super::analysis::NearestPathContext,
+    project_name: &str,
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+    last_thought: &Option<String>,
+    target_feedback: Option<&crate::dynamic_analysis_helper::TargetFeedback>,
+) -> String {
+    let branch_text = bundled_branch_context(&ctx);
+    let call_chain = if ctx.call_chain_from_entry.is_empty() {
+        "(unavailable)".to_string()
+    } else {
+        ctx.call_chain_from_entry.join(" -> ")
+    };
+
+    let path_snippets = if ctx.path_source_snippets.is_empty() {
+        "(none)".to_string()
+    } else {
+        ctx.path_source_snippets
+            .iter()
+            .map(|(name, body)| format!("// {}\n{}", name, body))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    let mut user_prompt = format!(
+        "Action: {action}\n\
+         Project: `{project}`\n\
+         Target bottleneck function: `{sig}` (func_index={idx}, file={file})\n\
+         Entry distance: {dist}, matched prefix jumps: {matched}/{total}, remaining uncovered jumps: {rem}\n\
+         Call chain from LLVMFuzzerTestOneInput: {chain}\n\
+         Caller: `{caller}`\n\n\
+         Remaining uncovered branch conditions Delta(d_ref, pi_b):\n{branches}\n\n\
+         Executable reference driver d_ref (id={driver_id}):\n```cpp\n{driver_code}\n```\n\n\
+         Path source context:\n```cpp\n{snippets}\n```",
+        action = if last_error_msg.is_some() {
+            "RefineDriver"
+        } else {
+            "GenerateDriver"
+        },
+        project = project_name,
+        sig = ctx.target_signature,
+        idx = ctx.target_func_index,
+        file = ctx.target_file_path,
+        dist = ctx.entry_distance,
+        matched = ctx.matched_prefix_jumps,
+        total = ctx.total_path_jumps,
+        rem = ctx.remaining_jumps,
+        chain = call_chain,
+        caller = ctx.caller_signature.as_deref().unwrap_or("(unknown)"),
+        branches = branch_text,
+        driver_id = ctx.reference_driver_id,
+        driver_code = ctx
+            .reference_driver_code
+            .as_deref()
+            .unwrap_or("(reference driver unavailable)"),
+        snippets = path_snippets,
+    );
+
+    append_pick_branch_analysis(
+        &mut user_prompt,
+        bottleneck.thought_of_cover_it.as_deref(),
+        last_error_msg.is_none(),
+    );
+    if let Some(feedback) = target_feedback {
+        user_prompt.push_str(&feedback.prompt_text());
+    }
+    if let Some(err) = last_error_msg {
+        let concise = extract_useful_error_message(err).unwrap_or_else(|| err.clone());
+        user_prompt.push_str(&format!(
+            "\n\nPrevious attempt verification feedback:\n{}\n",
+            concise
+        ));
+        if let Some(prev_prog) = last_error_program {
+            user_prompt.push_str(&format!(
+                "\nPrevious candidate driver code:\n```cpp\n{}\n```\n",
+                prev_prog
+            ));
+        }
+    }
+
+    if let Some(thought) = last_thought {
+        user_prompt.push_str(&format!("\nPrevious thought:\n{}\n", thought));
+    }
+
+    user_prompt.push_str(
+        "\nInspect the target library headers/source if needed to ensure exact types, constants, and API signatures, \
+         then output ONLY the JSON object {\"driver\": \"...\", \"thought\": \"...\"}.",
+    );
+
+    user_prompt
+}
+
+fn append_pick_branch_analysis(prompt: &mut String, thought: Option<&str>, first_attempt: bool) {
+    if first_attempt {
+        if let Some(thought) = thought.filter(|t| !t.trim().is_empty()) {
+            prompt.push_str(&format!("\n\nPickBranch source analysis and reachability plan:\n{thought}\nBuild on this analysis and apply its concrete input/state changes.\n"));
+        }
+    }
+}
+
+fn explicit_session_resume_error(message: &str) -> bool {
+    let msg = message.to_ascii_lowercase();
+    if msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("rate limit")
+        || msg.contains("429")
+    {
+        return false;
+    }
+    [
+        "sessionnotfounderror",
+        "session not found",
+        "invalid session id",
+        "session expired",
+        "failed to resume session",
+        "unable to resume session",
+        "session does not exist",
+    ]
+    .iter()
+    .any(|marker| msg.contains(marker))
+        || (msg.contains("session") && msg.contains("not found"))
+}
+
+async fn run_session_attempt(
+    opts: &mut OpenCodeOptions,
+    prompt: &str,
+    deadline: TargetDeadline,
+) -> eyre::Result<OpenCodeResponse> {
+    let remaining = deadline.remaining()?;
+    opts.timeout_secs = opts.timeout_secs.min(remaining.as_secs().max(1));
+    tokio::time::timeout(remaining, run_opencode(opts, prompt))
+        .await
+        .map_err(|_| eyre::eyre!("target deadline timed out during OpenCode request"))?
+}
+
+/// A session and deadline belong to one target's retry loop. Only explicit
+/// resume errors justify a fresh session, using the same remaining budget.
 async fn run_with_session(
     mut opts: OpenCodeOptions,
     prompt: &str,
     session_id: &mut Option<String>,
 ) -> eyre::Result<OpenCodeResponse> {
+    let deadline = TargetDeadline::current();
     opts.session_id = session_id.clone();
-    let response = match run_opencode(&opts, prompt).await {
-        Err(err) if opts.session_id.is_some() => {
+    let response = match run_session_attempt(&mut opts, prompt, deadline).await {
+        Err(err)
+            if opts.session_id.is_some() && explicit_session_resume_error(&format!("{err:#}")) =>
+        {
             warn!("OpenCode session resume failed; retrying fresh: {err}");
             *session_id = None;
             opts.session_id = None;
-            run_opencode(&opts, prompt).await?
+            run_session_attempt(&mut opts, prompt, deadline).await?
         }
         result => result?,
     };
@@ -455,9 +564,185 @@ pub async fn generate_api_driver_with_opencode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn p1_first_generate_prompt_includes_pick_branch_source_analysis() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cjson_intra_frontier.json"
+        ))
+        .unwrap();
+        let s = serde_json::from_value(fixture["static_info"].clone()).unwrap();
+        let d = serde_json::from_value(fixture["dynamic_info"].clone()).unwrap();
+        let mut target = find_intraprocedural_branch_bottlenecks(&s, &d)
+            .pop_min()
+            .unwrap();
+        let analysis = "Use mode 2 after initialization; pass a nonempty dictionary.";
+        target.thought_of_cover_it = Some(analysis.into());
+        let ctx = build_nearest_path_context(&target, &s, None, None);
+        let prompt = build_driver_user_prompt(&target, &ctx, "fixture", &None, &None, &None, None);
+        assert!(prompt.contains("Action: GenerateDriver"));
+        assert!(prompt.contains("PickBranch source analysis"));
+        assert!(prompt.contains(analysis));
+        assert!(prompt.contains("Build on this analysis"));
+        assert!(prompt.contains("Executable reference driver"));
+        let refined = build_driver_user_prompt(
+            &target,
+            &ctx,
+            "fixture",
+            &Some("target miss".into()),
+            &Some("previous driver".into()),
+            &Some("previous thought".into()),
+            None,
+        );
+        assert!(refined.contains("Action: RefineDriver"));
+        assert!(refined.contains("target miss") && refined.contains("previous thought"));
+    }
+
+    #[tokio::test]
+    async fn p1_fresh_session_only_for_explicit_resume_errors_and_shared_budget() {
+        use crate::refiner::budget::{with_deadline, TargetDeadline};
+        use crate::request::opencode::PermissionMode;
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+        for (message, fresh) in [
+            ("SessionNotFoundError: session not found", true),
+            ("invalid session id", true),
+            ("OpenCode timed out while resuming session", false),
+            ("429 rate limit: session not found", false),
+            ("JSON response malformed", false),
+            ("provider unavailable", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = dir.path().join("calls");
+            let bin = dir.path().join("mock.sh");
+            let script = format!(
+                r#"#!/bin/sh
+echo call >> '{}'
+case " $* " in
+  *" --session "*) echo '{}' >&2; exit 1 ;;
+esac
+echo '{{"type":"text","sessionID":"new_session","part":{{"text":"{{\"driver\":\"ok\",\"thought\":\"ok\"}}"}}}}'
+"#,
+                calls.display(),
+                message
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let opts = OpenCodeOptions {
+                executable: bin.to_string_lossy().into_owned(),
+                model: None,
+                working_dir: None,
+                timeout_secs: 60,
+                max_steps: 1,
+                agent_name: "test".into(),
+                agent_description: "test".into(),
+                system_prompt: "system".into(),
+                permission_mode: PermissionMode::ToolFree,
+                mcp_command: None,
+                session_id: None,
+            };
+            let mut session = Some("old_session".into());
+            let result = with_deadline(
+                TargetDeadline::after(Duration::from_secs(3)),
+                run_with_session(opts.clone(), "prompt", &mut session),
+            )
+            .await;
+            assert_eq!(result.is_ok(), fresh, "{message}");
+            assert_eq!(
+                std::fs::read_to_string(&calls).unwrap().lines().count(),
+                if fresh { 2 } else { 1 }
+            );
+            assert_eq!(
+                session.as_deref(),
+                Some(if fresh { "new_session" } else { "old_session" })
+            );
+            // A stalled resume must be cancelled by the remaining fractional
+            // budget, even though OpenCode's normal timeout is sixty seconds.
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho call >> '{}'\nexec sleep 5\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            let before = std::fs::read_to_string(&calls).unwrap().lines().count();
+            let result = with_deadline(
+                TargetDeadline::after(Duration::from_millis(50)),
+                run_with_session(opts, "prompt", &mut session),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read_to_string(&calls).unwrap().lines().count(),
+                before + 1
+            );
+        }
+    }
+
     use crate::dynamic_analysis_helper::{
         find_intraprocedural_branch_bottlenecks, DynamicInfoForAnalysis,
     };
+
+    #[test]
+    fn cjson_jumps_123_124_do_not_describe_the_observed_nonnull_path_as_missing() {
+        use crate::dynamic_analysis_helper::{
+            find_intraprocedural_branch_bottlenecks, DynamicInfoForAnalysis, DynamicJumpInfo,
+            InstrumentedFunction, InstrumentedJump,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cJSON.c");
+        std::fs::write(&source, "if (!item)\nif (!newitem)\n").unwrap();
+        let mut s = StaticInfoFromInstrumentation::default();
+        s.source_scope.source_roots.push(dir.path().into());
+        s.funcs = vec![
+            InstrumentedFunction::default(),
+            InstrumentedFunction {
+                name: "cJSON_Duplicate".into(),
+                signature: "cJSON* cJSON_Duplicate(const cJSON*, int)".into(),
+                func_index: 1,
+                file_path: source.to_string_lossy().into_owned(),
+                start_line: 1,
+                end_line: 2,
+                ..Default::default()
+            },
+        ];
+        s.apis = vec![1];
+        s.jumps.resize(125, InstrumentedJump::default());
+        let mut d = DynamicInfoForAnalysis::default();
+        for (id, line) in [(123, 1), (124, 2)] {
+            s.jumps[id] = InstrumentedJump {
+                jump_id: id,
+                func_index: 1,
+                line,
+                jump_type: "br".into(),
+                ..Default::default()
+            };
+            d.traces_for_function.entry(1).or_default().insert(
+                &vec![DynamicJumpInfo {
+                    jump_id: id,
+                    jump_true_count: 1,
+                    ..Default::default()
+                }],
+                1,
+                1,
+            );
+        }
+        s.refresh_observed_directions(&d);
+        let mut targets = find_intraprocedural_branch_bottlenecks(&s, &d);
+        assert_eq!(targets.len(), 2);
+        while let Some(target) = targets.pop_min() {
+            let context = build_nearest_path_context(&target, &s, None, None);
+            let condition = &context.uncovered_branch_conditions[0];
+            assert_eq!(condition.raw_direction, 0);
+            assert_eq!(condition.source_direction, None);
+            assert_eq!(condition.observed_directions, [1]);
+            let prompt = format_branch_conditions(&context);
+            assert!(prompt.contains("unobserved LLVM IR branch direction 0"));
+            assert!(prompt.contains("observed LLVM IR directions [1]"));
+            assert!(prompt.contains("source predicate polarity uncalibrated"));
+            assert!(!prompt.contains("must take `false`"));
+            assert!(!prompt.contains("calibrated source condition: false"));
+        }
+    }
 
     #[test]
     fn bundled_context_has_exact_condition_and_numbered_ten_line_window() {
@@ -482,6 +767,9 @@ mod tests {
             serde_json::from_value(fixture["static_info"].clone()).unwrap();
         let d: DynamicInfoForAnalysis =
             serde_json::from_value(fixture["dynamic_info"].clone()).unwrap();
+        s.source_scope
+            .source_roots
+            .push(path.parent().unwrap().into());
         s.funcs[1].file_path = path.to_string_lossy().into_owned();
         s.funcs[1].end_line = 80;
         s.jumps[1].line = 35;
@@ -507,7 +795,8 @@ mod tests {
             .starts_with("   45 |"));
         assert_eq!(ctx.target_function_preview.lines().count(), 35);
         let bundled = bundled_branch_context(&ctx);
-        assert!(bundled.contains("must take `false`"));
+        assert!(bundled.contains("unobserved LLVM IR branch direction 0 (false)"));
+        assert!(bundled.contains("observed LLVM IR directions [1]"));
         assert!(bundled.contains("   25 | // source line 25"));
         assert!(bundled.contains("Target kind: intraprocedural_branch"));
         assert!(bundled.contains("first ~35 lines"));
@@ -603,7 +892,7 @@ echo '{"type":"text","sessionID":"ses_generated","part":{"text":"{\"driver\":\"i
             r#"#!/bin/bash
 set -eu
 printf '%s\n' "$@" >> args
-case " $* " in *" --session ses_expired "*) exit 3 ;; esac
+case " $* " in *" --session ses_expired "*) echo "Session not found: ses_expired" >&2; exit 3 ;; esac
 echo '{"type":"text","sessionID":"ses_fresh","part":{"text":"{\"thought\":\"ok\"}"}}'
 "#,
         );
@@ -623,7 +912,10 @@ echo '{"type":"text","sessionID":"ses_fresh","part":{"text":"{\"thought\":\"ok\"
     #[tokio::test]
     async fn failed_fresh_retry_does_not_retain_expired_session() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = mock_options(dir.path(), "#!/bin/bash\nexit 3\n");
+        let opts = mock_options(
+            dir.path(),
+            "#!/bin/bash\necho 'Session not found' >&2\nexit 3\n",
+        );
         let mut session = Some("ses_expired".into());
         assert!(run_with_session(opts, "RefineDriver", &mut session)
             .await

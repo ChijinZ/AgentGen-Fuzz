@@ -13,6 +13,10 @@ impl<T: Ord> MinBinaryHeap<T> {
         self.0.push(Reverse(item));
     }
 
+    pub fn peek_min(&self) -> Option<&T> {
+        self.0.peek().map(|item| &item.0)
+    }
+
     pub fn pop_min(&mut self) -> Option<T> {
         self.0.pop().map(|Reverse(x)| x)
     }

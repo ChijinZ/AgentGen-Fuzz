@@ -191,6 +191,15 @@ impl Checkpoint {
             }
             files::restore_copy(&source, &dest)?;
         }
+        for (name, artifact) in &self.artifacts {
+            if name
+                .strip_prefix("bottleneck_functions_round_")
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+            {
+                files::restore_copy(&misc.join(&artifact.path), &misc.join(name))?;
+            }
+        }
         Ok(())
     }
 
@@ -290,6 +299,18 @@ impl Checkpoint {
             let bytes = fs::read(misc.join(name))
                 .wrap_err_with(|| format!("read checkpoint input {name}"))?;
             payloads.push((name.into(), PathBuf::from(name), bytes));
+        }
+        // Optional additive artifacts keep old checkpoint manifests readable.
+        for entry in fs::read_dir(misc)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name
+                .strip_prefix("bottleneck_functions_round_")
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+            {
+                payloads.push((name.clone(), PathBuf::from(name), fs::read(entry.path())?));
+            }
         }
         let progress: Progress = serde_json::from_slice(
             &payloads

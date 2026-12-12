@@ -7,6 +7,56 @@ use std::{
 };
 use tokio::task::{Id, JoinSet};
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FailureCounts {
+    pub timeout: u64,
+    pub json_error: u64,
+    pub compile_error: u64,
+    pub target_miss: u64,
+}
+
+impl FailureCounts {
+    pub fn add(&mut self, other: &Self) {
+        self.timeout += other.timeout;
+        self.json_error += other.json_error;
+        self.compile_error += other.compile_error;
+        self.target_miss += other.target_miss;
+    }
+}
+
+pub enum FailureKind {
+    Timeout,
+    JsonError,
+    CompileError,
+    TargetMiss,
+}
+
+tokio::task_local! {
+    static FAILURES: std::sync::Arc<std::sync::Mutex<FailureCounts>>;
+}
+
+pub fn record_failure(kind: FailureKind) {
+    let _ = FAILURES.try_with(|counts| {
+        let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
+        match kind {
+            FailureKind::Timeout => counts.timeout += 1,
+            FailureKind::JsonError => counts.json_error += 1,
+            FailureKind::CompileError => counts.compile_error += 1,
+            FailureKind::TargetMiss => counts.target_miss += 1,
+        }
+    });
+}
+
+pub fn record_request_failure(error: &str) {
+    let error = error.to_ascii_lowercase();
+    if error.contains("timed out") || error.contains("timeout") {
+        record_failure(FailureKind::Timeout);
+    } else if error.contains("json") || error.contains("serde") {
+        record_failure(FailureKind::JsonError);
+    }
+}
+
 /// Every submitted task has exactly one terminal outcome.
 #[derive(Debug)]
 pub enum TaskTerminal<T> {
@@ -26,6 +76,8 @@ pub struct TaskRecord {
     pub task_id: String,
     pub state: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub failure_counts: FailureCounts,
 }
 
 pub const TASKS: &str = "refiner_tasks.json";
@@ -40,6 +92,7 @@ pub struct TaskBatch<T: Send + 'static> {
     submitted: usize,
     ids: HashMap<Id, usize>,
     tasks: JoinSet<Result<Option<T>>>,
+    failures: HashMap<Id, std::sync::Arc<std::sync::Mutex<FailureCounts>>>,
 }
 
 pub fn read_records(path: &Path) -> Result<Vec<TaskRecord>> {
@@ -105,6 +158,7 @@ impl<T: Send + 'static> TaskBatch<T> {
             stage: stage.into(),
             ids: HashMap::new(),
             tasks: JoinSet::new(),
+            failures: HashMap::new(),
         })
     }
 
@@ -126,9 +180,12 @@ impl<T: Send + 'static> TaskBatch<T> {
             task_id,
             state: "Pending".into(),
             error: None,
+            failure_counts: FailureCounts::default(),
         });
         self.flush()?;
-        let handle = self.tasks.spawn(task);
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(FailureCounts::default()));
+        let handle = self.tasks.spawn(FAILURES.scope(counts.clone(), task));
+        self.failures.insert(handle.id(), counts);
         self.ids.insert(handle.id(), index);
         Ok(handle)
     }
@@ -163,6 +220,9 @@ impl<T: Send + 'static> TaskBatch<T> {
                 .remove(&id)
                 .ok_or_else(|| eyre::eyre!("unregistered task {id}"))?;
             let record = &mut self.records[index];
+            if let Some(counts) = self.failures.remove(&id) {
+                record.failure_counts = counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            }
             record.state = state.into();
             record.error = error;
             if let Some(err) = &record.error {

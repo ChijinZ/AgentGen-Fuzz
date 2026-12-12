@@ -94,6 +94,9 @@ fn make_sample_static_and_bottlenecks(
             func_index: 2,
         },
     ];
+    if let Some(parent) = std::path::Path::new(src_file).parent() {
+        static_info.source_scope.source_roots.push(parent.into());
+    }
     static_info.jumps = vec![
         InstrumentedJump {
             col: 5,
@@ -101,6 +104,7 @@ fn make_sample_static_and_bottlenecks(
             jump_id: 0,
             line: 2,
             jump_type: "if".to_string(),
+            ..Default::default()
         },
         InstrumentedJump {
             col: 5,
@@ -108,6 +112,7 @@ fn make_sample_static_and_bottlenecks(
             jump_id: 1,
             line: 3,
             jump_type: "if".to_string(),
+            ..Default::default()
         },
     ];
     let mut call_edges: HashMap<usize, HashMap<usize, HashSet<Vec<ConditionalJump>>>> =
@@ -125,6 +130,7 @@ fn make_sample_static_and_bottlenecks(
         .insert(1, JumpSetMappingToDriver::default());
 
     let b1 = BottleneckFunction {
+        branch_value: Default::default(),
         function: static_info.funcs[2].clone(),
         most_relevant_driver_id: 7,
         most_relevant_api_id: 0,
@@ -471,6 +477,7 @@ fn intraprocedural_candidates_select_exact_jump_and_keep_legacy_views_loadable()
     {
         func["file_path"] = json!(source);
     }
+    fixture["static_info"]["source_scope"]["source_roots"] = json!([root.path()]);
     let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
         "project_name": "fixture", "misc_dir": root.path(), "shm_tmp_dir": root.path(),
         "static_info": fixture["static_info"], "dynamic_info": fixture["dynamic_info"],
@@ -532,6 +539,14 @@ fn intraprocedural_candidates_select_exact_jump_and_keep_legacy_views_loadable()
     {
         branch.as_object_mut().unwrap().remove("file_path");
         branch.as_object_mut().unwrap().remove("source_context");
+        for key in [
+            "raw_direction",
+            "source_direction",
+            "direction_confidence",
+            "observed_directions",
+        ] {
+            branch.as_object_mut().unwrap().remove(key);
+        }
     }
     let restored: BottleneckCandidateView = serde_json::from_value(legacy).unwrap();
     assert_eq!(restored.func_index, views[0].func_index);
@@ -697,5 +712,21 @@ printf '#!/bin/sh\necho executed > "$VERIFY_EXECUTED"\nexit 87\n' > "$binary_out
             assert_eq!(report.error_kind, None);
             assert_eq!(report.useful, None);
         }
+    }
+}
+
+#[test]
+fn legacy_branch_views_recover_raw_boolean_and_switch_directions() {
+    use prompt_fuzz::agentgen::analysis::BranchConditionView;
+    for (direction, raw) in [("true", 1), ("false", 0), ("case 42", 42), ("default", -1)] {
+        let view: BranchConditionView = serde_json::from_value(json!({
+            "jump_id": 123, "line": 2714, "col": 9, "required_direction": direction,
+            "source_line": "if (!item)"
+        }))
+        .unwrap();
+        assert_eq!(view.raw_direction, raw);
+        assert_eq!(view.source_direction, None);
+        assert_eq!(view.direction_confidence, "ir_raw");
+        assert!(view.observed_directions.is_empty());
     }
 }

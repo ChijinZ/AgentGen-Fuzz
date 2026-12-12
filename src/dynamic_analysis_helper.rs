@@ -1,3 +1,6 @@
+mod branch_value;
+use branch_value::classify_branch_value;
+pub use branch_value::BranchValue;
 use std::path::Path;
 use std::{
     cmp::Ordering,
@@ -29,7 +32,7 @@ use crate::{
     request::{self, openai::strip_code_wrapper},
 };
 // use memmap::{Mmap, MmapOptions};
-use rand::{random, seq::IteratorRandom};
+use rand::random;
 use rayon::prelude::*;
 
 // they are the constants from instrumentations, should be
@@ -63,7 +66,10 @@ pub fn get_normal_fuzz_timeout_secs() -> u64 {
 }
 
 pub fn get_new_driver_fuzz_timeout_secs() -> u64 {
-    env_u64_or("AGENTGEN_NEW_DRIVER_FUZZ_TIMEOUT_SECS", NEW_DRIVER_FUZZ_TIME_OUT)
+    env_u64_or(
+        "AGENTGEN_NEW_DRIVER_FUZZ_TIMEOUT_SECS",
+        NEW_DRIVER_FUZZ_TIME_OUT,
+    )
 }
 
 pub fn get_max_refine_iteration() -> u64 {
@@ -75,15 +81,21 @@ pub fn get_refine_rounds() -> usize {
 }
 
 pub fn get_max_intra_per_func() -> usize {
-    env_u64_or("AGENTGEN_MAX_INTRA_PER_FUNC", 2).clamp(1, usize::MAX as u64) as usize
+    env_u64_or("AGENTGEN_MAX_INTRA_PER_FUNC", 1).clamp(1, usize::MAX as u64) as usize
 }
 
 pub fn get_useful_bottleneck_threshold() -> u64 {
-    env_u64_or("AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD", USEFUL_BOTTLENECK_THRESHOLD)
+    env_u64_or(
+        "AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD",
+        USEFUL_BOTTLENECK_THRESHOLD,
+    )
 }
 
 pub fn get_branch_distance_threshold() -> u64 {
-    env_u64_or("AGENTGEN_BRANCH_DISTANCE_THRESHOLD", BRANCH_DISTANCE_THRESHOLD)
+    env_u64_or(
+        "AGENTGEN_BRANCH_DISTANCE_THRESHOLD",
+        BRANCH_DISTANCE_THRESHOLD,
+    )
 }
 
 fn branch_distance_thresholds(initial: u64, fallback_limit: u64) -> Vec<u64> {
@@ -139,7 +151,10 @@ impl fmt::Display for RefineError {
 
 impl std::error::Error for RefineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self { RefineError::Io(err) => Some(err), _ => None }
+        match self {
+            RefineError::Io(err) => Some(err),
+            _ => None,
+        }
     }
 }
 
@@ -150,13 +165,40 @@ impl From<io::Error> for RefineError {
 }
 
 mod heap;
+mod source_scope;
+mod target_feedback;
 pub use heap::MinBinaryHeap;
+pub use source_scope::TargetSourceScope;
+pub use target_feedback::{measure_target, TargetFeedback};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckAndDriver {
     pub bottleneck_function: BottleneckFunction,
     pub driver_id: usize,
     pub thought: String,
+    #[serde(default)]
+    pub target_feedback: TargetFeedback,
+}
+
+impl BottleneckAndDriver {
+    pub fn summary(
+        &self,
+        static_info: &StaticInfoFromInstrumentation,
+        dynamic: &DynamicInfoForAnalysis,
+    ) -> serde_json::Value {
+        let target = &self.bottleneck_function;
+        let hit = target.is_covered_by_driver(dynamic, self.driver_id);
+        serde_json::json!({
+            "target": crate::agentgen::analysis::bottleneck_to_view(target, static_info),
+            "driver_id": self.driver_id,
+            "covered": hit,
+            "target_hit_by_driver": hit,
+            "target_hit_globally": target.is_covered(dynamic),
+            "target_hit_by_other_driver": target.hit_by_other_driver(dynamic, self.driver_id),
+            "new_branch_count": self.target_feedback.new_branch_count,
+            "target_feedback": self.target_feedback,
+        })
+    }
 }
 
 pub fn extract_useful_error_message(s: &str) -> Option<String> {
@@ -204,8 +246,35 @@ pub async fn generate_driver_for_bottleneck_with_session(
     last_thought: &Option<String>,
     session_id: &mut Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
+    generate_driver_for_bottleneck_with_feedback(
+        bottleneck_function,
+        static_info,
+        driver_path_cc,
+        driver_path_c,
+        prompt_record_file,
+        last_error_msg,
+        last_error_program,
+        last_thought,
+        session_id,
+        None,
+    )
+    .await
+}
+
+pub async fn generate_driver_for_bottleneck_with_feedback(
+    bottleneck_function: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
+    prompt_record_file: &mut std::fs::File,
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+    last_thought: &Option<String>,
+    session_id: &mut Option<String>,
+    target_feedback: Option<&TargetFeedback>,
+) -> Result<DriverFromLLM, RefineError> {
     if config::is_provider_opencode() {
-        return crate::agentgen::refiner_bridge::generate_driver_for_bottleneck_with_opencode_session(
+        return crate::agentgen::refiner_bridge::generate_driver_for_bottleneck_with_opencode_feedback(
             bottleneck_function,
             static_info,
             driver_path_cc,
@@ -215,6 +284,7 @@ pub async fn generate_driver_for_bottleneck_with_session(
             last_error_program,
             last_thought,
             session_id,
+            target_feedback,
         )
         .await;
     }
@@ -270,7 +340,7 @@ pub async fn generate_driver_for_bottleneck_with_session(
         } else {
             "false".to_string()
         };
-        let comment = format!("// this branch need to be {}", true_or_false);
+        let comment = format!("// jump_id={} unobserved LLVM IR branch direction: {} (raw={}); observed IR directions: {:?}. Source predicate polarity is uncalibrated; do not equate this with the C expression value.", jump.jump_id, true_or_false, jump.jump_direction, jump_info.observed_directions);
         let body = format!("{}{}", body, comment);
         uncovered_branch_condition_bodies.push(body);
     }
@@ -320,6 +390,14 @@ pub async fn generate_driver_for_bottleneck_with_session(
         // )
         .replace("{source_code}", &source_code_str); // Add the source code to the template
 
+    if last_error_msg.is_none() {
+        if let Some(thought) = &bottleneck_function.thought_of_cover_it {
+            user_prompt_str.push_str(&format!(
+                "\nPickBranch source analysis and reachability plan:\n{thought}\n"
+            ));
+        }
+    }
+
     if last_error_msg.is_some() {
         info!("last_error_msg: {:?}", last_error_msg);
         let full_err_msg: &String = last_error_msg.as_ref().unwrap();
@@ -341,8 +419,22 @@ pub async fn generate_driver_for_bottleneck_with_session(
                     &bottleneck_func_signature
                 )
                 .replace("{error_message}", &concise_err_msg)
-                .replace("{error_program}", last_error_program.as_ref().unwrap())
+                .replace(
+                    "{error_program}",
+                    last_error_program
+                        .as_deref()
+                        .unwrap_or("(candidate unavailable)")
+                )
         );
+    }
+
+    // Legacy providers start a fresh request on each retry; retain the target
+    // predicates alongside feedback instead of relying on conversation history.
+    if last_error_msg.is_some() {
+        user_prompt_str.push_str(&format!(
+            "\nTarget branch requirements remain:\n{}\n",
+            uncovered_branch_condition_bodies_str
+        ));
     }
 
     if last_thought.is_some() {
@@ -353,6 +445,9 @@ pub async fn generate_driver_for_bottleneck_with_session(
         );
     }
 
+    if let Some(feedback) = target_feedback {
+        user_prompt_str.push_str(&feedback.prompt_text());
+    }
     let system_msg: ChatCompletionRequestMessage =
         ChatCompletionRequestMessage::System(system_prompt_str.into());
     let user_msg: ChatCompletionRequestMessage =
@@ -379,7 +474,10 @@ pub async fn generate_driver_for_bottleneck_with_session(
     let llm_result = request::get_chat_response(req)
         .await
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response: String = llm_result.choices.first().ok_or_else(|| RefineError::OpenAI("empty generation response".into()))?
+    let response: String = llm_result
+        .choices
+        .first()
+        .ok_or_else(|| RefineError::OpenAI("empty generation response".into()))?
         .message
         .content
         .clone()
@@ -638,10 +736,12 @@ pub fn validate_no_bad_string_escapes(code: &str) -> Result<(), RefineError> {
     Ok(())
 }
 
-fn is_skip_func(func_index: usize, static_info: &StaticInfoFromInstrumentation) -> bool {
-    return static_info.funcs[static_info.funcs[func_index].func_index]
-        .file_path
-        .ends_with("FDSan.h");
+pub fn is_skip_func(func_index: usize, static_info: &StaticInfoFromInstrumentation) -> bool {
+    static_info.funcs.get(func_index).map_or(true, |f| {
+        f.func_index == 0
+            || f.name.starts_with("LLVMFuzzerTestOneInput")
+            || !static_info.source_scope.contains(&f.file_path)
+    })
 }
 
 // return a bool indicating if the function is easy to cover via LLM,
@@ -723,7 +823,7 @@ fn is_easy_to_cover_via_llm(
         } else {
             "false".to_string()
         };
-        let comment = format!("// this branch need to be {}", true_or_false);
+        let comment = format!("// jump_id={} unobserved LLVM IR branch direction: {} (raw={}); observed IR directions: {:?}. Source predicate polarity is uncalibrated; do not equate this with the C expression value.", jump.jump_id, true_or_false, jump.jump_direction, jump_info.observed_directions);
         let body = format!("{}{}", body, comment);
         uncovered_branch_condition_bodies.push(body);
     }
@@ -784,8 +884,12 @@ fn is_easy_to_cover_via_llm(
     let llm_result = rt
         .block_on(request::get_chat_response(req))
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response = llm_result.choices.first().and_then(|choice|choice.message.content.clone())
-        .filter(|text|!text.trim().is_empty()).ok_or_else(||RefineError::OpenAI("missing response content".into()))?;
+    let response = llm_result
+        .choices
+        .first()
+        .and_then(|choice| choice.message.content.clone())
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| RefineError::OpenAI("missing response content".into()))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -809,10 +913,27 @@ fn is_easy_to_cover_via_llm(
     Ok((easy_or_not.is_easy, easy_or_not.thought))
 }
 
+fn function_has_owner(
+    dynamic: &DynamicInfoForAnalysis,
+    func: usize,
+    owner: (usize, usize),
+) -> bool {
+    dynamic
+        .traces_for_function
+        .get(&func)
+        .is_some_and(|traces| {
+            traces
+                .inner_map
+                .values()
+                .any(|owners| owners.contains(&owner))
+        })
+}
+
 fn get_distance_from_main_entry(
     target_func_index: usize,
     static_info: &StaticInfoFromInstrumentation,
     dynamic_info: &DynamicInfoForAnalysis,
+    owner: Option<(usize, usize)>,
 ) -> (u64, Option<Vec<String>>, Option<Vec<(String, Vec<String>)>>) {
     // Added return type for source code
     // Ensure the function is covered in the dynamic info
@@ -836,6 +957,12 @@ fn get_distance_from_main_entry(
             .filter(|id| dynamic_info.is_function_covered(*id))
             .map(|id| (id, 1)),
     );
+    if let Some((_, api)) = owner {
+        roots = vec![(api, 1)];
+        roots.retain(|(id, _)| function_has_owner(dynamic_info, *id, owner.unwrap()));
+    }
+    roots.sort_unstable();
+    roots.dedup();
     let mut best_distance: u64 = u64::MAX;
     let mut best_path: Option<Vec<String>> = None;
     let mut best_source_code: Option<Vec<(String, Vec<String>)>> = None; // Added for source code
@@ -917,9 +1044,15 @@ fn get_distance_from_main_entry(
             }
             visited.insert(current_func_index);
 
-            let callees = static_info.get_callees_ids(current_func_index);
+            let mut callees: Vec<_> = static_info
+                .get_callees_ids(current_func_index)
+                .into_iter()
+                .collect();
+            callees.sort_unstable();
             for callee in callees {
-                if !dynamic_info.is_function_covered(callee) {
+                if !dynamic_info.is_function_covered(callee)
+                    || owner.is_some_and(|o| !function_has_owner(dynamic_info, callee, o))
+                {
                     continue;
                 }
                 if !distance_map.contains_key(&callee) {
@@ -939,6 +1072,7 @@ fn get_distance_from_main_entry(
                 .inner_map
                 .values()
                 .flatten()
+                .filter(|o| owner.is_none_or(|wanted| **o == wanted))
                 .map(|(_, api)| *api)
                 .filter(|api| {
                     static_info.apis.contains(api) && dynamic_info.is_function_covered(*api)
@@ -966,6 +1100,20 @@ fn get_distance_from_main_entry(
         "No explicit path found from entry function to target function {}. Returning a large distance.",
         target_func_index
     );
+    }
+    if owner.is_some() && best_distance == u64::MAX {
+        let (distance, path, sources) =
+            get_distance_from_main_entry(target_func_index, static_info, dynamic_info, None);
+        return (
+            distance,
+            path.map(|mut path| {
+                if let Some(first) = path.first_mut() {
+                    first.push_str(" [global shortest path estimate; owner path unavailable]");
+                }
+                path
+            }),
+            sources,
+        );
     }
     return (best_distance, best_path, best_source_code);
 }
@@ -1000,7 +1148,7 @@ fn get_potential_lines_to_newly_cover(
 
     for func_index in visited.iter() {
         let function: &InstrumentedFunction = static_info.funcs.get(*func_index).unwrap();
-        if dynamic_info.is_function_covered(*func_index) {
+        if dynamic_info.is_function_covered(*func_index) || is_skip_func(*func_index, static_info) {
             continue;
         }
         let lines = if function.start_line > 0 && function.end_line >= function.start_line {
@@ -1127,10 +1275,9 @@ fn collect_branch_bottlenecks(
                     &dynamic_info,
                 );
 
-                // randomly select one driver from the feasible driver and api set
-                let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
+                // All owners here have the same minimum remaining jump count.
                 let Some(&(relevant_driver_id, relevant_api_id)) =
-                    most_feasible_driver_and_api_set.iter().choose(&mut rng)
+                    most_feasible_driver_and_api_set.iter().min()
                 else {
                     trace!(
                         "feasible set empty for caller {} -> callee {}",
@@ -1142,9 +1289,15 @@ fn collect_branch_bottlenecks(
 
                 // find the distance from the main entry (LLVMFuzzerTestOneInput) to the caller
                 let (distance_from_main_entry, path_from_entry, source_code) =
-                    get_distance_from_main_entry(*caller, &static_info, &dynamic_info);
+                    get_distance_from_main_entry(
+                        *caller,
+                        &static_info,
+                        &dynamic_info,
+                        Some((relevant_driver_id, relevant_api_id)),
+                    );
 
                 let bottleneck: BottleneckFunction = BottleneckFunction {
+                    branch_value: BranchValue::Functional,
                     function: bottleneck_func,
                     most_relevant_caller_id: caller.clone(),
                     most_relevant_driver_id: relevant_driver_id,
@@ -1209,20 +1362,7 @@ pub fn find_intraprocedural_branch_bottlenecks(
         }
     }
     for function in &static_info.funcs {
-        let path = function.file_path.as_str();
-        if function.func_index == 0
-            || is_skip_func(function.func_index, static_info)
-            || function.name.starts_with("LLVMFuzzerTestOneInput")
-            || [
-                "/usr/include/",
-                "/usr/local/include/",
-                "/usr/lib/",
-                "/lib/clang/",
-            ]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
-            || path.contains("/lib/clang/")
-        {
+        if is_skip_func(function.func_index, static_info) {
             continue;
         }
         let Some(traces) = dynamic_info.traces_for_function.get(&function.func_index) else {
@@ -1247,6 +1387,17 @@ pub fn find_intraprocedural_branch_bottlenecks(
                 entry.2 = entry.2.min(owner);
             }
         }
+        let never_observed = jumps
+            .iter()
+            .filter(|jump| !observed.contains_key(&jump.jump_id))
+            .count();
+        let one_sided = observed.values().filter(|(yes, no, _)| yes != no).count();
+        trace!(
+            "branch frontier func={} never_observed={} one_sided={}",
+            function.func_index,
+            never_observed,
+            one_sided
+        );
         let frontier: Vec<_> = jumps
             .iter()
             .filter_map(|jump| {
@@ -1271,10 +1422,21 @@ pub fn find_intraprocedural_branch_bottlenecks(
             .max(missing)
             .min(size)
             .max(1);
-        let (distance, chain, source) =
-            get_distance_from_main_entry(function.func_index, static_info, dynamic_info);
+        let source_text = std::fs::read_to_string(&function.file_path).unwrap_or_default();
         for (jump, required_direction, (driver_id, api_id)) in frontier {
+            let (distance, chain, source) = get_distance_from_main_entry(
+                function.func_index,
+                static_info,
+                dynamic_info,
+                Some((driver_id, api_id)),
+            );
             result.push(BottleneckFunction {
+                branch_value: classify_branch_value(
+                    jump,
+                    required_direction,
+                    function,
+                    &source_text,
+                ),
                 function: function.clone(),
                 most_relevant_driver_id: driver_id,
                 most_relevant_api_id: api_id,
@@ -1322,6 +1484,26 @@ pub fn find_bottleneck_functions_excluding(
     useful_bottleneck_theshold: u64,
     prompt_record_file: &mut std::fs::File,
     attempted: &HashSet<BottleneckTargetKey>,
+) -> MinBinaryHeap<BottleneckFunction> {
+    find_bottleneck_functions_excluding_with_cap(
+        inspector,
+        instrumentor,
+        branch_distance_threshold,
+        useful_bottleneck_theshold,
+        prompt_record_file,
+        attempted,
+        get_max_intra_per_func(),
+    )
+}
+
+pub(crate) fn find_bottleneck_functions_excluding_with_cap(
+    inspector: &OSSFuzzIntrospector,
+    instrumentor: &MyInstrumentationMonitor,
+    branch_distance_threshold: u64,
+    useful_bottleneck_theshold: u64,
+    prompt_record_file: &mut std::fs::File,
+    attempted: &HashSet<BottleneckTargetKey>,
+    max_intra: usize,
 ) -> MinBinaryHeap<BottleneckFunction> {
     let oss_uncovered_functions: Vec<FuzzIntrospectorFunction> =
         inspector.get_uncovered_function_info();
@@ -1440,7 +1622,7 @@ pub fn find_bottleneck_functions_excluding(
         &dynamic_info,
         attempted,
         useful_bottleneck_theshold as usize,
-        get_max_intra_per_func(),
+        max_intra,
         |bottleneck| match is_easy_to_cover_via_llm(
             bottleneck,
             &static_info,
@@ -1476,10 +1658,29 @@ pub fn select_bottleneck_candidates(
 ) -> MinBinaryHeap<BottleneckFunction> {
     let mut result = MinBinaryHeap::new();
     let mut intra_frontier = Some(intra_frontier);
+    let mut reserved_intra = MinBinaryHeap::new();
+    if limit >= 2 {
+        reserved_intra = intra_frontier.take().unwrap()();
+    }
+    // Reserve one feasible slot per kind at K >= 2, then compete by rank.
+    let mut has_inter = false;
+    let mut has_intra = false;
     let mut seen = HashSet::new();
     let mut counts = HashMap::new();
     while result.len() < limit {
-        let Some(mut target) = candidates.pop_min() else {
+        let next = if limit >= 2 && !has_inter && !candidates.is_empty() {
+            candidates.pop_min()
+        } else if limit >= 2 && !has_intra && !reserved_intra.is_empty() {
+            reserved_intra.pop_min()
+        } else if reserved_intra
+            .peek_min()
+            .is_some_and(|intra| candidates.peek_min().is_none_or(|inter| intra < inter))
+        {
+            reserved_intra.pop_min()
+        } else {
+            candidates.pop_min()
+        };
+        let Some(mut target) = next else {
             let Some(frontier) = intra_frontier.take() else {
                 break;
             };
@@ -1488,7 +1689,7 @@ pub fn select_bottleneck_candidates(
         };
         let key = target.target_key();
         if attempted.contains(&key)
-            || !seen.insert(key)
+            || seen.contains(&key)
             || target.is_covered(dynamic)
             || !target.within_intra_cap(&counts, max_intra)
         {
@@ -1497,10 +1698,13 @@ pub fn select_bottleneck_candidates(
         let Some(thought) = assess(&target) else {
             continue;
         };
+        seen.insert(key);
         target.thought_of_cover_it = Some(thought);
         if target.is_intraprocedural() {
+            has_intra = true;
             *counts.entry(target.function.func_index).or_insert(0) += 1;
         }
+        has_inter |= !target.is_intraprocedural();
         result.push(target);
     }
     result
@@ -1599,7 +1803,8 @@ where
 impl MyInstrumentationMonitor {
     // save self to a file
     pub fn save_to_file(&self, file_path: &PathBuf) {
-        self.try_save_to_file(file_path).expect("save instrumentation monitor");
+        self.try_save_to_file(file_path)
+            .expect("save instrumentation monitor");
     }
 
     pub fn try_save_to_file(&self, file_path: &Path) -> eyre::Result<()> {
@@ -1612,7 +1817,25 @@ impl MyInstrumentationMonitor {
 
     pub fn try_load_from_file(file_path: &Path) -> eyre::Result<Self> {
         // Loading a snapshot never takes ownership of its serialized shm path.
-        Ok(serde_json::from_slice(&std::fs::read(file_path)?)?)
+        let monitor: Self = serde_json::from_slice(&std::fs::read(file_path)?)?;
+        monitor.initialize_source_scope();
+        monitor
+            .static_info
+            .lock()
+            .unwrap()
+            .refresh_observed_directions(&monitor.dynamic_info.lock().unwrap());
+        Ok(monitor)
+    }
+
+    pub fn initialize_source_scope(&self) {
+        let build = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/build");
+        let mut info = self.static_info.lock().unwrap();
+        // Resolve build aliases from the target configuration (e.g. cJSON -> cjson).
+        let project = Deopt::new(self.project_name.clone())
+            .ok()
+            .and_then(|d| d.get_library_build_dir().ok())
+            .unwrap_or_else(|| build.join(&self.project_name));
+        info.source_scope = TargetSourceScope::from_build_dir(&project);
     }
 
     pub fn isolate_shm(&mut self) -> eyre::Result<()> {
@@ -1620,8 +1843,18 @@ impl MyInstrumentationMonitor {
     }
 
     pub fn isolate_shm_in(&mut self, root: &Path) -> eyre::Result<()> {
-        let project: String = self.project_name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        let dir = tempfile::Builder::new().prefix(&format!("my_instrumentation_{}_{}_", project, std::process::id())).tempdir_in(root)?;
+        let project: String = self
+            .project_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!(
+                "my_instrumentation_{}_{}_",
+                project,
+                std::process::id()
+            ))
+            .tempdir_in(root)?;
         self.shm_tmp_dir = dir.path().to_path_buf();
         // TempDir removes only the directory created by this owner, including on Drop.
         self.owned_shm_dir = Some(dir);
@@ -1629,15 +1862,25 @@ impl MyInstrumentationMonitor {
     }
 
     pub fn new(project_name: String, misc_dir: PathBuf, project_build_dir: PathBuf) -> Self {
-        Self::try_new(project_name, misc_dir, project_build_dir).expect("create instrumentation monitor")
+        Self::try_new(project_name, misc_dir, project_build_dir)
+            .expect("create instrumentation monitor")
     }
 
-    pub fn try_new(project_name: String, misc_dir: PathBuf, project_build_dir: PathBuf) -> eyre::Result<Self> {
-        let static_info = Self::get_static_info(project_build_dir)?;
+    pub fn try_new(
+        project_name: String,
+        misc_dir: PathBuf,
+        project_build_dir: PathBuf,
+    ) -> eyre::Result<Self> {
+        let mut static_info = Self::get_static_info(project_build_dir.clone())?;
+        static_info.source_scope = TargetSourceScope::from_build_dir(&project_build_dir);
         Self::from_static_info(project_name, misc_dir, static_info)
     }
 
-    pub fn from_static_info(project_name: String, misc_dir: PathBuf, static_info: StaticInfoFromInstrumentation) -> eyre::Result<Self> {
+    pub fn from_static_info(
+        project_name: String,
+        misc_dir: PathBuf,
+        static_info: StaticInfoFromInstrumentation,
+    ) -> eyre::Result<Self> {
         let dynamic_info = Mutex::new(DynamicInfoForAnalysis::default());
         let static_info = Mutex::new(static_info);
         let mut monitor = Self {
@@ -1771,44 +2014,83 @@ impl MyInstrumentationMonitor {
     /// In this way, for each driver, we can collect the dynamic information.
     /// Besides, we also collect the coverage for each driver.
     pub fn run_drivers_and_collect_dynamic_info(
-        &mut self, drivers: &[Program], executor: &Executor, deopt: &Deopt, fuzz_time_out: u64,
+        &mut self,
+        drivers: &[Program],
+        executor: &Executor,
+        deopt: &Deopt,
+        fuzz_time_out: u64,
     ) -> eyre::Result<()> {
-        if self.owned_shm_dir.is_none() { self.isolate_shm()?; }
-        let driver_paths: eyre::Result<Vec<PathBuf>> = drivers.par_iter().map(|program| {
-            let path = self.get_driver_file_path_for_monitor(program.id, &program.ext);
-            let content = format!("{}{}", crate::deopt::utils::format_library_header_strings(deopt), program.serialize());
-            crate::refiner::state::atomic_write(&path, content.as_bytes())?;
-            let mut transformer = Transformer::new(&path, deopt)?;
-            transformer.add_fd_sanitizer()?;
-            transformer.preprocess()?;
-            Ok(path)
-        }).collect();
+        if self.owned_shm_dir.is_none() {
+            self.isolate_shm()?;
+        }
+        let driver_paths: eyre::Result<Vec<PathBuf>> = drivers
+            .par_iter()
+            .map(|program| {
+                let path = self.get_driver_file_path_for_monitor(program.id, &program.ext);
+                let content = format!(
+                    "{}{}",
+                    crate::deopt::utils::format_library_header_strings(deopt),
+                    program.serialize()
+                );
+                crate::refiner::state::atomic_write(&path, content.as_bytes())?;
+                let mut transformer = Transformer::new(&path, deopt)?;
+                transformer.add_fd_sanitizer()?;
+                transformer.preprocess()?;
+                Ok(path)
+            })
+            .collect();
         let driver_paths = driver_paths?;
         let tasks: Vec<_> = drivers.iter().zip(driver_paths.iter()).collect();
-        tasks.par_iter().try_for_each(|(driver, path)| -> eyre::Result<()> {
-            let binary = self.get_driver_normal_binary_path(driver.id);
-            let cov_binary = self.get_driver_cov_binary_path(driver.id);
-            let corpus = self.get_normal_run_corpus_dir(driver.id)?;
-            executor.compile(vec![path], &binary, crate::execution::Compile::FUZZER)?;
-            executor.compile(vec![path], &cov_binary, crate::execution::Compile::COVERAGE)?;
-            let shared_corpus = deopt.get_library_shared_corpus_dir()?;
-            executor.execute_fuzzer_long_term_with_fork(&binary, vec![&corpus, &shared_corpus], fuzz_time_out)?;
-            executor.collect_code_coverage(Some(path), &cov_binary, vec![&corpus, &shared_corpus])?;
-            let source = self.get_driver_cov_profdata_path(driver.id);
-            let dest = deopt.get_seed_coverage_file(driver.id)?;
-            // Keep the previous profile intact until the replacement is durable.
-            crate::refiner::state::atomic_write(&dest, &std::fs::read(&source)?)?;
-            std::fs::remove_file(&source)?;
-            Ok(())
-        })?;
+        tasks
+            .par_iter()
+            .try_for_each(|(driver, path)| -> eyre::Result<()> {
+                let binary = self.get_driver_normal_binary_path(driver.id);
+                let cov_binary = self.get_driver_cov_binary_path(driver.id);
+                let corpus = self.get_normal_run_corpus_dir(driver.id)?;
+                executor.compile(vec![path], &binary, crate::execution::Compile::FUZZER)?;
+                executor.compile(vec![path], &cov_binary, crate::execution::Compile::COVERAGE)?;
+                let shared_corpus = deopt.get_library_shared_corpus_dir()?;
+                executor.execute_fuzzer_long_term_with_fork(
+                    &binary,
+                    vec![&corpus, &shared_corpus],
+                    fuzz_time_out,
+                )?;
+                executor.collect_code_coverage(
+                    Some(path),
+                    &cov_binary,
+                    vec![&corpus, &shared_corpus],
+                )?;
+                let source = self.get_driver_cov_profdata_path(driver.id);
+                let dest = deopt.get_seed_coverage_file(driver.id)?;
+                // Keep the previous profile intact until the replacement is durable.
+                crate::refiner::state::atomic_write(&dest, &std::fs::read(&source)?)?;
+                std::fs::remove_file(&source)?;
+                Ok(())
+            })?;
 
         for (driver, path) in tasks {
-            let envs = [("ENABLE_MY_INSTRUMENTATION".to_string(), "true".to_string()), ("ENABLE_DEBUG_INFO".to_string(), "true".to_string())].into_iter().collect();
+            let envs = [
+                ("ENABLE_MY_INSTRUMENTATION".to_string(), "true".to_string()),
+                ("ENABLE_DEBUG_INFO".to_string(), "true".to_string()),
+            ]
+            .into_iter()
+            .collect();
             let binary = self.get_driver_instrumented_binary_path(driver.id);
-            executor.compile_with_envs(vec![path], &binary, crate::execution::Compile::CUSTOM, envs)?;
+            executor.compile_with_envs(
+                vec![path],
+                &binary,
+                crate::execution::Compile::CUSTOM,
+                envs,
+            )?;
             let static_path = self.get_driver_static_info_path(driver.id);
-            let static_info: StaticInfoFromInstrumentation = serde_json::from_slice(&std::fs::read(&static_path)?)?;
-            eyre::ensure!(static_info.jumps.len() < MAX_JUMPS_SIZE && static_info.apis.len() < MAX_API_SIZE && static_info.funcs.len() < MAX_FUNCS_SIZE, "instrumentation exceeds shared memory limits");
+            let static_info: StaticInfoFromInstrumentation =
+                serde_json::from_slice(&std::fs::read(&static_path)?)?;
+            eyre::ensure!(
+                static_info.jumps.len() < MAX_JUMPS_SIZE
+                    && static_info.apis.len() < MAX_API_SIZE
+                    && static_info.funcs.len() < MAX_FUNCS_SIZE,
+                "instrumentation exceeds shared memory limits"
+            );
             let corpus = self.get_normal_run_corpus_dir(driver.id)?;
             let shared_corpus = deopt.get_library_shared_corpus_dir()?;
             let mut inputs = Vec::new();
@@ -1821,9 +2103,19 @@ impl MyInstrumentationMonitor {
             }
             inputs.sort();
             inputs.dedup();
-            let collected: eyre::Result<Vec<Option<DynamicInfoFromInstrumentation>>> = inputs.into_par_iter().filter(|p| p.is_file()).map(|input| {
-                Self::run_an_input_to_collect_dynamic_info(driver.id, executor, &binary, &input, self.get_shm_dir())
-            }).collect();
+            let collected: eyre::Result<Vec<Option<DynamicInfoFromInstrumentation>>> = inputs
+                .into_par_iter()
+                .filter(|p| p.is_file())
+                .map(|input| {
+                    Self::run_an_input_to_collect_dynamic_info(
+                        driver.id,
+                        executor,
+                        &binary,
+                        &input,
+                        self.get_shm_dir(),
+                    )
+                })
+                .collect();
             let collected = collected?;
             let mut global_static = self.static_info.lock().unwrap();
             let mut global_dynamic = self.dynamic_info.lock().unwrap();
@@ -1838,6 +2130,7 @@ impl MyInstrumentationMonitor {
                     driver.id,
                 );
             }
+            global_static.refresh_observed_directions(&global_dynamic);
         }
         Ok(())
     }
@@ -1849,7 +2142,11 @@ impl MyInstrumentationMonitor {
         input_path: &PathBuf,
         tmp_shm_dir_for_dynamic_info: PathBuf,
     ) -> eyre::Result<Option<DynamicInfoFromInstrumentation>> {
-        eyre::ensure!(instrumented_binary_path.exists(), "instrumented binary not found: {}", instrumented_binary_path.display());
+        eyre::ensure!(
+            instrumented_binary_path.exists(),
+            "instrumented binary not found: {}",
+            instrumented_binary_path.display()
+        );
 
         match get_available_space(&tmp_shm_dir_for_dynamic_info) {
             Ok(available_space) => {
@@ -1876,8 +2173,16 @@ impl MyInstrumentationMonitor {
             None,
             false,
         )?;
-        let result = crate::execution::process::wait_with_output_timeout(child, Duration::from_secs(60))?;
-        eyre::ensure!(!result.timed_out && result.output.status.success(), "instrumented input {} failed (status {}, timeout {}): {}", id, result.output.status, result.timed_out, String::from_utf8_lossy(&result.output.stderr));
+        let result =
+            crate::execution::process::wait_with_output_timeout(child, Duration::from_secs(60))?;
+        eyre::ensure!(
+            !result.timed_out && result.output.status.success(),
+            "instrumented input {} failed (status {}, timeout {}): {}",
+            id,
+            result.output.status,
+            result.timed_out,
+            String::from_utf8_lossy(&result.output.stderr)
+        );
         if !dynamic_info_path_buf.exists() {
             debug!(
                 "id: {}, input path: {} exited cleanly without triggering any instrumented API; skipping dynamic info",
@@ -1908,7 +2213,11 @@ impl MyInstrumentationMonitor {
         let custom_fuzzer_dir = project_build_dir.join("out/custom_fuzzer");
         for entry in std::fs::read_dir(&custom_fuzzer_dir)? {
             let path = entry?.path();
-            if path.is_file() && path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".staticinfo.json")) {
+            if path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".staticinfo.json"))
+            {
                 return Ok(serde_json::from_slice(&std::fs::read(&path)?)?);
             }
         }
@@ -1953,7 +2262,9 @@ impl MyInstrumentationMonitor {
         Self::try_read_dynamic_info_from_file(file_path).expect("read dynamic instrumentation data")
     }
 
-    fn try_read_dynamic_info_from_file(file_path: &Path) -> eyre::Result<DynamicInfoFromInstrumentation> {
+    fn try_read_dynamic_info_from_file(
+        file_path: &Path,
+    ) -> eyre::Result<DynamicInfoFromInstrumentation> {
         let file: std::fs::File = std::fs::File::open(file_path)?;
         // let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() }; // this might trigger SIGBUS if the mmap's backing file is not large enough
 
@@ -2213,6 +2524,45 @@ impl DynamicInfoForAnalysis {
         self.traces_for_function.contains_key(&func_id)
     }
 
+    pub fn is_function_covered_by_driver(&self, func_id: usize, driver_id: usize) -> bool {
+        self.traces_for_function
+            .get(&func_id)
+            .is_some_and(|traces| {
+                traces
+                    .inner_map
+                    .values()
+                    .flatten()
+                    .any(|(owner, _)| *owner == driver_id)
+            })
+    }
+
+    pub fn observed_directions(
+        &self,
+        func_id: usize,
+        jump_id: usize,
+        driver: Option<usize>,
+    ) -> Vec<i64> {
+        let mut observed = std::collections::BTreeSet::new();
+        if let Some(traces) = self.traces_for_function.get(&func_id) {
+            for (trace, owners) in &traces.inner_map {
+                if owners.is_empty()
+                    || driver.is_some_and(|d| !owners.iter().any(|(id, _)| *id == d))
+                {
+                    continue;
+                }
+                for hit in trace.iter().filter(|h| h.jump_id == jump_id) {
+                    if hit.jump_false_count > 0 {
+                        observed.insert(0);
+                    }
+                    if hit.jump_true_count > 0 {
+                        observed.insert(1);
+                    }
+                }
+            }
+        }
+        observed.into_iter().collect()
+    }
+
     pub fn update_from_dynamic_info(
         &mut self,
         dynamic_info: DynamicInfoFromInstrumentation,
@@ -2364,7 +2714,12 @@ impl JumpSetMappingToDriver {
         &self,
         static_paths: &[ConditionalJumpPath],
         branch_distance_threshold: u64,
-    ) -> (Vec<DynamicJumpInfo>, ConditionalJumpPath, HashSet<(usize, usize)>, u64) {
+    ) -> (
+        Vec<DynamicJumpInfo>,
+        ConditionalJumpPath,
+        HashSet<(usize, usize)>,
+        u64,
+    ) {
         self.select_feasible_path(static_paths, branch_distance_threshold, true)
     }
 
@@ -2395,7 +2750,12 @@ impl JumpSetMappingToDriver {
         static_paths: &[ConditionalJumpPath],
         branch_distance_threshold: u64,
         branch_only: bool,
-    ) -> (Vec<DynamicJumpInfo>, ConditionalJumpPath, HashSet<(usize, usize)>, u64) {
+    ) -> (
+        Vec<DynamicJumpInfo>,
+        ConditionalJumpPath,
+        HashSet<(usize, usize)>,
+        u64,
+    ) {
         let hit_status: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, i64)>> =
             self.get_hit_status();
 
@@ -2403,7 +2763,13 @@ impl JumpSetMappingToDriver {
         let mut most_feasible_conditional_path: ConditionalJumpPath = Vec::new();
         let mut most_feasible_driver_and_api_set: HashSet<(usize, usize)> = HashSet::new();
         let mut least_uncvoered_jump_count: u64 = u64::MAX;
-        for static_path in static_paths.iter() {
+        let mut ordered_paths: Vec<_> = static_paths.iter().collect();
+        ordered_paths.sort_by_key(|path| {
+            path.iter()
+                .map(|j| (j.jump_id, j.jump_direction, &j.jump_type))
+                .collect::<Vec<_>>()
+        });
+        for static_path in ordered_paths {
             let len_of_static_path: usize = static_path.len();
 
             let mut min_uncovered_jump_hit_count: u64 = u64::MAX;
@@ -2421,7 +2787,14 @@ impl JumpSetMappingToDriver {
                     }
                 }
                 let uncovered_jump_count: u64 = len_of_static_path as u64 - jump_hit_count;
-                if uncovered_jump_count < min_uncovered_jump_hit_count {
+                if uncovered_jump_count < min_uncovered_jump_hit_count
+                    || (uncovered_jump_count == min_uncovered_jump_hit_count
+                        && self
+                            .inner_map
+                            .get(dynamic_path)
+                            .and_then(|o| o.iter().min())
+                            < min_driver_id_set.iter().min())
+                {
                     min_uncovered_jump_hit_count = uncovered_jump_count;
                     min_dynamic_path = dynamic_path.clone();
                     min_driver_id_set = self.inner_map.get(dynamic_path).unwrap().clone();
@@ -2429,7 +2802,11 @@ impl JumpSetMappingToDriver {
             }
             if min_uncovered_jump_hit_count <= branch_distance_threshold
                 && (!branch_only || min_uncovered_jump_hit_count > 0)
-                && min_uncovered_jump_hit_count < least_uncvoered_jump_count {
+                && (min_uncovered_jump_hit_count < least_uncvoered_jump_count
+                    || (min_uncovered_jump_hit_count == least_uncvoered_jump_count
+                        && min_driver_id_set.iter().min()
+                            < most_feasible_driver_and_api_set.iter().min()))
+            {
                 least_uncvoered_jump_count = min_uncovered_jump_hit_count;
                 most_feasible_dynamic_path = min_dynamic_path.clone();
                 most_feasible_conditional_path = static_path.clone();
@@ -2488,6 +2865,8 @@ type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, HashSet<ConditionalJ
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StaticInfoFromInstrumentation {
+    #[serde(default)]
+    pub source_scope: TargetSourceScope,
     #[serde(rename = "APIs")]
     pub apis: Vec<usize>,
     #[serde(rename = "CallGraph")]
@@ -2533,6 +2912,37 @@ where
 }
 
 impl StaticInfoFromInstrumentation {
+    pub fn validate_calibration_compatibility(&self, other: &Self) -> eyre::Result<()> {
+        for function in &other.funcs {
+            for existing in self.funcs.iter().filter(|f| {
+                f.signature == function.signature
+                    && f.file_path == function.file_path
+                    && f.start_line == function.start_line
+            }) {
+                let positions = |info: &Self, id| {
+                    info.jumps
+                        .iter()
+                        .filter(|j| j.func_index == id)
+                        .map(|j| (j.line, j.col, j.jump_type.clone()))
+                        .collect::<Vec<_>>()
+                };
+                eyre::ensure!(
+                    positions(self, existing.func_index) == positions(other, function.func_index),
+                    "incompatible instrumentation for {}",
+                    function.signature
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn refresh_observed_directions(&mut self, dynamic: &DynamicInfoForAnalysis) {
+        for jump in &mut self.jumps {
+            jump.observed_directions =
+                dynamic.observed_directions(jump.func_index, jump.jump_id, None);
+        }
+    }
+
     /// calibrate the static information from other source, and merge them into
     /// the current static information.
     ///
@@ -2853,6 +3263,14 @@ impl StaticInfoFromInstrumentation {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct InstrumentedJump {
+    /// Optional per-jump calibration: source predicate value when IR is true.
+    /// Never infer this from a source line, which may contain several predicates.
+    #[serde(default)]
+    pub source_true_direction: Option<bool>,
+    #[serde(default)]
+    pub ir_condition: String,
+    #[serde(default)]
+    pub observed_directions: Vec<i64>,
     pub col: u64,
     pub func_index: usize,
     pub jump_id: usize,
@@ -2877,6 +3295,8 @@ pub struct InstrumentedFunction {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BottleneckFunction {
+    #[serde(default)]
+    pub branch_value: BranchValue,
     pub function: InstrumentedFunction,
     pub most_relevant_driver_id: usize,
     pub most_relevant_api_id: usize,
@@ -2956,7 +3376,7 @@ impl BottleneckFunction {
     /// generated harness itself, not merely a previously covered function entry.
     pub fn is_covered_by_driver(&self, dynamic: &DynamicInfoForAnalysis, driver_id: usize) -> bool {
         if !self.is_intraprocedural() {
-            return dynamic.is_function_covered(self.function.func_index);
+            return dynamic.is_function_covered_by_driver(self.function.func_index, driver_id);
         }
         let required = &self.most_relevant_path[0];
         dynamic
@@ -2978,6 +3398,15 @@ impl BottleneckFunction {
             .unwrap_or(false)
     }
 
+    pub fn hit_by_other_driver(&self, dynamic: &DynamicInfoForAnalysis, driver: usize) -> bool {
+        dynamic
+            .traces_for_function
+            .get(&self.function.func_index)
+            .into_iter()
+            .flat_map(|t| t.inner_map.values().flatten())
+            .any(|(other, _)| *other != driver && self.is_covered_by_driver(dynamic, *other))
+    }
+
     pub fn has_uncovered_branches(&self) -> bool {
         is_branch_bottleneck(self.number_of_uncover_jumps_along_the_path)
     }
@@ -2995,10 +3424,33 @@ impl Ord for BottleneckFunction {
                     .cmp(&other.number_of_uncover_jumps_along_the_path)
             })
             .then_with(|| {
-                other
-                    .number_of_lines_this_func_will_increase
-                    .cmp(&self.number_of_lines_this_func_will_increase)
+                let score = |b: &Self| {
+                    u128::from(b.number_of_lines_this_func_will_increase)
+                        * u128::from(b.branch_value.weight_percent())
+                };
+                score(other).cmp(&score(self))
             })
+            .then_with(|| self.function.func_index.cmp(&other.function.func_index))
+            .then_with(|| {
+                self.most_relevant_path
+                    .iter()
+                    .map(|j| (j.jump_id, j.jump_direction))
+                    .cmp(
+                        other
+                            .most_relevant_path
+                            .iter()
+                            .map(|j| (j.jump_id, j.jump_direction)),
+                    )
+            })
+            .then_with(|| {
+                self.most_relevant_caller_id
+                    .cmp(&other.most_relevant_caller_id)
+            })
+            .then_with(|| {
+                self.most_relevant_driver_id
+                    .cmp(&other.most_relevant_driver_id)
+            })
+            .then_with(|| self.most_relevant_api_id.cmp(&other.most_relevant_api_id))
     }
 }
 
@@ -3014,6 +3466,555 @@ impl PartialOrd for BottleneckFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn p1_branch_value_requires_calibrated_missing_failure_edge() {
+        let source = "void *f(void *item, int mode) {\nif (!item) return NULL;\nvoid *newitem = malloc(32);\nif (!newitem) goto fail;\nif (mode == 2) return newitem;\nif (mode == 0) return 0;\nif (done) return;\nfail: return NULL;\n}";
+        let function = InstrumentedFunction {
+            parameters: vec!["void *item".into(), "int mode".into()],
+            return_type: "void *".into(),
+            start_line: 1,
+            end_line: 9,
+            ..Default::default()
+        };
+        let classify = |line, polarity, raw| {
+            classify_branch_value(
+                &InstrumentedJump {
+                    line,
+                    source_true_direction: polarity,
+                    ..Default::default()
+                },
+                raw,
+                &function,
+                source,
+            )
+        };
+        assert_eq!(classify(2, None, 1), BranchValue::Functional);
+        assert_eq!(classify(2, Some(true), 1), BranchValue::DefensiveArgument);
+        assert_eq!(classify(2, Some(true), 0), BranchValue::Functional);
+        assert_eq!(classify(2, Some(false), 0), BranchValue::DefensiveArgument);
+        assert_eq!(classify(4, Some(true), 1), BranchValue::AllocationFailure);
+        assert_eq!(classify(4, Some(true), 0), BranchValue::Functional);
+        assert_eq!(classify(5, Some(true), 1), BranchValue::Functional);
+        assert_eq!(classify(7, Some(true), 1), BranchValue::EarlyReturn);
+        let mut numeric = function.clone();
+        numeric.return_type = "int".into();
+        assert_eq!(
+            classify_branch_value(
+                &InstrumentedJump {
+                    line: 6,
+                    source_true_direction: Some(true),
+                    ..Default::default()
+                },
+                1,
+                &numeric,
+                source
+            ),
+            BranchValue::Functional
+        );
+        // A normal state/mode branch and an externally supplied pointer are
+        // never mistaken for an uncontrollable allocator failure by name alone.
+        assert_eq!(
+            classify_branch_value(
+                &InstrumentedJump {
+                    line: 1,
+                    source_true_direction: Some(true),
+                    ..Default::default()
+                },
+                1,
+                &function,
+                "if (!newitem) return NULL;"
+            ),
+            BranchValue::EarlyReturn
+        );
+        assert_eq!(
+            classify_branch_value(
+                &InstrumentedJump {
+                    line: 1,
+                    source_true_direction: Some(true),
+                    ..Default::default()
+                },
+                1,
+                &function,
+                "if (mode < 0) return -1;"
+            ),
+            BranchValue::DefensiveArgument
+        );
+        assert_eq!(
+            classify_branch_value(
+                &InstrumentedJump {
+                    line: 1,
+                    source_true_direction: Some(true),
+                    ..Default::default()
+                },
+                1,
+                &function,
+                "if (!item) return NULL; if (mode) return item;"
+            ),
+            BranchValue::Functional
+        );
+        assert_eq!(
+            [
+                BranchValue::Functional,
+                BranchValue::DefensiveArgument,
+                BranchValue::EarlyReturn,
+                BranchValue::AllocationFailure
+            ]
+            .map(BranchValue::weight),
+            [1.0, 0.3, 0.2, 0.05]
+        );
+    }
+
+    #[test]
+    fn p1_weighted_gain_and_final_order_are_deterministic() {
+        let mut functional = make_bottleneck(3, 1, 1, 100);
+        functional.most_relevant_caller_id = 3;
+        functional.most_relevant_path = vec![ConditionalJump {
+            jump_id: 8,
+            jump_direction: 1,
+            jump_type: "br".into(),
+        }];
+        let mut allocation = functional.clone();
+        allocation.branch_value = BranchValue::AllocationFailure;
+        allocation.most_relevant_path[0].jump_id = 1;
+        assert!(functional < allocation);
+        let mut values = vec![functional.clone(), allocation];
+        let mut earlier_function = functional.clone();
+        earlier_function.function.func_index = 2;
+        values.push(earlier_function);
+        let mut earlier_jump = functional.clone();
+        earlier_jump.most_relevant_path[0].jump_id = 7;
+        values.push(earlier_jump);
+        let mut earlier_direction = functional;
+        earlier_direction.most_relevant_path[0].jump_direction = 0;
+        values.push(earlier_direction);
+        let order = |values: Vec<BottleneckFunction>| {
+            let mut heap = MinBinaryHeap::new();
+            for b in values {
+                heap.push(b);
+            }
+            let mut result = Vec::new();
+            while let Some(b) = heap.pop_min() {
+                result.push((
+                    b.function.func_index,
+                    b.most_relevant_path[0].jump_id,
+                    b.most_relevant_path[0].jump_direction,
+                ));
+            }
+            result
+        };
+        let expected = vec![(2, 8, 1), (3, 7, 1), (3, 8, 0), (3, 8, 1), (3, 1, 1)];
+        assert_eq!(order(values.clone()), expected);
+        values.reverse();
+        assert_eq!(order(values), expected);
+    }
+
+    #[test]
+    fn p1_inter_and_intra_reserve_slots_and_try_alternative_callers() {
+        let (s, d) = cjson_frontier_fixture();
+        let mut first = make_bottleneck(100, 0, 1, 999);
+        first.most_relevant_caller_id = 1;
+        let mut alternative = first.clone();
+        alternative.most_relevant_caller_id = 2;
+        let mut candidates = MinBinaryHeap::new();
+        candidates.push(first);
+        candidates.push(alternative);
+        candidates.push(make_bottleneck(101, 0, 1, 999));
+        let mut assessed = Vec::new();
+        let mut selected = select_bottleneck_candidates(
+            candidates,
+            || find_intraprocedural_branch_bottlenecks(&s, &d),
+            &d,
+            &HashSet::new(),
+            2,
+            1,
+            |target| {
+                assessed.push((target.function.func_index, target.most_relevant_caller_id));
+                (target.most_relevant_caller_id != 1).then(|| "feasible".into())
+            },
+        );
+        assert_eq!(selected.len(), 2);
+        assert!(assessed.contains(&(100, 1)) && assessed.contains(&(100, 2)));
+        let a = selected.pop_min().unwrap();
+        let b = selected.pop_min().unwrap();
+        assert!(!a.is_intraprocedural() && b.is_intraprocedural());
+        assert_eq!(a.most_relevant_caller_id, 2);
+    }
+
+    #[test]
+    fn p1_owner_path_uses_selected_driver_and_api_even_if_global_is_shorter() {
+        let mut s = fixture();
+        s.apis = vec![1, 2];
+        s.funcs
+            .push(make_instrumented_function(4, "void intermediate()"));
+        s.call_graph = HashMap::from([
+            (1, HashMap::from([(3, HashSet::new())])),
+            (2, HashMap::from([(4, HashSet::new())])),
+            (4, HashMap::from([(3, HashSet::new())])),
+        ]);
+        let mut d = DynamicInfoForAnalysis::default();
+        for (func, owner) in [
+            (1, (7, 1)),
+            (3, (7, 1)),
+            (2, (9, 2)),
+            (4, (9, 2)),
+            (3, (9, 2)),
+        ] {
+            d.traces_for_function
+                .entry(func)
+                .or_default()
+                .insert(&vec![], owner.0, owner.1);
+        }
+        assert_eq!(get_distance_from_main_entry(3, &s, &d, None).0, 2);
+        let (distance, path, _) = get_distance_from_main_entry(3, &s, &d, Some((9, 2)));
+        assert_eq!(distance, 3);
+        let path = path.unwrap();
+        assert_eq!(path[1], s.funcs[2].signature);
+        assert!(!path.contains(&s.funcs[1].signature));
+        let (_, fallback, _) = get_distance_from_main_entry(3, &s, &d, Some((999, 2)));
+        assert!(fallback.unwrap()[0].contains("global shortest path estimate"));
+    }
+
+    #[test]
+    fn p1_owner_selection_minimizes_remaining_then_driver_and_api() {
+        let mut s = fixture();
+        let path = vec![
+            ConditionalJump {
+                jump_id: 1,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            },
+            ConditionalJump {
+                jump_id: 2,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            },
+        ];
+        s.call_graph
+            .get_mut(&1)
+            .unwrap()
+            .insert(3, HashSet::from([path]));
+        s.jumps.push(InstrumentedJump {
+            jump_id: 2,
+            func_index: 1,
+            ..Default::default()
+        });
+        let owners = [(1, 1, false), (10, 2, true), (8, 4, true), (8, 1, true)];
+        for reverse in [false, true] {
+            let mut owners = owners.to_vec();
+            if reverse {
+                owners.reverse();
+            }
+            let mut d = DynamicInfoForAnalysis::default();
+            for (driver, api, hit) in owners {
+                d.traces_for_function.entry(1).or_default().insert(
+                    &vec![DynamicJumpInfo {
+                        jump_id: 1,
+                        jump_true_count: u64::from(hit),
+                        jump_false_count: u64::from(!hit),
+                        ..Default::default()
+                    }],
+                    driver,
+                    api,
+                );
+            }
+            let candidate = collect_branch_bottlenecks(&[3], &s, &d, &[2])
+                .pop_min()
+                .unwrap();
+            assert_eq!(candidate.number_of_uncover_jumps_along_the_path, 1);
+            assert_eq!(
+                (
+                    candidate.most_relevant_driver_id,
+                    candidate.most_relevant_api_id
+                ),
+                (8, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn target_source_scope_rejects_driver_helpers_before_triage_and_keeps_graph_paths() {
+        let mut s = fixture();
+        let build = Path::new("/target/build/project");
+        s.source_scope = TargetSourceScope::from_build_dir(build);
+        for f in s.funcs.iter_mut().skip(1) {
+            f.file_path = "/target/build/project/src/library.c".into();
+        }
+        s.funcs[2].file_path = "/target/build/project/work/driver.cc".into();
+        s.funcs[2].name = "exercise_corpus".into();
+        s.funcs[2].end_line = 9999;
+        s.jumps.push(InstrumentedJump {
+            func_index: 2,
+            jump_id: 2,
+            jump_type: "br".into(),
+            ..Default::default()
+        });
+        let required = vec![ConditionalJump {
+            jump_id: 1,
+            jump_direction: 1,
+            jump_type: "br".into(),
+        }];
+        s.call_graph
+            .entry(1)
+            .or_default()
+            .insert(2, HashSet::from([required]));
+        s.call_graph.entry(2).or_default().insert(
+            3,
+            HashSet::from([vec![ConditionalJump {
+                jump_id: 2,
+                jump_direction: 0,
+                jump_type: "br".into(),
+            }]]),
+        );
+        let mut d = DynamicInfoForAnalysis::default();
+        d.traces_for_function.entry(1).or_default().insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 1,
+                jump_false_count: 1,
+                ..Default::default()
+            }],
+            7,
+            1,
+        );
+        d.traces_for_function.entry(2).or_default().insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 2,
+                jump_true_count: 1,
+                ..Default::default()
+            }],
+            7,
+            1,
+        );
+        let mut intra = find_intraprocedural_branch_bottlenecks(&s, &d);
+        while let Some(b) = intra.pop_min() {
+            assert_ne!(b.function.func_index, 2);
+        }
+        // A driver helper cannot be a target or a caller candidate.
+        let mut caller_only = d.clone();
+        caller_only.traces_for_function.remove(&2);
+        assert!(collect_branch_bottlenecks(&[2], &s, &caller_only, &[6]).is_empty());
+        s.call_graph.get_mut(&1).unwrap().remove(&3);
+        assert!(collect_branch_bottlenecks(&[3], &s, &d, &[6]).is_empty());
+        let mut library_control = s.clone();
+        library_control.funcs[2].file_path = "/target/build/project/src/library.c".into();
+        assert!(!collect_branch_bottlenecks(&[2], &library_control, &caller_only, &[6]).is_empty());
+        assert!(!collect_branch_bottlenecks(&[3], &library_control, &d, &[6]).is_empty());
+        for helper in [
+            "exercise_corpus",
+            "arbitrary_helper",
+            "looks_like_library_api",
+        ] {
+            s.funcs[2].name = helper.into();
+            let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+            while let Some(candidate) = heap.pop_min() {
+                assert_ne!(candidate.function.func_index, 2);
+            }
+        }
+        let mut fake = make_bottleneck(2, 1, 1, 9999);
+        fake.function = s.funcs[2].clone();
+        fake.most_relevant_caller_id = 1;
+        assert!(
+            crate::agentgen::analysis::rank_bottleneck_candidates(&[fake], &s, None, 10).is_empty()
+        );
+        d.traces_for_function
+            .entry(3)
+            .or_default()
+            .insert(&vec![], 7, 1);
+        assert_eq!(get_distance_from_main_entry(3, &s, &d, None).0, 3);
+        assert!(s.call_graph[&1].contains_key(&2));
+        assert!(s.call_graph[&2].contains_key(&3));
+        assert_eq!(
+            get_potential_lines_to_newly_cover(&s.funcs[1], &s, &DynamicInfoForAnalysis::default()),
+            20
+        );
+    }
+
+    #[test]
+    fn target_source_scope_uses_path_components_canonicalization_and_exclusions() {
+        let scope = TargetSourceScope::from_build_dir(Path::new("/target/project"));
+        for path in ["src/lib.c", "src/core/internal.h", "include/api.h"] {
+            assert!(
+                scope.contains(Path::new("/target/project").join(path)),
+                "{path}"
+            );
+        }
+        for path in [
+            "src2/lib.c",
+            "src/../work/helper.cc",
+            "src/examples/example.c",
+            "src/tests/unit.c",
+            "src/tools/tool.c",
+            "src/vendor/dep.c",
+            "src/FDSan.h",
+            "include/FuzzedDataProvider.h",
+            "work/arbitrary.cc",
+            "misc/helper.cc",
+        ] {
+            assert!(
+                !scope.contains(Path::new("/target/project").join(path)),
+                "{path}"
+            );
+        }
+        assert!(!scope.contains("/usr/include/stdio.h"));
+        assert!(!scope.contains("/tmp/driver.cc"));
+        assert!(!scope.contains(""));
+        assert!(!TargetSourceScope::default().contains("/unknown/lib.c"));
+        let files = TargetSourceScope {
+            allowed_files: HashSet::from([
+                PathBuf::from("/target/library.h"),
+                PathBuf::from("/target/tests/helper.h"),
+            ]),
+            ..Default::default()
+        };
+        assert!(files.contains("/target/library.h"));
+        assert!(!files.contains("/target/tests/helper.h"));
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("src");
+        std::fs::create_dir(&lib).unwrap();
+        let outside = dir.path().join("driver.cc");
+        std::fs::write(&outside, "").unwrap();
+        std::os::unix::fs::symlink(&outside, lib.join("escape.cc")).unwrap();
+        let explicit = TargetSourceScope {
+            source_roots: vec![lib.clone()],
+            ..Default::default()
+        };
+        assert!(!explicit.contains(lib.join("escape.cc")));
+        assert!(!explicit.contains(lib.join("../driver.cc")));
+        let foreign = dir.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::os::unix::fs::symlink(&foreign, lib.join("foreign")).unwrap();
+        assert!(!explicit.contains(lib.join("foreign/not_yet_created.c")));
+    }
+
+    #[test]
+    fn inter_target_hits_belong_to_the_driver_including_branchless_functions() {
+        let s = fixture();
+        for branchless in [false, true] {
+            let mut d = DynamicInfoForAnalysis::default();
+            let trace = if branchless {
+                vec![]
+            } else {
+                vec![DynamicJumpInfo {
+                    jump_id: 1,
+                    jump_true_count: 1,
+                    ..Default::default()
+                }]
+            };
+            d.traces_for_function
+                .entry(3)
+                .or_default()
+                .insert(&trace, 10, 1);
+            let mut target = make_bottleneck(3, 2, 1, 10);
+            target.most_relevant_caller_id = 1;
+            assert!(d.is_function_covered_by_driver(3, 10));
+            assert!(!d.is_function_covered_by_driver(3, 20));
+            assert!(target.is_covered(&d));
+            assert!(target.is_covered_by_driver(&d, 10));
+            assert!(!target.is_covered_by_driver(&d, 20));
+            assert!(target.hit_by_other_driver(&d, 20));
+            assert!(!target.hit_by_other_driver(&d, 10));
+            let feedback = TargetFeedback::from_dynamic(&target, &d, 20);
+            assert_eq!(feedback.function_hit, Some(false));
+            assert_eq!(feedback.direction_hit, None);
+            let item = BottleneckAndDriver {
+                bottleneck_function: target,
+                driver_id: 20,
+                thought: String::new(),
+                target_feedback: feedback,
+            };
+            let summary = item.summary(&s, &d);
+            assert_eq!(summary["covered"], false);
+            assert_eq!(summary["target_hit_by_driver"], false);
+            assert_eq!(summary["target_hit_globally"], true);
+            assert_eq!(summary["target_hit_by_other_driver"], true);
+        }
+    }
+
+    #[test]
+    fn feedback_prefix_keeps_input_and_driver_boundaries() {
+        let mut target = make_bottleneck(3, 1, 2, 1);
+        target.most_relevant_caller_id = 1;
+        target.most_relevant_path = [1, 2]
+            .into_iter()
+            .map(|jump_id| ConditionalJump {
+                jump_id,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            })
+            .collect();
+        let mut dynamic = DynamicInfoForAnalysis::default();
+        for jump_id in [1, 2] {
+            dynamic.traces_for_function.entry(1).or_default().insert(
+                &vec![DynamicJumpInfo {
+                    jump_id,
+                    jump_true_count: 1,
+                    ..Default::default()
+                }],
+                10,
+                1,
+            );
+        }
+        let split = TargetFeedback::from_dynamic(&target, &dynamic, 10);
+        assert_eq!(split.matched_prefix, Some(1));
+        assert_eq!(split.direction_hit, Some(false));
+        let trace = vec![
+            DynamicJumpInfo {
+                jump_id: 1,
+                jump_true_count: 1,
+                ..Default::default()
+            },
+            DynamicJumpInfo {
+                jump_id: 2,
+                jump_true_count: 1,
+                ..Default::default()
+            },
+        ];
+        dynamic
+            .traces_for_function
+            .entry(1)
+            .or_default()
+            .insert(&trace, 20, 1);
+        assert_eq!(
+            TargetFeedback::from_dynamic(&target, &dynamic, 10).matched_prefix,
+            Some(1)
+        );
+        assert_eq!(
+            TargetFeedback::from_dynamic(&target, &dynamic, 20).matched_prefix,
+            Some(2)
+        );
+        dynamic
+            .traces_for_function
+            .entry(3)
+            .or_default()
+            .insert(&vec![], 20, 1);
+        let solved = TargetFeedback::from_dynamic(&target, &dynamic, 20);
+        assert_eq!(solved.target_hit(&target), Some(true));
+        assert_eq!(solved.new_branch_count, 0);
+    }
+
+    #[test]
+    fn target_feedback_distinguishes_global_gain_target_miss_and_unknown() {
+        let (s, d) = cjson_frontier_fixture();
+        let target = find_intraprocedural_branch_bottlenecks(&s, &d)
+            .pop_min()
+            .unwrap();
+        let mut feedback =
+            TargetFeedback::from_dynamic(&target, &d, target.most_relevant_driver_id);
+        feedback.new_branch_count = 12;
+        assert_eq!(feedback.function_hit, Some(true));
+        assert_eq!(feedback.direction_hit, Some(false));
+        assert_eq!(feedback.matched_prefix, Some(0));
+        assert_eq!(feedback.observed_directions.len(), 1);
+        assert_eq!(feedback.target_hit(&target), Some(false));
+        let unknown = TargetFeedback {
+            measurement_error: Some("observer unavailable".into()),
+            ..Default::default()
+        };
+        assert_eq!(unknown.target_hit(&target), None);
+        assert!(unknown.prompt_text().contains("null means unknown"));
+        let json = serde_json::to_value(&feedback).unwrap();
+        assert_eq!(json["new_branch_count"], 12);
+        assert_eq!(json["direction_hit"], false);
+    }
 
     #[test]
     fn min_heap_basic_pop_order() {
@@ -3080,7 +4081,7 @@ mod tests {
             start_line: 1,
             start_scope_line: 1,
             end_line: 10,
-            file_path: "/tmp/dummy.c".to_string(),
+            file_path: "/fixture/dummy.c".to_string(),
             func_index,
         }
     }
@@ -3092,6 +4093,7 @@ mod tests {
         lines_inc: u64,
     ) -> BottleneckFunction {
         BottleneckFunction {
+            branch_value: BranchValue::Functional,
             function: make_instrumented_function(func_index, &format!("sig_{}", func_index)),
             most_relevant_driver_id: 0,
             most_relevant_api_id: 0,
@@ -3165,6 +4167,10 @@ mod tests {
     }
     fn fixture() -> StaticInfoFromInstrumentation {
         StaticInfoFromInstrumentation {
+            source_scope: TargetSourceScope {
+                source_roots: vec!["/fixture".into()],
+                ..Default::default()
+            },
             funcs: vec![
                 InstrumentedFunction::default(),
                 make_instrumented_function(1, "void api()"),
@@ -3179,6 +4185,7 @@ mod tests {
                     line: 2,
                     col: 3,
                     jump_type: "br".into(),
+                    ..Default::default()
                 },
             ],
             apis: vec![1],
@@ -3396,19 +4403,30 @@ mod tests {
             paths: Vec<ConditionalJumpPath>,
             traces: JumpSetMappingToDriver,
         }
-        let f: Frontier = serde_json::from_str(include_str!(
-            "../tests/fixtures/zlib_crc32_frontier.json"
-        )).unwrap();
+        let f: Frontier =
+            serde_json::from_str(include_str!("../tests/fixtures/zlib_crc32_frontier.json"))
+                .unwrap();
         assert_eq!(f.caller.name, "inflate");
         assert_eq!(f.target.name, "crc32");
         assert_eq!(f.traces.find_the_most_feasible_path(&f.paths, 3).3, 0);
-        let (_, path, origins, remaining) = f.traces.find_the_most_feasible_branch_path(&f.paths, 3);
+        let (_, path, origins, remaining) =
+            f.traces.find_the_most_feasible_branch_path(&f.paths, 3);
         assert_eq!(remaining, 1);
-        assert_eq!(path.iter().map(|j| j.jump_id).collect::<Vec<_>>(), [464, 465, 647, 648, 649]);
+        assert_eq!(
+            path.iter().map(|j| j.jump_id).collect::<Vec<_>>(),
+            [464, 465, 647, 648, 649]
+        );
         assert!(!origins.is_empty());
-        assert!(origins.iter().all(|&(driver, api)| [3, 4].contains(&driver) && api == 134));
+        assert!(origins
+            .iter()
+            .all(|&(driver, api)| [3, 4].contains(&driver) && api == 134));
         let fully_matched = f.paths.iter().find(|p| p.len() == 2).unwrap().clone();
-        assert_eq!(f.traces.find_the_most_feasible_branch_path(&[fully_matched], 6).3, u64::MAX);
+        assert_eq!(
+            f.traces
+                .find_the_most_feasible_branch_path(&[fully_matched], 6)
+                .3,
+            u64::MAX
+        );
     }
 
     #[test]
@@ -3418,38 +4436,78 @@ mod tests {
         assert_eq!(branch_distance_thresholds(8, 6), [8]);
         let mut traces = JumpSetMappingToDriver::default();
         traces.insert(&vec![], 7, 9);
-        let paths = vec![(1..=6).map(|jump_id| ConditionalJump {
-            jump_id, jump_direction: 1, jump_type: "br".into(),
-        }).collect::<Vec<_>>()];
-        let remaining: Vec<_> = branch_distance_thresholds(3, 6).iter()
-            .map(|&t| traces.find_the_most_feasible_branch_path(&paths, t).3).collect();
+        let paths = vec![(1..=6)
+            .map(|jump_id| ConditionalJump {
+                jump_id,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            })
+            .collect::<Vec<_>>()];
+        let remaining: Vec<_> = branch_distance_thresholds(3, 6)
+            .iter()
+            .map(|&t| traces.find_the_most_feasible_branch_path(&paths, t).3)
+            .collect();
         assert_eq!(remaining, [u64::MAX, u64::MAX, 6]);
         let diagnostic = traces.rejection_diagnostic(
             &make_instrumented_function(22, "crc32"),
-            &make_instrumented_function(59, "inflate"), &paths, 3);
-        for field in ["target=func_22(22)", "caller=func_59(59)",
-            "reason=distance_exceeds_threshold", "min_remaining_jumps=6", "threshold=3"] {
+            &make_instrumented_function(59, "inflate"),
+            &paths,
+            3,
+        );
+        for field in [
+            "target=func_22(22)",
+            "caller=func_59(59)",
+            "reason=distance_exceeds_threshold",
+            "min_remaining_jumps=6",
+            "threshold=3",
+        ] {
             assert!(diagnostic.contains(field), "{diagnostic}");
         }
-        assert!(traces.rejection_diagnostic(&InstrumentedFunction::default(),
-            &InstrumentedFunction::default(), &[vec![]], 3).contains("all_paths_fully_matched"));
-        assert!(JumpSetMappingToDriver::default().rejection_diagnostic(
-            &InstrumentedFunction::default(), &InstrumentedFunction::default(), &paths, 3)
+        assert!(traces
+            .rejection_diagnostic(
+                &InstrumentedFunction::default(),
+                &InstrumentedFunction::default(),
+                &[vec![]],
+                3
+            )
+            .contains("all_paths_fully_matched"));
+        assert!(JumpSetMappingToDriver::default()
+            .rejection_diagnostic(
+                &InstrumentedFunction::default(),
+                &InstrumentedFunction::default(),
+                &paths,
+                3
+            )
             .contains("missing_dynamic_trace_provenance"));
     }
 
     #[test]
     fn discovery_relaxes_only_when_no_candidate_exists() {
         let mut s = fixture();
-        let path: Vec<_> = (1..=6).map(|jump_id| ConditionalJump {
-            jump_id, jump_direction: 1, jump_type: "br".into(),
-        }).collect();
-        s.call_graph.get_mut(&1).unwrap().insert(3, HashSet::from([path]));
-        s.jumps = (0..=6).map(|jump_id| InstrumentedJump {
-            jump_id, func_index: 1, line: 1, ..Default::default()
-        }).collect();
+        let path: Vec<_> = (1..=6)
+            .map(|jump_id| ConditionalJump {
+                jump_id,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            })
+            .collect();
+        s.call_graph
+            .get_mut(&1)
+            .unwrap()
+            .insert(3, HashSet::from([path]));
+        s.jumps = (0..=6)
+            .map(|jump_id| InstrumentedJump {
+                jump_id,
+                func_index: 1,
+                line: 1,
+                ..Default::default()
+            })
+            .collect();
         let mut d = DynamicInfoForAnalysis::default();
-        d.traces_for_function.entry(1).or_default().insert(&vec![], 7, 1);
+        d.traces_for_function
+            .entry(1)
+            .or_default()
+            .insert(&vec![], 7, 1);
         assert!(collect_branch_bottlenecks(&[3], &s, &d, &[3]).is_empty());
         let mut found = collect_branch_bottlenecks(&[3], &s, &d, &[3, 5, 6]);
         let target = found.pop_min().unwrap();
@@ -3460,28 +4518,48 @@ mod tests {
         // An already feasible sibling prevents admission of the distant target.
         let longer = s.call_graph[&1][&3].clone();
         s.call_graph.get_mut(&1).unwrap().insert(2, longer);
-        s.call_graph.get_mut(&1).unwrap().insert(3, HashSet::from([vec![ConditionalJump {
-            jump_id: 1, jump_direction: 1, jump_type: "br".into(),
-        }]]));
+        s.call_graph.get_mut(&1).unwrap().insert(
+            3,
+            HashSet::from([vec![ConditionalJump {
+                jump_id: 1,
+                jump_direction: 1,
+                jump_type: "br".into(),
+            }]]),
+        );
         let mut found = collect_branch_bottlenecks(&[2, 3], &s, &d, &[3, 5, 6]);
         assert_eq!(found.len(), 1);
         assert_eq!(found.pop_min().unwrap().function.func_index, 3);
-        assert!(collect_branch_bottlenecks(&[2, 3], &s, &Default::default(), &[3, 5, 6]).is_empty());
+        assert!(
+            collect_branch_bottlenecks(&[2, 3], &s, &Default::default(), &[3, 5, 6]).is_empty()
+        );
     }
 
     #[test]
     fn switch_case_values_are_matched_without_boolean_aliases() {
         let mut traces = JumpSetMappingToDriver::default();
-        traces.insert(&vec![DynamicJumpInfo {
-            jump_id: 469,
-            switch_jump_count: HashMap::from([(16180, 1)]),
-            ..Default::default()
-        }], 4, 134);
-        let path = |direction| vec![ConditionalJump {
-            jump_id: 469, jump_direction: direction, jump_type: "switch".into(),
-        }];
+        traces.insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 469,
+                switch_jump_count: HashMap::from([(16180, 1)]),
+                ..Default::default()
+            }],
+            4,
+            134,
+        );
+        let path = |direction| {
+            vec![ConditionalJump {
+                jump_id: 469,
+                jump_direction: direction,
+                jump_type: "switch".into(),
+            }]
+        };
         assert_eq!(traces.find_the_most_feasible_path(&[path(16180)], 3).3, 0);
-        assert_eq!(traces.find_the_most_feasible_branch_path(&[path(16181)], 3).3, 1);
+        assert_eq!(
+            traces
+                .find_the_most_feasible_branch_path(&[path(16181)], 3)
+                .3,
+            1
+        );
     }
 
     #[test]
@@ -3495,14 +4573,14 @@ mod tests {
         for id in [1, 2] {
             d.traces_for_function.insert(id, Default::default());
         }
-        let (distance, path, _) = get_distance_from_main_entry(2, &s, &d);
+        let (distance, path, _) = get_distance_from_main_entry(2, &s, &d, None);
         assert_eq!(distance, 2);
         assert_eq!(path.unwrap().len(), 3);
         // An explicit driver helper without an active API context is not observed
         // by the runtime; covered library nodes still remain reachable via APIs.
-        assert_eq!(get_distance_from_main_entry(1, &s, &d).0, 1);
+        assert_eq!(get_distance_from_main_entry(1, &s, &d, None).0, 1);
         s.apis.clear();
-        assert_eq!(get_distance_from_main_entry(2, &s, &d).0, u64::MAX);
+        assert_eq!(get_distance_from_main_entry(2, &s, &d, None).0, u64::MAX);
     }
 
     #[test]
@@ -3560,7 +4638,10 @@ mod tests {
             .values()
             .flatten()
             .any(|(_, api)| *api == 809));
-        assert_eq!(get_distance_from_main_entry(809, &global, &dynamic).0, 1);
+        assert_eq!(
+            get_distance_from_main_entry(809, &global, &dynamic, None).0,
+            1
+        );
         eprintln!(
             "lcms replay: target 645 covered, API cmsEvalToneCurveFloat=809, entry distance=1"
         );
@@ -3593,7 +4674,7 @@ mod tests {
             .entry(2)
             .or_default()
             .insert(&vec![], 7, 1);
-        let (distance, path, _) = get_distance_from_main_entry(2, &s, &d);
+        let (distance, path, _) = get_distance_from_main_entry(2, &s, &d, None);
         assert_eq!(distance, 2);
         assert!(path.unwrap().last().unwrap().contains("depth unknown"));
     }
@@ -3752,6 +4833,7 @@ mod tests {
     #[test]
     fn cjson_scale_33_covered_functions_expose_578_uncovered_directions() {
         let mut s = StaticInfoFromInstrumentation::default();
+        s.source_scope.source_roots.push("/fixture".into());
         let mut d = DynamicInfoForAnalysis::default();
         s.funcs.push(InstrumentedFunction::default());
         s.jumps.push(InstrumentedJump::default());
@@ -3770,6 +4852,7 @@ mod tests {
                     jump_type: "br".into(),
                     line: 2,
                     col: 1,
+                    ..Default::default()
                 });
                 trace.push(DynamicJumpInfo {
                     jump_id,
@@ -3846,3 +4929,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dynamic_analysis_helper/direction_tests.rs"]
+mod tests_direction;

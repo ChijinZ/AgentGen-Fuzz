@@ -1,4 +1,8 @@
 use super::{
+    budget::{request_with_deadline, with_target_deadline, TargetDeadline},
+    error::{record_failure, record_request_failure, FailureKind},
+};
+use super::{
     error::TaskBatch,
     state::{
         check_program_with_tracking, save_program, update_observer_and_queue_and_its_quality,
@@ -8,10 +12,10 @@ use super::{
 use crate::{
     config::{self, get_library_name},
     dynamic_analysis_helper::{
-        extract_useful_error_message, generate_driver_for_bottleneck_with_session,
-        get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
+        extract_useful_error_message, generate_driver_for_bottleneck_with_feedback,
+        get_max_new_driver_for_uncovered_apis, get_max_refine_iteration, measure_target,
         validate_no_bad_string_escapes, BottleneckAndDriver, BottleneckFunction, DriverFromLLM,
-        MinBinaryHeap, MyInstrumentationMonitor, MAX_LLM_REQUEST_PAR_N,
+        MinBinaryHeap, MyInstrumentationMonitor, TargetFeedback, MAX_LLM_REQUEST_PAR_N,
     },
     execution::{
         logger::{add_driver_check_record, DriverCheckCategory, DriverCheckRecord, ProgramError},
@@ -112,7 +116,7 @@ struct ApiPickResp {
 /// Bound requests by the number of APIs still needed, including on legacy
 /// providers. A zero/invalid override cannot disable progress or create a storm.
 fn api_selection_batch_size(need: usize, opencode: bool, configured: Option<&str>) -> usize {
-    let default_cap = if opencode { 6 } else { MAX_LLM_REQUEST_PAR_N };
+    let default_cap = if opencode { 1 } else { MAX_LLM_REQUEST_PAR_N };
     let cap = configured
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n > 0)
@@ -145,11 +149,9 @@ fn select_apis_from_uncovered(
         attempts += 1;
         info!("round {attempts} for selecting APIs");
         let need = std::cmp::min(max_select - results.len(), remaining.len());
-        let uncovered_block: String = remaining
-            .iter()
-            .cloned()
-            .collect::<Vec<String>>()
-            .join("\n");
+        let mut ordered: Vec<_> = remaining.iter().cloned().collect();
+        ordered.sort();
+        let uncovered_block = ordered.join("\n");
 
         // let selection_system: String = config::SYSTEM_LIGHTWEIGHT_TEMPLATE
         //     .replace("{project}", project_name)
@@ -218,6 +220,7 @@ fn select_apis_from_uncovered(
                         .clone()
                         .unwrap_or_default(),
                     Err(e) => {
+                        record_request_failure(&e.to_string());
                         return Err(e);
                     }
                 };
@@ -239,7 +242,11 @@ fn select_apis_from_uncovered(
                 }
                 let candidate = request::opencode::extract_json_payload(&selection_resp_str)
                     .unwrap_or(selection_resp_str);
-                Ok(Some(serde_json::from_str::<ApiPickResp>(&candidate)?))
+                let parsed = serde_json::from_str::<ApiPickResp>(&candidate).map_err(|error| {
+                    record_failure(FailureKind::JsonError);
+                    error
+                })?;
+                Ok(Some(parsed))
             })?;
         }
 
@@ -294,16 +301,6 @@ pub fn generate_drivers_from_bottlenecks(
     observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Result<Vec<BottleneckAndDriver>> {
-    let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
-    while let Some(b) = bottleneck_prior_queue.pop_min() {
-        if b.has_uncovered_branches() {
-            bottlenecks.push(b);
-        }
-    }
-    if bottlenecks.is_empty() {
-        return Ok(vec![]);
-    }
-
     let static_info_cloned = {
         let guard = instrumentation_monitor
             .static_info
@@ -311,6 +308,28 @@ pub fn generate_drivers_from_bottlenecks(
             .map_err(|_| eyre::eyre!("monitor lock poisoned"))?;
         guard.clone()
     };
+
+    let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
+    while let Some(b) = bottleneck_prior_queue.pop_min() {
+        if b.has_uncovered_branches()
+            && static_info_cloned
+                .source_scope
+                .contains(&b.function.file_path)
+            && !crate::dynamic_analysis_helper::is_skip_func(
+                b.function.func_index,
+                &static_info_cloned,
+            )
+            && !crate::dynamic_analysis_helper::is_skip_func(
+                b.most_relevant_caller_id,
+                &static_info_cloned,
+            )
+        {
+            bottlenecks.push(b);
+        }
+    }
+    if bottlenecks.is_empty() {
+        return Ok(vec![]);
+    }
 
     let batch = BatchState::new(deopt, observer);
     let shared_deopt = Arc::clone(&batch.deopt);
@@ -348,18 +367,31 @@ pub fn generate_drivers_from_bottlenecks(
             } else { bottleneck.function.signature.clone() };
             tasks.spawn(task_id, async move {
                 let _p = permit.acquire_owned().await?;
+                with_target_deadline(async move {
                 let mut last_failure: Option<eyre::Report> = None;
                 let mut last_err_msg: Option<String> = None;
                 let mut last_err_program: Option<String> = None;
                 let mut last_thought: Option<String> = None;
                 let mut session_id = None;
+                let mut target_feedback: Option<TargetFeedback> = None;
+                let mut produced = Vec::new();
+                let mut directed_retry = false;
+                let mut directed_attempt = false;
                 let mut refine_iteration: u64 = 0;
                 let start_time = std::time::Instant::now();
 
                 let max_refine_iters = get_max_refine_iteration();
-                while refine_iteration < max_refine_iters {
+                while refine_iteration < max_refine_iters || directed_retry {
+                    if let Err(err) = TargetDeadline::current().remaining() {
+                        record_failure(FailureKind::Timeout);
+                        last_failure = Some(err);
+                        break;
+                    }
+                    if directed_attempt { break; }
+                    directed_attempt = std::mem::take(&mut directed_retry);
                     refine_iteration += 1;
-                    let driver_from_llm_result = generate_driver_for_bottleneck_with_session(
+                    let driver_from_llm_result = request_with_deadline(async {
+                        generate_driver_for_bottleneck_with_feedback(
                         &bottleneck,
                         &static_info,
                         driver_path_cc.clone(),
@@ -369,16 +401,26 @@ pub fn generate_drivers_from_bottlenecks(
                         &last_err_program,
                         &last_thought,
                         &mut session_id,
-                    ).await;
+                        target_feedback.as_ref(),
+                    ).await.map_err(eyre::Report::from)
+                    }).await;
                     let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
                         Ok(v) => v,
-                        Err(e) => { warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e); last_failure = Some(e.into()); continue; }
+                        Err(e) => {
+                            record_request_failure(&e.to_string());
+                            warn!("driver generation failed for func {}: {}", bottleneck.function.signature, e);
+                            last_failure = Some(e);
+                            if TargetDeadline::current().remaining().is_err() { break; }
+                            continue;
+                        }
                     };
                     last_failure = None;
+                    target_feedback = None;
                     last_thought = Some(driver_from_llm.thought.clone());
                     info!("generated driver for bottleneck function: {} successfully", bottleneck.function.signature);
                     // Validate escapes before any compile or save
                     if let Err(e) = validate_no_bad_string_escapes(&driver_from_llm.driver) {
+                        record_failure(FailureKind::CompileError);
                         warn!("rejecting LLM driver due to bad escapes: {e}");
                         last_err_msg = Some(format!("{e}"));
                         last_err_program = Some(driver_from_llm.driver);
@@ -397,47 +439,104 @@ pub fn generate_drivers_from_bottlenecks(
 
                     match check_res {
                         Ok(()) => {
-                        info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
-                        let has_new_cov = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)))?;
-                        if has_new_cov {
-                            info!("driver {} compiled and fuzzed and brought new coverage; break", program.id);
-                            return Ok(Some(BottleneckAndDriver { bottleneck_function: bottleneck.clone(), driver_id: program.id, thought: driver_from_llm.thought }));
-                        } else {
-                            info!("driver {} compiled and fuzzed but brought no new coverage; continue refining", program.id);
-                            // Track "coverage not increased" error
-                            let timestamp = chrono::Utc::now().to_rfc3339();
-                            let record = DriverCheckRecord {
-                                program_id: program.id,
-                                category: DriverCheckCategory::CoverageNotIncreasedError,
-                                error_message: Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string()),
-                                timestamp,
+                            info!("checked and saved driver for bottleneck function: {} successfully", bottleneck.function.signature);
+                            let coverage_result = shared_deopt.with_mut(|d| {
+                                shared_observer.with_mut(|o| {
+                                    update_observer_and_queue_and_its_quality(&mut program, d, o)
+                                })
+                            });
+                            let mut feedback = measure_target(
+                                &program, &bottleneck, &static_info, &shared_exec, &deopt_cloned,
+                            );
+                            let has_new_cov = match coverage_result {
+                                Ok(increased) => {
+                                    feedback.new_branch_count = program.get_quality().get_nr_unique_branches();
+                                    increased
+                                }
+                                Err(error) => {
+                                    let previous = feedback.measurement_error.as_ref()
+                                        .map(|e| format!("{e}; ")).unwrap_or_default();
+                                    feedback.measurement_error = Some(format!(
+                                        "{previous}coverage collection failed: {error:#}"
+                                    ));
+                                    false
+                                }
                             };
-                            add_driver_check_record(record);
-                            last_err_msg = Some("Although the driver can be compiled and fuzzed, it does not bring any coverage-increasing".to_string());
+                            if let Some(message) = &feedback.measurement_error {
+                                add_driver_check_record(DriverCheckRecord {
+                                    program_id: program.id,
+                                    category: DriverCheckCategory::CoverageCollectionError,
+                                    error_message: Some(message.clone()),
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                });
+                            }
+                            let target_hit = feedback.target_hit(&bottleneck);
+                            if target_hit == Some(false) { record_failure(FailureKind::TargetMiss); }
+                            let feedback_text = feedback.prompt_text();
+                            if has_new_cov || target_hit == Some(true) {
+                                produced.push(BottleneckAndDriver {
+                                    bottleneck_function: bottleneck.clone(),
+                                    driver_id: program.id,
+                                    thought: driver_from_llm.thought,
+                                    target_feedback: feedback.clone(),
+                                });
+                            }
+                            target_feedback = Some(feedback);
+                            // Keep coverage gains. A measured target miss receives
+                            // one directed retry, including on the last normal iteration.
+                            if target_hit == Some(true) || (has_new_cov && target_hit.is_none()) {
+                                return Ok(Some(produced));
+                            }
+                            last_err_msg = Some(feedback_text);
                             last_err_program = Some(driver_from_llm.driver);
-                            continue;
+                            if directed_attempt {
+                                return Ok(if produced.is_empty() { None } else { Some(produced) });
+                            }
+                            if has_new_cov && target_hit == Some(false) {
+                                directed_retry = true;
+                            }
+                            if !has_new_cov && target_feedback.as_ref()
+                                .is_some_and(|f| f.measurement_error.is_none())
+                            {
+                                add_driver_check_record(DriverCheckRecord {
+                                    program_id: program.id,
+                                    category: DriverCheckCategory::CoverageNotIncreasedError,
+                                    error_message: last_err_msg.clone(),
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                });
+                            }
                         }
-                    }, Err(program_error) => {
-                        error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
-                        let (err_msg_str, err_program) = verbose_get_err_msg_and_program_from_check_failure_rw(
-                            program_error,
-                            program.id,
-                            &shared_deopt,
-                        )?;
-                        last_err_program = Some(err_program);
-                        last_err_msg = Some(err_msg_str);
-                    }}
+                        Err(program_error) => {
+                            if matches!(&program_error, ProgramError::Syntax(_) | ProgramError::Link(_)) {
+                                record_failure(FailureKind::CompileError);
+                            }
+                            error!("checked and saved driver for bottleneck function: {} failed, error message: {:?}", bottleneck.function.signature, program_error);
+                            if let ProgramError::Coverage(message) = &program_error {
+                                target_feedback = Some(TargetFeedback {
+                                    measurement_error: Some(message.clone()),
+                                    ..Default::default()
+                                });
+                            }
+                            let (err_msg_str, err_program) = verbose_get_err_msg_and_program_from_check_failure_rw(
+                                program_error, program.id, &shared_deopt,
+                            )?;
+                            last_err_program = Some(err_program);
+                            last_err_msg = Some(err_msg_str);
+                        }
+                    }
                 }
 
                 info!("refine iteration: {}, elapsed time: {:?}", refine_iteration, start_time.elapsed());
+                if !produced.is_empty() { return Ok(Some(produced)); }
                 if let Some(err) = last_failure { return Err(err); }
                 Ok(None)
+                }).await
             })?;
         }
         tasks.finish().await
     })?;
     batch.commit(deopt, observer)?;
-    Ok(new_drivers)
+    Ok(new_drivers.into_iter().flatten().collect())
 }
 
 pub fn generate_drivers_from_uncovered_apis(
@@ -542,6 +641,7 @@ pub fn generate_drivers_for_api_picks(
             let task_id = pick.api_signature.clone();
             tasks.spawn(task_id, async move {
                 let _p = permit.acquire_owned().await?;
+                with_target_deadline(async move {
                 let mut last_failure: Option<eyre::Report> = None;
                 let mut last_err_msg: Option<String> = None;
                 let mut last_err_program: Option<String> = None;
@@ -550,6 +650,11 @@ pub fn generate_drivers_for_api_picks(
                 let mut attempts: usize = 0;
 
                 while attempts < per_api_max_retry {
+                    if let Err(err) = TargetDeadline::current().remaining() {
+                        record_failure(FailureKind::Timeout);
+                        last_failure = Some(err);
+                        break;
+                    }
                     attempts += 1;
                     let mut user_prompt = format!(
                         "Generate a complete fuzz driver function `LLVMFuzzerTestOneInput` to exercise this single API from `{project}`:\n\n{api}\n\nReason this API is easy to cover: {reason}.\nReturn JSON only as {{\"driver\":\"...\",\"thought\":\"...\"}}.",
@@ -580,7 +685,8 @@ pub fn generate_drivers_for_api_picks(
                         )?;
                     }
 
-                    let response_result: Result<String> = if config::is_provider_opencode() {
+                    let response_result: Result<String> = request_with_deadline(async {
+                    if config::is_provider_opencode() {
                         crate::agentgen::refiner_bridge::generate_api_driver_with_opencode(
                             &project_name,
                             &per_api_system_prompt,
@@ -600,8 +706,7 @@ pub fn generate_drivers_for_api_picks(
                             Ok(v) => v,
                             Err(e) => {
                                 error!("failed to create per-api request: {e:?}");
-                                last_failure = Some(e);
-                                continue;
+                                return Err(e);
                             }
                         };
                         request::get_chat_response(req).await.and_then(|resp| {
@@ -609,10 +714,17 @@ pub fn generate_drivers_for_api_picks(
                                 .ok_or_else(|| eyre::eyre!("empty driver generation response"))?
                                 .message.content.clone().unwrap_or_default())
                         })
-                    };
+                    }
+                    }).await;
                     let response = match response_result {
                         Ok(v) => v,
-                        Err(e) => { error!("failed to get per-api response: {e:?}"); last_failure = Some(e); continue; }
+                        Err(e) => {
+                            record_request_failure(&e.to_string());
+                            error!("failed to get per-api response: {e:?}");
+                            last_failure = Some(e);
+                            if TargetDeadline::current().remaining().is_err() { break; }
+                            continue;
+                        }
                     };
                     {
                         let mut file = llm_file_arc.lock().map_err(|_|eyre::eyre!("log lock poisoned"))?;
@@ -628,11 +740,12 @@ pub fn generate_drivers_for_api_picks(
                         .unwrap_or_else(|| response.clone());
                     let driver_from_llm = match serde_json::from_str::<DriverFromLLM>(&json_candidate) {
                         Ok(v) => v,
-                        Err(e) => { warn!("parse driver_from_llm failed: {e:?}"); last_failure = Some(e.into()); continue; }
+                        Err(e) => { record_failure(FailureKind::JsonError); warn!("parse driver_from_llm failed: {e:?}"); last_failure = Some(e.into()); continue; }
                     };
                     last_failure = None;
                     let raw_code: String = request::openai::strip_code_wrapper(&driver_from_llm.driver);
                     if let Err(e) = validate_no_bad_string_escapes(&raw_code) {
+                        record_failure(FailureKind::CompileError);
                         warn!("rejecting per-api LLM driver due to bad escapes: {e}");
                         last_err_program = Some(raw_code);
                         last_err_msg = Some(format!("{e}"));
@@ -650,6 +763,9 @@ pub fn generate_drivers_for_api_picks(
                     let check_res = shared_deopt.with_mut(|d| save_program(&program, has_err, d))?;
 
                     if let Err(err) = check_res {
+                        if matches!(&err, ProgramError::Syntax(_) | ProgramError::Link(_)) {
+                            record_failure(FailureKind::CompileError);
+                        }
                         let (msg, prog) = verbose_get_err_msg_and_program_from_check_failure_rw(err, program.id, &shared_deopt)?;
                         last_err_msg = Some(msg);
                         last_err_program = Some(prog);
@@ -678,6 +794,7 @@ pub fn generate_drivers_for_api_picks(
                         .unwrap_or_default();
 
                     let bottleneck = BottleneckFunction {
+                        branch_value: Default::default(),
                         function: chosen_func,
                         most_relevant_driver_id: program.id,
                         most_relevant_api_id: chosen_func_index.unwrap_or(0),
@@ -692,11 +809,12 @@ pub fn generate_drivers_for_api_picks(
                     };
 
                     info!("generated driver for {} with new coverage", pick.api_signature);
-                    return Ok(Some(BottleneckAndDriver { bottleneck_function: bottleneck, driver_id: program.id, thought: driver_from_llm.thought }));
+                    return Ok(Some(BottleneckAndDriver { bottleneck_function: bottleneck, driver_id: program.id, thought: driver_from_llm.thought, target_feedback: TargetFeedback { new_branch_count: program.get_quality().get_nr_unique_branches(), ..Default::default() } }));
                 }
 
                 if let Some(err) = last_failure { return Err(err); }
                 Ok(None)
+                }).await
             })?;
         }
         tasks.finish().await
@@ -715,12 +833,15 @@ mod tests {
         for opencode in [true, false] {
             assert_eq!(api_selection_batch_size(0, opencode, None), 0);
             assert_eq!(api_selection_batch_size(1, opencode, None), 1);
-            assert_eq!(api_selection_batch_size(2, opencode, None), 2);
+            assert_eq!(
+                api_selection_batch_size(2, opencode, None),
+                if opencode { 1 } else { 2 }
+            );
             assert_eq!(api_selection_batch_size(2, opencode, Some("100")), 2);
             assert_eq!(api_selection_batch_size(8, opencode, Some("3")), 3);
         }
         for invalid in [None, Some("0"), Some("bad"), Some("-1")] {
-            assert_eq!(api_selection_batch_size(100, true, invalid), 6);
+            assert_eq!(api_selection_batch_size(100, true, invalid), 1);
             assert_eq!(api_selection_batch_size(100, false, invalid), 30);
         }
     }

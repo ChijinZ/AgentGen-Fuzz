@@ -439,7 +439,7 @@ pub async fn run_opencode(options: &OpenCodeOptions, user_prompt: &str) -> Resul
         )
     })?;
 
-    let timeout = Duration::from_secs(options.timeout_secs.max(10));
+    let timeout = Duration::from_secs(options.timeout_secs.max(1));
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| eyre!("OpenCode timed out after {}s", options.timeout_secs))?

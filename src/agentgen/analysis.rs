@@ -17,7 +17,12 @@ use crate::{
     program::gadget::get_func_gadgets,
 };
 
+fn ir_raw_confidence() -> String {
+    "ir_raw".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "BranchConditionRecord")]
 pub struct BranchConditionView {
     #[serde(default)]
     pub file_path: String,
@@ -27,7 +32,67 @@ pub struct BranchConditionView {
     pub line: u64,
     pub col: u64,
     pub required_direction: String,
+    #[serde(default)]
+    pub raw_direction: i64,
+    #[serde(default)]
+    pub source_direction: Option<bool>,
+    #[serde(default = "ir_raw_confidence")]
+    pub direction_confidence: String,
+    #[serde(default)]
+    pub observed_directions: Vec<i64>,
     pub source_line: String,
+}
+
+// Old serialized views only carry `required_direction`; recover the raw value
+// rather than defaulting legacy true/case directions to false.
+#[derive(Deserialize)]
+struct BranchConditionRecord {
+    #[serde(default)]
+    file_path: String,
+    #[serde(default)]
+    source_context: String,
+    jump_id: usize,
+    line: u64,
+    col: u64,
+    required_direction: String,
+    source_line: String,
+    #[serde(default)]
+    raw_direction: Option<i64>,
+    #[serde(default)]
+    source_direction: Option<bool>,
+    #[serde(default = "ir_raw_confidence")]
+    direction_confidence: String,
+    #[serde(default)]
+    observed_directions: Vec<i64>,
+}
+
+impl From<BranchConditionRecord> for BranchConditionView {
+    fn from(record: BranchConditionRecord) -> Self {
+        let raw_direction =
+            record
+                .raw_direction
+                .unwrap_or_else(|| match record.required_direction.as_str() {
+                    "true" => 1,
+                    "default" => -1,
+                    direction => direction
+                        .strip_prefix("case ")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                });
+        Self {
+            file_path: record.file_path,
+            source_context: record.source_context,
+            jump_id: record.jump_id,
+            line: record.line,
+            col: record.col,
+            required_direction: record.required_direction,
+            source_line: record.source_line,
+            raw_direction,
+            source_direction: record.source_direction,
+            direction_confidence: record.direction_confidence,
+            observed_directions: record.observed_directions,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +260,32 @@ pub fn extract_uncovered_branch_conditions(
                 } else {
                     "false".to_string()
                 },
+                raw_direction: jump.jump_direction,
+                source_direction: jinfo
+                    .source_true_direction
+                    .filter(|_| jump.jump_type != "switch")
+                    .map(|source_true| {
+                        if jump.jump_direction == 1 {
+                            source_true
+                        } else {
+                            !source_true
+                        }
+                    }),
+                direction_confidence: if jinfo.source_true_direction.is_some()
+                    && jump.jump_type != "switch"
+                {
+                    "calibrated"
+                } else {
+                    "ir_raw"
+                }
+                .into(),
+                observed_directions: if jinfo.observed_directions.is_empty()
+                    && bottleneck.is_intraprocedural()
+                {
+                    vec![1 - jump.jump_direction]
+                } else {
+                    jinfo.observed_directions.clone()
+                },
                 source_line,
             });
         }
@@ -249,6 +340,12 @@ pub fn rank_bottleneck_candidates(
         .iter()
         .filter(|b| {
             b.has_uncovered_branches()
+                && static_info.source_scope.contains(&b.function.file_path)
+                && !crate::dynamic_analysis_helper::is_skip_func(b.function.func_index, static_info)
+                && !crate::dynamic_analysis_helper::is_skip_func(
+                    b.most_relevant_caller_id,
+                    static_info,
+                )
                 && max_remaining_jumps
                     .map(|thr| b.number_of_uncover_jumps_along_the_path <= thr)
                     .unwrap_or(true)
@@ -286,7 +383,11 @@ pub fn build_nearest_path_context(
     let caller = static_info.funcs.get(bottleneck.most_relevant_caller_id);
     let caller_source = caller.and_then(|c| {
         if Path::new(&c.file_path).exists() && c.end_line >= c.start_line {
-            Some(get_code_between_lines(&c.file_path, c.start_line, c.end_line))
+            Some(get_code_between_lines(
+                &c.file_path,
+                c.start_line,
+                c.end_line,
+            ))
         } else {
             None
         }
@@ -321,10 +422,7 @@ pub fn build_nearest_path_context(
         matched_prefix_jumps,
         total_path_jumps,
         remaining_jumps,
-        call_chain_from_entry: bottleneck
-            .path_from_main_entry
-            .clone()
-            .unwrap_or_default(),
+        call_chain_from_entry: bottleneck.path_from_main_entry.clone().unwrap_or_default(),
         reference_driver_id: bottleneck.most_relevant_driver_id,
         reference_driver_path: resolved_driver_path.map(|p| p.to_string_lossy().to_string()),
         reference_driver_code,
@@ -391,7 +489,11 @@ pub fn query_call_context_in_memory(
         .filter_map(|id| static_info.funcs.get(id))
         .map(|f| to_related_func(f, dynamic_info))
         .collect();
-    callers.sort_by(|a, b| b.covered.cmp(&a.covered).then_with(|| a.func_index.cmp(&b.func_index)));
+    callers.sort_by(|a, b| {
+        b.covered
+            .cmp(&a.covered)
+            .then_with(|| a.func_index.cmp(&b.func_index))
+    });
     callers.truncate(max_neighbors);
 
     let mut callees: Vec<RelatedFuncView> = callee_ids
@@ -399,7 +501,11 @@ pub fn query_call_context_in_memory(
         .filter_map(|id| static_info.funcs.get(id))
         .map(|f| to_related_func(f, dynamic_info))
         .collect();
-    callees.sort_by(|a, b| b.covered.cmp(&a.covered).then_with(|| a.func_index.cmp(&b.func_index)));
+    callees.sort_by(|a, b| {
+        b.covered
+            .cmp(&a.covered)
+            .then_with(|| a.func_index.cmp(&b.func_index))
+    });
     callees.truncate(max_neighbors);
 
     let source_code = if !target.file_path.is_empty()
@@ -466,20 +572,48 @@ impl LoadedTargetState {
             deopt = restored_deopt;
             (Some(monitor), Some(observer))
         } else {
-            let monitor_path = [misc_dir.join("monitor.json"), misc_dir.join(format!("{}_monitor", target))].into_iter().find(|p| p.exists());
-            let monitor = monitor_path.map(|path| MyInstrumentationMonitor::try_load_from_file(&path)).transpose()?;
+            let monitor_path = [
+                misc_dir.join("monitor.json"),
+                misc_dir.join(format!("{}_monitor", target)),
+            ]
+            .into_iter()
+            .find(|p| p.exists());
+            let monitor = monitor_path
+                .map(|path| MyInstrumentationMonitor::try_load_from_file(&path))
+                .transpose()?;
             let observer = match Observer::find_snapshot(&misc_dir) {
                 Some(path) => Some(Observer::load_from_path(&path)?),
-                None => { log::info!("Observer snapshot missing in {}", misc_dir.display()); None }
+                None => {
+                    log::info!("Observer snapshot missing in {}", misc_dir.display());
+                    None
+                }
             };
-            if monitor.is_some() && observer.is_some() { log::warn!("Legacy monitor and Observer have no common checkpoint version; snapshot consistency is unknown"); }
+            if monitor.is_some() && observer.is_some() {
+                log::warn!("Legacy monitor and Observer have no common checkpoint version; snapshot consistency is unknown");
+            }
             (monitor, observer)
         };
-        let bottleneck_path = checkpoint.as_ref().and_then(|c| c.committed_path(&misc_dir, &storage.bottleneck_path())).or_else(|| if checkpoint.is_none() && storage.bottleneck_path().exists() { Some(storage.bottleneck_path()) } else { None });
+        if let Some(monitor) = &monitor {
+            monitor.initialize_source_scope();
+        }
+        let bottleneck_path = checkpoint
+            .as_ref()
+            .and_then(|c| c.committed_path(&misc_dir, &storage.bottleneck_path()))
+            .or_else(|| {
+                if checkpoint.is_none() && storage.bottleneck_path().exists() {
+                    Some(storage.bottleneck_path())
+                } else {
+                    None
+                }
+            });
         let mut bottlenecks = Vec::new();
         if let Some(path) = bottleneck_path {
-            let mut heap: MinBinaryHeap<BottleneckFunction> = serde_json::from_slice(&std::fs::read(&path)?).map_err(|err| eyre!("Cannot parse bottlenecks {}: {}", path.display(), err))?;
-            while let Some(bottleneck) = heap.pop_min() { bottlenecks.push(bottleneck); }
+            let mut heap: MinBinaryHeap<BottleneckFunction> =
+                serde_json::from_slice(&std::fs::read(&path)?)
+                    .map_err(|err| eyre!("Cannot parse bottlenecks {}: {}", path.display(), err))?;
+            while let Some(bottleneck) = heap.pop_min() {
+                bottlenecks.push(bottleneck);
+            }
         }
 
         Ok(Self {
@@ -533,6 +667,17 @@ impl LoadedTargetState {
         let bottleneck = self
             .bottlenecks
             .iter()
+            .filter(|b| {
+                static_info.source_scope.contains(&b.function.file_path)
+                    && !crate::dynamic_analysis_helper::is_skip_func(
+                        b.function.func_index,
+                        &static_info,
+                    )
+                    && !crate::dynamic_analysis_helper::is_skip_func(
+                        b.most_relevant_caller_id,
+                        &static_info,
+                    )
+            })
             .filter(|b| {
                 jump_id
                     .map(|id| b.most_relevant_path.iter().any(|jump| jump.jump_id == id))
@@ -663,8 +808,18 @@ impl LoadedTargetState {
 
         CoverageSummaryView {
             project: self.deopt.project_name.clone(),
-            observer_snapshot_status: match &self.observer { None => "missing", Some(observer) if observer.get_global_branches().is_empty() => "empty", Some(_) => "loaded" }.to_string(),
-            monitor_snapshot_status: match &self.monitor { None => "missing", Some(monitor) if monitor.static_info.lock().unwrap().funcs.is_empty() => "empty", Some(_) => "loaded" }.to_string(),
+            observer_snapshot_status: match &self.observer {
+                None => "missing",
+                Some(observer) if observer.get_global_branches().is_empty() => "empty",
+                Some(_) => "loaded",
+            }
+            .to_string(),
+            monitor_snapshot_status: match &self.monitor {
+                None => "missing",
+                Some(monitor) if monitor.static_info.lock().unwrap().funcs.is_empty() => "empty",
+                Some(_) => "loaded",
+            }
+            .to_string(),
             observer_covered_branches,
             observer_total_branches,
             api_total,

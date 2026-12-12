@@ -56,8 +56,14 @@ pub const HISTORY: &str = "final_llm_driver_check_history.json";
 pub const API_HISTORY: &str = "api_based_llm_driver_check_history.json";
 pub const SUMMARY: &str = "refiner_summary.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoundSummary {
+    #[serde(default)]
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub new_branches: Option<u64>,
+    #[serde(default)]
+    pub roi_branches_per_min: Option<f64>,
     pub round: usize,
     pub discovered_bottlenecks: usize,
     pub accepted_drivers: usize,
@@ -68,7 +74,8 @@ pub struct RoundSummary {
 
 impl RoundSummary {
     pub fn should_stop(&self) -> bool {
-        self.discovered_bottlenecks == 0 || self.accepted_drivers == 0
+        self.discovered_bottlenecks == 0
+            || (self.accepted_drivers == 0 && self.new_branches.is_none())
     }
 }
 
@@ -84,6 +91,8 @@ pub enum RefinementPhase {
 /// Optional additive progress state keeps legacy checkpoint manifests/stages readable.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RefinementProgress {
+    #[serde(default)]
+    pub duration_secs: f64,
     pub phase: RefinementPhase,
     pub attempted_targets:
         std::collections::HashSet<crate::dynamic_analysis_helper::BottleneckTargetKey>,
@@ -93,6 +102,8 @@ pub struct RefinementProgress {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Progress {
+    #[serde(default)]
+    pub api_duration_secs: f64,
     pub baseline_kind: String,
     pub timings: BTreeMap<String, u64>,
     pub snapshots: BTreeMap<String, CoverageSnapshot>,
@@ -108,7 +119,16 @@ pub struct Progress {
 
 impl Progress {
     pub fn next_refinement_round(&self, limit: usize) -> Option<usize> {
-        if self.rounds.len() >= limit || self.rounds.last().is_some_and(RoundSummary::should_stop) {
+        if self.rounds.len() >= limit
+            || self.rounds.last().is_some_and(RoundSummary::should_stop)
+            || (self.rounds.len() >= 2
+                && self
+                    .rounds
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .all(|r| r.new_branches == Some(0)))
+        {
             None
         } else {
             Some(self.rounds.len() + 1)
@@ -159,6 +179,14 @@ impl Progress {
         }
         let complete = count("Failed") + count("Cancelled") == 0
             && self.snapshots.values().all(|s| s.status == "measured");
+        let api_new_branches = branch_delta(
+            self.snapshots.get("before_refine").and_then(|s| s.branches),
+            self.snapshots.get("after_api").and_then(|s| s.branches),
+        );
+        let mut failures = super::error::FailureCounts::default();
+        for task in &tasks {
+            failures.add(&task.failure_counts);
+        }
         Ok(json!({
             "schema_version":2,"run_id":run_id,
             "check_history_scope":"committed_stages","tasks_scope":"run_id_including_resume_attempts",
@@ -174,7 +202,27 @@ impl Progress {
                 "total_branches":self.observer_counts.get("total")
             },
             "CodeCoverage":code,
-            "rounds":self.rounds
+            "rounds":self.rounds,
+            "failure_counts":failures,
+            "api_stage":{
+                "duration_secs":self.api_duration_secs,
+                "new_branches":api_new_branches,
+                "roi_branches_per_min":branch_roi(api_new_branches, self.api_duration_secs)
+            }
         }))
     }
+}
+
+/// Unknown measurements remain unknown; cumulative profiles can shrink when a
+/// measurement is incomplete, which must never become negative coverage gain.
+pub fn branch_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    before
+        .zip(after)
+        .map(|(before, after)| after.saturating_sub(before))
+}
+
+pub fn branch_roi(new_branches: Option<u64>, duration_secs: f64) -> Option<f64> {
+    new_branches
+        .filter(|_| duration_secs.is_finite() && duration_secs > 0.0)
+        .map(|n| n as f64 / (duration_secs / 60.0))
 }

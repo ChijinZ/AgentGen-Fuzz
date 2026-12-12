@@ -1,7 +1,7 @@
-pub mod process;
 pub mod ast;
 pub mod logger;
 pub mod pch;
+pub mod process;
 pub mod sanitize;
 
 use self::logger::ProgramError;
@@ -101,8 +101,8 @@ impl Executor {
 
     /// compile programs into binary.
     pub fn compile(&self, programs: Vec<&Path>, out: &Path, kind: Compile) -> Result<()> {
-        let disable_exceptions = matches!(kind, Compile::CUSTOM)
-            && config::custom_can_disable_exceptions(&programs);
+        let disable_exceptions =
+            matches!(kind, Compile::CUSTOM) && config::custom_can_disable_exceptions(&programs);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut use_cpp = false;
@@ -160,8 +160,30 @@ impl Executor {
         kind: Compile,
         env_vars: HashMap<String, String>,
     ) -> Result<()> {
-        let disable_exceptions = matches!(kind, Compile::CUSTOM)
-            && config::custom_can_disable_exceptions(&programs);
+        self.compile_with_envs_impl(programs, out, kind, env_vars, None)
+    }
+
+    pub fn compile_with_envs_timeout(
+        &self,
+        programs: Vec<&Path>,
+        out: &Path,
+        kind: Compile,
+        env_vars: HashMap<String, String>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.compile_with_envs_impl(programs, out, kind, env_vars, Some(timeout))
+    }
+
+    fn compile_with_envs_impl(
+        &self,
+        programs: Vec<&Path>,
+        out: &Path,
+        kind: Compile,
+        env_vars: HashMap<String, String>,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        let disable_exceptions =
+            matches!(kind, Compile::CUSTOM) && config::custom_can_disable_exceptions(&programs);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut cmd = Command::new("clang++");
@@ -184,8 +206,11 @@ impl Executor {
             .envs(env_vars);
         self.deopt.add_extra_c_flags(cmd)?;
 
-        let output = compiler_output(cmd, disable_exceptions)
-            .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
+        let output = match timeout {
+            Some(timeout) => compiler_output_timeout(cmd, disable_exceptions, timeout),
+            None => compiler_output(cmd, disable_exceptions),
+        }
+        .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
         let success = output.status.success();
         if !success {
             eyre::bail!(
@@ -196,8 +221,24 @@ impl Executor {
         Ok(())
     }
 
-    pub fn spawn<S: AsRef<OsStr> + Debug>(&self, binary: &Path, extra_args: Vec<S>, extra_envs: Vec<(S, S)>, current_dir: Option<PathBuf>, stderr: Option<Stdio>, enough_timeout: bool) -> Child {
-        self.try_spawn(binary, extra_args, extra_envs, current_dir, stderr, enough_timeout).expect("unable to spawn the fuzzer")
+    pub fn spawn<S: AsRef<OsStr> + Debug>(
+        &self,
+        binary: &Path,
+        extra_args: Vec<S>,
+        extra_envs: Vec<(S, S)>,
+        current_dir: Option<PathBuf>,
+        stderr: Option<Stdio>,
+        enough_timeout: bool,
+    ) -> Child {
+        self.try_spawn(
+            binary,
+            extra_args,
+            extra_envs,
+            current_dir,
+            stderr,
+            enough_timeout,
+        )
+        .expect("unable to spawn the fuzzer")
     }
 
     pub fn try_spawn<S: AsRef<OsStr> + Debug>(
@@ -255,14 +296,31 @@ impl Executor {
         stderr: Option<Stdio>,
         enough_timeout: bool,
     ) -> Result<Option<ProgramError>> {
-        let child = self.try_spawn(binary, extra_args, extra_envs, current_dir, stderr, enough_timeout)?;
-        let timeout = if enough_timeout { crate::config::SANITIZATION_TIMEOUT } else { crate::config::EXECUTION_TIMEOUT };
+        let child = self.try_spawn(
+            binary,
+            extra_args,
+            extra_envs,
+            current_dir,
+            stderr,
+            enough_timeout,
+        )?;
+        let timeout = if enough_timeout {
+            crate::config::SANITIZATION_TIMEOUT
+        } else {
+            crate::config::EXECUTION_TIMEOUT
+        };
         let result = process::wait_with_output_timeout(child, Duration::from_secs(timeout + 4))?;
         let err_msg = String::from_utf8_lossy(&result.output.stderr).into_owned();
         if result.timed_out || err_msg.contains("libFuzzer: timeout") {
-            return Ok(Some(ProgramError::Hang(format!("Execute hang: {}\n{}", binary.display(), err_msg))));
+            return Ok(Some(ProgramError::Hang(format!(
+                "Execute hang: {}\n{}",
+                binary.display(),
+                err_msg
+            ))));
         }
-        if is_exit_normally(result.output.status.code()) { return Ok(None); }
+        if is_exit_normally(result.output.status.code()) {
+            return Ok(None);
+        }
         Ok(Some(ProgramError::Execute(err_msg)))
     }
 
@@ -271,13 +329,26 @@ impl Executor {
         let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus)?;
         let first_err = Mutex::new(None);
         let stop = AtomicBool::new(false);
-        corpus_files.par_iter().try_for_each(|corpus_file| -> Result<()> {
-            if stop.load(Ordering::SeqCst) { return Ok(()); }
-            if let Some(err) = self.execute(binary, vec![corpus_file.as_os_str()], vec![], None, None, false)? {
-                if !stop.swap(true, Ordering::SeqCst) { *first_err.lock().unwrap() = Some(err); }
-            }
-            Ok(())
-        })?;
+        corpus_files
+            .par_iter()
+            .try_for_each(|corpus_file| -> Result<()> {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if let Some(err) = self.execute(
+                    binary,
+                    vec![corpus_file.as_os_str()],
+                    vec![],
+                    None,
+                    None,
+                    false,
+                )? {
+                    if !stop.swap(true, Ordering::SeqCst) {
+                        *first_err.lock().unwrap() = Some(err);
+                    }
+                }
+                Ok(())
+            })?;
         Ok(first_err.into_inner().unwrap())
     }
 
@@ -534,7 +605,12 @@ impl Executor {
                                 fuzzer,
                                 status.code()
                             );
-                            eyre::bail!("fuzzer {} exited with {} (see {})", fuzzer.display(), status, log_file.display());
+                            eyre::bail!(
+                                "fuzzer {} exited with {} (see {})",
+                                fuzzer.display(),
+                                status,
+                                log_file.display()
+                            );
                         }
                         // break inner loop to restart if time remains
                         break;
@@ -566,9 +642,18 @@ impl Executor {
         let extra_envs = vec![(OsStr::new("LLVM_PROFILE_FILE"), profraw.as_os_str())];
         let extra_args = vec![OsStr::new("-runs=0"), corpus_dir.as_os_str()];
         let child = self.try_spawn(fuzzer_binary, extra_args, extra_envs, None, None, false)?;
-        let result = process::wait_with_output_timeout(child, Duration::from_secs(crate::config::EXECUTION_TIMEOUT))?;
-        eyre::ensure!(!result.timed_out && is_exit_normally(result.output.status.code()),
-            "coverage execution failed: {} (status {}, timeout {}): {}", fuzzer_binary.display(), result.output.status, result.timed_out, String::from_utf8_lossy(&result.output.stderr));
+        let result = process::wait_with_output_timeout(
+            child,
+            Duration::from_secs(crate::config::EXECUTION_TIMEOUT),
+        )?;
+        eyre::ensure!(
+            !result.timed_out && is_exit_normally(result.output.status.code()),
+            "coverage execution failed: {} (status {}, timeout {}): {}",
+            fuzzer_binary.display(),
+            result.output.status,
+            result.timed_out,
+            String::from_utf8_lossy(&result.output.stderr)
+        );
         Ok(())
     }
 
@@ -590,11 +675,17 @@ impl Executor {
             .collect::<Result<_>>()?;
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
         use rayon::prelude::*;
-        corpus_files.par_iter().enumerate().try_for_each(|(index, corpus_file)| -> Result<()> {
-            let corpus_name = corpus_file.file_name().ok_or_else(|| eyre::eyre!("corpus has no file name"))?.to_string_lossy();
-            let profraw_file = profraw_dir.join(format!("{index}-{corpus_name}.profraw"));
-            self.execute_cov_fuzzer(fuzzer_binary, corpus_file, &profraw_file)
-        })?;
+        corpus_files
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(index, corpus_file)| -> Result<()> {
+                let corpus_name = corpus_file
+                    .file_name()
+                    .ok_or_else(|| eyre::eyre!("corpus has no file name"))?
+                    .to_string_lossy();
+                let profraw_file = profraw_dir.join(format!("{index}-{corpus_name}.profraw"));
+                self.execute_cov_fuzzer(fuzzer_binary, corpus_file, &profraw_file)
+            })?;
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -951,15 +1042,70 @@ impl Executor {
     }
 }
 
-fn compiler_output(cmd: &mut Command, disable_exceptions: bool) -> std::io::Result<std::process::Output> {
+fn compiler_output_timeout(
+    cmd: &mut Command,
+    disable_exceptions: bool,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::os::unix::process::CommandExt;
+    let deadline = std::time::Instant::now() + timeout;
+    let run = |cmd: &mut Command| -> std::io::Result<std::process::Output> {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "target compiler budget exhausted",
+                )
+            })?;
+        cmd.process_group(0);
+        let result = process::wait_with_output_timeout(cmd.spawn()?, remaining)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if result.timed_out {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "target compiler budget exhausted",
+            ));
+        }
+        Ok(result.output)
+    };
+    let disable = disable_exceptions
+        && !cmd
+            .get_args()
+            .any(|arg| arg == "-fexceptions" || arg == "-fcxx-exceptions");
+    if disable {
+        cmd.arg("-fno-exceptions");
+    }
+    let output = run(cmd)?;
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    if disable
+        && !output.status.success()
+        && (diagnostic.contains("exceptions disabled")
+            || diagnostic.contains("exception handling disabled")
+            || diagnostic.contains("exception support disabled"))
+    {
+        cmd.arg("-fexceptions");
+        run(cmd)
+    } else {
+        Ok(output)
+    }
+}
+
+fn compiler_output(
+    cmd: &mut Command,
+    disable_exceptions: bool,
+) -> std::io::Result<std::process::Output> {
     let disable_exceptions = disable_exceptions
-        && !cmd.get_args().any(|arg| arg == "-fexceptions" || arg == "-fcxx-exceptions");
+        && !cmd
+            .get_args()
+            .any(|arg| arg == "-fexceptions" || arg == "-fcxx-exceptions");
     if disable_exceptions {
         cmd.arg("-fno-exceptions");
     }
     let output = cmd.output()?;
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    if disable_exceptions && !output.status.success()
+    if disable_exceptions
+        && !output.status.success()
         && (diagnostic.contains("exceptions disabled")
             || diagnostic.contains("exception handling disabled")
             || diagnostic.contains("exception support disabled"))
@@ -1088,20 +1234,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let safe = dir.path().join("vector.cc");
         let other = dir.path().join("other.cc");
-        std::fs::write(&safe, "#include <vector>\nvoid entry() { std::vector<int> retry(1); }").unwrap();
+        std::fs::write(
+            &safe,
+            "#include <vector>\nvoid entry() { std::vector<int> retry(1); }",
+        )
+        .unwrap();
         assert!(config::custom_can_disable_exceptions(&[&safe]));
-        for syntax in ["try {} catch (...) {}", "throw 1;", "void f() try {} catch (...) {}"] {
+        for syntax in [
+            "try {} catch (...) {}",
+            "throw 1;",
+            "void f() try {} catch (...) {}",
+        ] {
             std::fs::write(&other, syntax).unwrap();
             assert!(!config::custom_can_disable_exceptions(&[&safe, &other]));
         }
-        assert!(!config::custom_can_disable_exceptions(&[&dir.path().join("missing.cc")]));
+        assert!(!config::custom_can_disable_exceptions(&[&dir
+            .path()
+            .join("missing.cc")]));
         assert!(!config::custom_can_disable_exceptions(&[]));
     }
 
     #[test]
     fn custom_exception_header_fallback_preserves_command_and_other_errors() {
         let mut cmd = Command::new("bash");
-        cmd.args(["-c", r#"
+        cmd.args([
+            "-c",
+            r#"
             mode=enabled
             for arg in "$@"; do
                 case "$arg" in
@@ -1114,12 +1272,19 @@ mod tests {
                 exit 1
             fi
             test "$CUSTOM_TEST_ENV" = preserved
-        "#, "compiler"]).env("CUSTOM_TEST_ENV", "preserved");
+        "#,
+            "compiler",
+        ])
+        .env("CUSTOM_TEST_ENV", "preserved");
         assert!(compiler_output(&mut cmd, true).unwrap().status.success());
         assert_eq!(cmd.get_args().last().unwrap(), "-fexceptions");
 
         let mut cmd = Command::new("bash");
-        cmd.args(["-c", "echo 'unrelated syntax error' >&2; exit 1", "compiler"]);
+        cmd.args([
+            "-c",
+            "echo 'unrelated syntax error' >&2; exit 1",
+            "compiler",
+        ]);
         assert!(!compiler_output(&mut cmd, true).unwrap().status.success());
         assert_eq!(cmd.get_args().last().unwrap(), "-fno-exceptions");
 

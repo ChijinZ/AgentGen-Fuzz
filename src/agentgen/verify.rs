@@ -4,7 +4,9 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    dynamic_analysis_helper::{extract_useful_error_message, validate_no_bad_string_escapes},
+    dynamic_analysis_helper::{
+        extract_useful_error_message, validate_no_bad_string_escapes, TargetFeedback,
+    },
     execution::{logger::ProgramError, Executor},
     feedback::observer::Observer,
     program::{serde::Serialize as PSerialize, Program},
@@ -21,6 +23,10 @@ pub enum VerificationMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverVerificationReport {
+    #[serde(default)]
+    pub target_feedback: TargetFeedback,
+    #[serde(default)]
+    pub measurement_error: Option<String>,
     pub compilable: bool,
     pub executable: bool,
     pub usable: bool,
@@ -36,8 +42,10 @@ impl DriverVerificationReport {
     pub fn from_program_error(err: &ProgramError, candidate_path: Option<String>) -> Self {
         let raw_msg = err.get_err_msg();
         let concise = extract_useful_error_message(&raw_msg).unwrap_or(raw_msg);
-        match err {
+        let mut report = match err {
             ProgramError::Syntax(_) => Self {
+                target_feedback: TargetFeedback::default(),
+                measurement_error: None,
                 compilable: false,
                 executable: false,
                 usable: false,
@@ -49,6 +57,8 @@ impl DriverVerificationReport {
                 candidate_path,
             },
             ProgramError::Link(_) => Self {
+                target_feedback: TargetFeedback::default(),
+                measurement_error: None,
                 compilable: false,
                 executable: false,
                 usable: false,
@@ -60,6 +70,8 @@ impl DriverVerificationReport {
                 candidate_path,
             },
             ProgramError::Execute(_) | ProgramError::Hang(_) => Self {
+                target_feedback: TargetFeedback::default(),
+                measurement_error: None,
                 compilable: true,
                 executable: false,
                 usable: false,
@@ -78,6 +90,8 @@ impl DriverVerificationReport {
                 candidate_path,
             },
             ProgramError::Fuzzer(_) | ProgramError::Coverage(_) => Self {
+                target_feedback: TargetFeedback::default(),
+                measurement_error: None,
                 compilable: true,
                 executable: true,
                 usable: false,
@@ -95,6 +109,36 @@ impl DriverVerificationReport {
                 error_message: Some(concise),
                 candidate_path,
             },
+        };
+        if matches!(err, ProgramError::Coverage(_)) {
+            report.measurement_error = report.error_message.clone();
+            report.target_feedback.measurement_error = report.measurement_error.clone();
+            report.useful = None;
+            report.stage_reached = "coverage".into();
+        }
+        report
+    }
+
+    fn apply_coverage_measurement(&mut self, measurement: Result<usize>) {
+        match measurement {
+            Ok(count) => {
+                self.new_branch_count = Some(count);
+                self.target_feedback.new_branch_count = count;
+                self.useful = Some(count > 0);
+                if count > 0 {
+                    self.stage_reached = "useful".into();
+                }
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.measurement_error = Some(error.clone());
+                self.target_feedback.measurement_error = Some(error.clone());
+                self.error_message = Some(error);
+                self.error_kind = Some("Coverage".into());
+                self.stage_reached = "coverage".into();
+                self.new_branch_count = None;
+                self.useful = None;
+            }
         }
     }
 }
@@ -125,6 +169,8 @@ pub fn verify_driver_source_with_mode(
 ) -> Result<DriverVerificationReport> {
     if let Err(e) = validate_no_bad_string_escapes(driver_code) {
         return Ok(DriverVerificationReport {
+            target_feedback: TargetFeedback::default(),
+            measurement_error: None,
             compilable: false,
             executable: false,
             usable: false,
@@ -172,6 +218,8 @@ pub fn verify_driver_source_with_mode(
 
     if mode == VerificationMode::CompileOnly {
         return Ok(DriverVerificationReport {
+            target_feedback: TargetFeedback::default(),
+            measurement_error: None,
             compilable: true,
             executable: false,
             usable: false,
@@ -184,55 +232,145 @@ pub fn verify_driver_source_with_mode(
         });
     }
 
-    let mut useful: Option<bool> = None;
-    let mut new_branch_count: Option<usize> = None;
-
+    let mut report = DriverVerificationReport {
+        target_feedback: TargetFeedback::default(),
+        measurement_error: None,
+        compilable: true,
+        executable: true,
+        usable: true,
+        useful: None,
+        stage_reached: "usable".into(),
+        new_branch_count: None,
+        error_kind: None,
+        error_message: None,
+        candidate_path: path_str,
+    };
     if check_new_coverage {
-        if let Some(mut observer) = observer {
+        let measurement = (|| -> Result<usize> {
+            let mut observer = observer.ok_or_else(|| {
+                eyre::eyre!("Coverage measurement unavailable: Observer snapshot missing")
+            })?;
             let cov_bin = run_dir.join("candidate_cov");
             let corpus_dir = run_dir.join("corpus");
-            let _ = std::fs::create_dir_all(&corpus_dir);
-            if executor
+            std::fs::create_dir_all(&corpus_dir)?;
+            // Use representative inputs; an empty corpus otherwise measures nothing.
+            let shared = deopt.get_library_shared_corpus_dir()?;
+            let mut seeds: Vec<_> = std::fs::read_dir(shared)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<_>>()?;
+            seeds.retain(|p| p.is_file());
+            seeds.sort();
+            seeds.truncate(4);
+            if seeds.is_empty() {
+                std::fs::write(corpus_dir.join("input"), [0u8; 32])?;
+            }
+            for (i, seed) in seeds.iter().enumerate() {
+                std::fs::copy(seed, corpus_dir.join(format!("input_{i}")))?;
+            }
+            executor
                 .compile(
                     vec![candidate_path.as_path()],
                     &cov_bin,
                     crate::execution::Compile::COVERAGE,
                 )
-                .is_ok()
-            {
-                if let Ok(cov) = executor.collect_code_coverage(
+                .map_err(|e| eyre::eyre!("Coverage compilation failed: {e:#}"))?;
+            let cov = executor
+                .collect_code_coverage(
                     Some(candidate_path.as_path()),
                     &cov_bin,
                     vec![corpus_dir.as_path()],
-                ) {
-                    let new_branches = observer.has_new_branch(&cov);
-                    let count: usize = new_branches.values().map(|v| v.len()).sum();
-                    new_branch_count = Some(count);
-                    useful = Some(count > 0);
-                }
-            }
-        }
+                )
+                .map_err(|e| eyre::eyre!("Coverage collection failed: {e:#}"))?;
+            Ok(observer
+                .has_unique_branch(&cov)
+                .values()
+                .map(|v| v.len())
+                .sum())
+        })();
+        report.apply_coverage_measurement(measurement);
     }
-
-    Ok(DriverVerificationReport {
-        compilable: true,
-        executable: true,
-        usable: true,
-        useful,
-        stage_reached: if useful == Some(true) {
-            "useful".to_string()
-        } else {
-            "usable".to_string()
-        },
-        new_branch_count,
-        error_kind: None,
-        error_message: None,
-        candidate_path: path_str,
-    })
+    Ok(report)
 }
 
 /// Pure helper to classify whether an observer check produced new coverage.
 pub fn summarize_observer_useful(observer: &mut Observer, new_branches_count: usize) -> bool {
     let _ = observer;
     new_branches_count > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usable_report() -> DriverVerificationReport {
+        DriverVerificationReport {
+            target_feedback: TargetFeedback::default(),
+            measurement_error: None,
+            compilable: true,
+            executable: true,
+            usable: true,
+            useful: None,
+            stage_reached: "usable".into(),
+            new_branch_count: None,
+            error_kind: None,
+            error_message: None,
+            candidate_path: None,
+        }
+    }
+
+    #[test]
+    fn coverage_failures_are_unknown_and_retain_the_actual_error() {
+        for message in [
+            "Coverage compilation failed: missing library",
+            "Coverage collection failed: llvm-profdata failed",
+            "Coverage measurement unavailable: Observer snapshot missing",
+        ] {
+            let mut report = usable_report();
+            report.apply_coverage_measurement(Err(eyre::eyre!(message.to_string())));
+            assert_eq!(report.useful, None);
+            assert_eq!(report.new_branch_count, None);
+            assert_eq!(report.error_message.as_deref(), Some(message));
+            assert_eq!(report.measurement_error.as_deref(), Some(message));
+            assert_eq!(
+                report.target_feedback.measurement_error.as_deref(),
+                Some(message)
+            );
+            assert_eq!(report.target_feedback.function_hit, None);
+            assert!(report.usable);
+        }
+        let mut measured_zero = usable_report();
+        measured_zero.apply_coverage_measurement(Ok(0));
+        assert_eq!(measured_zero.useful, Some(false));
+        assert_eq!(measured_zero.new_branch_count, Some(0));
+        assert!(measured_zero.measurement_error.is_none());
+    }
+
+    #[test]
+    fn staged_coverage_error_also_populates_measurement_error() {
+        let report = DriverVerificationReport::from_program_error(
+            &ProgramError::Coverage("profdata failed".into()),
+            None,
+        );
+        assert_eq!(report.useful, None);
+        assert_eq!(report.new_branch_count, None);
+        assert!(report
+            .measurement_error
+            .as_deref()
+            .unwrap()
+            .contains("profdata failed"));
+        assert_eq!(
+            report.target_feedback.measurement_error,
+            report.measurement_error
+        );
+    }
+
+    #[test]
+    fn legacy_verification_reports_load_with_unknown_feedback() {
+        let mut value = serde_json::to_value(usable_report()).unwrap();
+        value.as_object_mut().unwrap().remove("target_feedback");
+        value.as_object_mut().unwrap().remove("measurement_error");
+        let report: DriverVerificationReport = serde_json::from_value(value).unwrap();
+        assert_eq!(report.target_feedback, TargetFeedback::default());
+        assert_eq!(report.measurement_error, None);
+    }
 }

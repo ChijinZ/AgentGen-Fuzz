@@ -1,5 +1,6 @@
 {
   "static_info": {
+    "source_scope": {"source_roots": ["/fixture"]},
     "APIs": [
       1,
       2
