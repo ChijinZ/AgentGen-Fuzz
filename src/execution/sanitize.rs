@@ -30,14 +30,14 @@ impl Executor {
 
         let include_fdp = "-I".to_owned() + Deopt::get_fdp_path()?.to_str().unwrap();
 
-        let output: std::process::Output = Command::new("clang++")
-            .stdout(Stdio::null())
+        let mut cmd = Command::new("clang++");
+        cmd.stdout(Stdio::null())
             .arg("-fsyntax-only")
             .arg(&self.header_cmd)
             .arg(program_path.as_os_str())
-            .arg(include_fdp)
-            // .arg("-o")
-            // .arg(binary_out.as_os_str())
+            .arg(include_fdp);
+        self.deopt.add_extra_c_flags(&mut cmd)?;
+        let output: std::process::Output = cmd
             .output()
             .expect("failed to execute the syntax check process");
         time_logger.log("syntax")?;

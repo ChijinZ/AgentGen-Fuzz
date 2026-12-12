@@ -9,7 +9,16 @@ set -x
 #export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
 
 
-export MY_LLVM_BIN="/root/llvm-17/release/INSTALL/bin/"
+if [[ -z "${MY_LLVM_BIN:-}" ]]; then
+    if [[ -d "/root/llvm-17/release/INSTALL/bin" ]]; then
+        MY_LLVM_BIN="/root/llvm-17/release/INSTALL/bin"
+    elif [[ -d "$HOME/llvm/llvm-17/release/INSTALL/bin" ]]; then
+        MY_LLVM_BIN="$HOME/llvm/llvm-17/release/INSTALL/bin"
+    else
+        MY_LLVM_BIN="/root/llvm-17/release/INSTALL/bin"
+    fi
+fi
+export MY_LLVM_BIN
 export AFLPP_PATH=""
 export PATH="$MY_LLVM_BIN:$AFLPP_PATH:$PATH"
 
@@ -162,7 +171,11 @@ function copy_share_lib() {
     fi
 
 
-    patchelf --set-soname ${NEW_DYNLIB_NAME} ${NEW_DYNLIB_NAME}
+    if command -v patchelf >/dev/null 2>&1; then
+        patchelf --set-soname ${NEW_DYNLIB_NAME} ${NEW_DYNLIB_NAME}
+    else
+        echo "patchelf not found; skipping --set-soname for ${NEW_DYNLIB_NAME}"
+    fi
     mkdir -p ${LIB_BUILD}/lib
     cp ${NEW_DYNLIB_NAME} ${LIB_BUILD}/lib/${NEW_DYNLIB_NAME}
     # if the library has branch info, copy it as well

@@ -49,6 +49,7 @@ impl Executor {
             let include_fdp = "-I".to_owned() + Deopt::get_fdp_path()?.to_str().unwrap();
             cmd = cmd.arg(include_fdp);
         }
+        deopt.add_extra_c_flags(cmd)?;
 
         //log::trace!("extract ast from {program:?}, cmd: {cmd:?}");
 
@@ -101,6 +102,7 @@ impl Executor {
             .arg("-ast-dump=json")
             .arg(include_path)
             .arg(header);
+        deopt.add_extra_c_flags(binding)?;
         let output = binding
             .stdout(Stdio::piped())
             .output()

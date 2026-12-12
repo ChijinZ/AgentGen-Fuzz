@@ -1,0 +1,167 @@
+use std::{
+    io::{self, BufReader},
+    path::PathBuf,
+};
+
+use clap::{Parser, Subcommand};
+use eyre::Result;
+use prompt_fuzz::agentgen::{
+    analysis::LoadedTargetState,
+    mcp::{serve_stdio_loop, TargetMcpBackend},
+    verify::verify_driver_source,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "agentgen_tool",
+    version,
+    about = "AgentGen path-aware analysis & verification CLI and OpenCode MCP server"
+)]
+struct Cli {
+    /// Repository root containing `data/` and `output/` (defaults to current working directory).
+    #[arg(long, global = true)]
+    project_root: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start a local stdio MCP server exposing AgentGen's path-aware analysis & verification tools to OpenCode.
+    Mcp {
+        /// Target library name (must match an entry under `data/` and `output/`).
+        #[arg(long)]
+        target: String,
+        /// Enable the `verify_driver_usability` tool (compiles and runs candidate drivers in an isolated scratch dir).
+        #[arg(long, default_value_t = false)]
+        allow_verify: bool,
+    },
+    /// Paper Action: IdentifyBottleneckBranches — list ranked bottleneck candidates.
+    IdentifyBottlenecks {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        max_remaining_jumps: Option<u64>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Paper Action: FindNearestPath — retrieve pi_ref, Delta(d_ref, pi_b), and d_ref for a bottleneck.
+    FindNearestPath {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        func_index: Option<usize>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Inspect static callers, callees, dynamic coverage, and source snippet of an instrumented function.
+    QueryCallContext {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        func_index: Option<usize>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        max_neighbors: usize,
+    },
+    /// List exported API gadgets with optional substring filter and coverage status.
+    QueryApiGadgets {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = false)]
+        only_uncovered: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Print overall coverage and bottleneck summary for the target.
+    CoverageSummary {
+        #[arg(long)]
+        target: String,
+    },
+    /// Paper Action: VerifyDriverUsability — run staged compile/execute/fuzz/coverage verification on a driver file.
+    VerifyDriver {
+        #[arg(long)]
+        target: String,
+        /// Path to the candidate C/C++ fuzz driver file.
+        #[arg(long)]
+        driver_file: PathBuf,
+        #[arg(long, default_value_t = false)]
+        check_new_coverage: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(root) = &cli.project_root {
+        std::env::set_current_dir(root)?;
+    }
+
+    match cli.command {
+        Commands::Mcp {
+            target,
+            allow_verify,
+        } => {
+            let backend = TargetMcpBackend::new(target, allow_verify);
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            serve_stdio_loop(BufReader::new(stdin.lock()), stdout.lock(), &backend)?;
+        }
+        Commands::IdentifyBottlenecks {
+            target,
+            max_remaining_jumps,
+            limit,
+        } => {
+            let state = LoadedTargetState::load(&target)?;
+            let items = state.identify_bottlenecks(max_remaining_jumps, limit)?;
+            println!("{}", serde_json::to_string_pretty(&items)?);
+        }
+        Commands::FindNearestPath {
+            target,
+            func_index,
+            query,
+        } => {
+            let state = LoadedTargetState::load(&target)?;
+            let ctx = state.find_nearest_path(func_index, query.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&ctx)?);
+        }
+        Commands::QueryCallContext {
+            target,
+            func_index,
+            query,
+            max_neighbors,
+        } => {
+            let state = LoadedTargetState::load(&target)?;
+            let ctx = state.query_call_context(func_index, query.as_deref(), max_neighbors)?;
+            println!("{}", serde_json::to_string_pretty(&ctx)?);
+        }
+        Commands::QueryApiGadgets {
+            target,
+            filter,
+            only_uncovered,
+            limit,
+        } => {
+            let state = LoadedTargetState::load(&target)?;
+            let apis = state.query_api_gadgets(filter.as_deref(), only_uncovered, limit);
+            println!("{}", serde_json::to_string_pretty(&apis)?);
+        }
+        Commands::CoverageSummary { target } => {
+            let state = LoadedTargetState::load(&target)?;
+            let summary = state.coverage_summary();
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::VerifyDriver {
+            target,
+            driver_file,
+            check_new_coverage,
+        } => {
+            let code = std::fs::read_to_string(&driver_file)?;
+            let report = verify_driver_source(&target, &code, check_new_coverage)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+
+    Ok(())
+}

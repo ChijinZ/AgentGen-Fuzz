@@ -33,6 +33,15 @@ pub static DMX_CONTEXT_LIMIT: OnceCell<Option<u32>> = OnceCell::new();
 // LLM Provider selection
 pub static LLM_PROVIDER: OnceCell<String> = OnceCell::new();
 
+// OpenCode Agent configure options
+pub static OPENCODE_BIN: OnceCell<String> = OnceCell::new();
+pub static OPENCODE_MODEL: OnceCell<Option<String>> = OnceCell::new();
+pub static OPENCODE_TIMEOUT_SECS: OnceCell<u64> = OnceCell::new();
+pub static OPENCODE_MAX_STEPS: OnceCell<u32> = OnceCell::new();
+pub static OPENCODE_PERMISSION_MODE: OnceCell<String> = OnceCell::new();
+pub static OPENCODE_MCP_BIN: OnceCell<Option<String>> = OnceCell::new();
+pub static OPENCODE_ALLOW_MCP_VERIFY: OnceCell<bool> = OnceCell::new();
+
 // Incoder configure options
 
 pub const INCODER_PATH: &str = "src/extern/incoder.py";
@@ -200,6 +209,105 @@ pub fn is_provider_openai() -> bool {
     provider.eq_ignore_ascii_case("openai")
 }
 
+pub fn is_provider_opencode() -> bool {
+    let provider = get_llm_provider();
+    provider.eq_ignore_ascii_case("opencode")
+}
+
+pub fn get_opencode_bin() -> String {
+    OPENCODE_BIN
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string()))
+}
+
+pub fn get_opencode_model() -> Option<String> {
+    OPENCODE_MODEL
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::var("OPENCODE_MODEL").ok().filter(|s| !s.trim().is_empty()))
+}
+
+pub fn get_opencode_timeout_secs() -> u64 {
+    OPENCODE_TIMEOUT_SECS.get().copied().unwrap_or_else(|| {
+        std::env::var("OPENCODE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300)
+    })
+}
+
+pub fn get_opencode_max_steps() -> u32 {
+    OPENCODE_MAX_STEPS.get().copied().unwrap_or_else(|| {
+        std::env::var("OPENCODE_MAX_STEPS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(16)
+    })
+}
+
+pub fn get_opencode_permission_mode() -> String {
+    OPENCODE_PERMISSION_MODE.get().cloned().unwrap_or_else(|| {
+        std::env::var("OPENCODE_PERMISSION_MODE").unwrap_or_else(|_| "readonly_mcp".to_string())
+    })
+}
+
+pub fn get_opencode_mcp_bin() -> Option<String> {
+    OPENCODE_MCP_BIN.get().cloned().unwrap_or_else(|| {
+        std::env::var("OPENCODE_MCP_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+pub fn get_opencode_allow_mcp_verify() -> bool {
+    OPENCODE_ALLOW_MCP_VERIFY.get().copied().unwrap_or_else(|| {
+        std::env::var("OPENCODE_ALLOW_MCP_VERIFY")
+            .ok()
+            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(true)
+    })
+}
+
+pub fn init_opencode_env() {
+    let bin = std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string());
+    let model = std::env::var("OPENCODE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let timeout_secs = std::env::var("OPENCODE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(300);
+    let max_steps = std::env::var("OPENCODE_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(12);
+    let permission_mode =
+        std::env::var("OPENCODE_PERMISSION_MODE").unwrap_or_else(|_| "readonly_mcp".to_string());
+    let mcp_bin = std::env::var("OPENCODE_MCP_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let allow_mcp_verify = std::env::var("OPENCODE_ALLOW_MCP_VERIFY")
+        .ok()
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(true);
+
+    let _ = OPENCODE_BIN.set(bin);
+    let _ = OPENCODE_MODEL.set(model.clone());
+    let _ = OPENCODE_TIMEOUT_SECS.set(timeout_secs);
+    let _ = OPENCODE_MAX_STEPS.set(max_steps);
+    let _ = OPENCODE_PERMISSION_MODE.set(permission_mode);
+    let _ = OPENCODE_MCP_BIN.set(mcp_bin);
+    let _ = OPENCODE_ALLOW_MCP_VERIFY.set(allow_mcp_verify);
+
+    let model_for_api_gen = std::env::var("MODEL_FOR_API_GEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(model)
+        .unwrap_or_else(|| "opencode-default".to_string());
+    let _ = MODEL_FOR_API_GEN.set(model_for_api_gen);
+}
+
 pub fn init_openai_env() {
     // Support both the current and historical env var names
     // - OPENAI_MODEL_NAME (preferred)
@@ -299,9 +407,19 @@ pub fn init_llm_env() {
             init_openai_env();
             log::info!("OpenAI provider initialized");
         }
+        "opencode" => {
+            init_opencode_env();
+            log::info!("OpenCode provider initialized");
+        }
         _ => {
-            log::error!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider);
-            panic!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider);
+            log::error!(
+                "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+                provider
+            );
+            panic!(
+                "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+                provider
+            );
         }
     }
 }

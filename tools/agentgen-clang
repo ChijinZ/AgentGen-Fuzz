@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tool_name=${0##*/}
+if [[ $tool_name == *clang++* ]]; then
+  compiler=${AGENTGEN_REAL_CLANGXX:-clang++}
+else
+  compiler=${AGENTGEN_REAL_CLANG:-clang}
+fi
+
+plugin=${AGENTGEN_PASS_PLUGIN:-}
+runtime=${INSTRUMENTATION_RUNTIME_LIB_PATH:-}
+if [[ -z $plugin || ! -r $plugin ]]; then
+  echo "agentgen compiler wrapper: set AGENTGEN_PASS_PLUGIN to the built plugin .so" >&2
+  exit 2
+fi
+if [[ -z $runtime || ! -r $runtime ]]; then
+  echo "agentgen compiler wrapper: set INSTRUMENTATION_RUNTIME_LIB_PATH to libinstrument_runtime.so" >&2
+  exit 2
+fi
+
+output=
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  if [[ ${args[i]} == -o && $((i+1)) -lt ${#args[@]} ]]; then
+    output=${args[i+1]}
+    break
+  elif [[ ${args[i]} == -o* && ${args[i]} != -o ]]; then
+    output=${args[i]#-o}
+    break
+  fi
+done
+
+export ENABLE_MY_INSTRUMENTATION=true
+export ENABLE_DEBUG_INFO=${ENABLE_DEBUG_INFO:-true}
+if [[ -n $output ]]; then
+  export MY_OUTPUT_FILE_NAME="$(realpath -m "$output")"
+fi
+
+exec "$compiler" "$@" -flto=full -fuse-ld=lld \
+  "-Wl,--load-pass-plugin=$plugin" "-Wl,$runtime"

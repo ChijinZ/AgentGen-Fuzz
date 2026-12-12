@@ -17,9 +17,9 @@ use prompt_fuzz::dynamic_analysis_helper::{
     extract_useful_error_message, find_bottleneck_functions, generate_driver_for_bottleneck,
     validate_no_bad_string_escapes, BottleneckAndDriver, BottleneckFunction, DriverFromLLM,
     MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector,
-    BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N, MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
-    MAX_REFINE_ITERATION, NEW_DRIVER_FUZZ_TIME_OUT, NORMAL_FUZZ_TIME_OUT,
-    USEFUL_BOTTLENECK_THRESHOLD,
+    get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
+    get_new_driver_fuzz_timeout_secs, get_normal_fuzz_timeout_secs,
+    get_useful_bottleneck_threshold, BRANCH_DISTANCE_THRESHOLD, MAX_LLM_REQUEST_PAR_N,
 };
 use prompt_fuzz::execution::logger::{
     add_driver_check_record, get_driver_check_history, init_driver_check_history,
@@ -339,7 +339,10 @@ fn select_apis_from_uncovered(
             }
             match rt.block_on(h) {
                 Ok(Some(selection_resp_str)) => {
-                    match serde_json::from_str::<ApiPickResp>(&selection_resp_str) {
+                    let json_candidate =
+                        request::opencode::extract_json_payload(&selection_resp_str)
+                            .unwrap_or_else(|| selection_resp_str.clone());
+                    match serde_json::from_str::<ApiPickResp>(&json_candidate) {
                         Ok(parsed) => {
                             for item in parsed.selected.into_iter() {
                                 if !remaining.contains(&item.api_signature) {
@@ -484,7 +487,8 @@ fn generate_drivers_from_bottlenecks(
                 let mut refine_iteration: u64 = 0;
                 let start_time = std::time::Instant::now();
 
-                while refine_iteration < MAX_REFINE_ITERATION {
+                let max_refine_iters = get_max_refine_iteration();
+                while refine_iteration < max_refine_iters {
                     refine_iteration += 1;
                     let driver_from_llm_result = generate_driver_for_bottleneck(
                         &bottleneck,
@@ -598,7 +602,7 @@ fn generate_drivers_from_uncovered_apis(
         .unwrap_or_else(|_| panic!("Unable to build the openai runtime."));
 
     let max_select: usize = std::cmp::min(
-        MAX_NEW_DRIVER_FOR_UNCOVERED_APIS as usize,
+        get_max_new_driver_for_uncovered_apis() as usize,
         uncovered_apis.len(),
     );
     let selected_items: Vec<ApiPick> = select_apis_from_uncovered(
@@ -713,7 +717,9 @@ fn generate_drivers_from_uncovered_apis(
                             response
                         );
                     }
-                    let driver_from_llm = match serde_json::from_str::<DriverFromLLM>(&response) {
+                    let json_candidate = request::opencode::extract_json_payload(&response)
+                        .unwrap_or_else(|| response.clone());
+                    let driver_from_llm = match serde_json::from_str::<DriverFromLLM>(&json_candidate) {
                         Ok(v) => v,
                         Err(e) => { warn!("parse driver_from_llm failed: {:?}, raw: {}", e, response); continue; }
                     };
@@ -1547,6 +1553,30 @@ fn test_dmx_connection() -> Result<()> {
     Ok(())
 }
 
+fn test_opencode_connection() -> Result<()> {
+    let _t = stage_begin("OpenCode connection test");
+    info!("Testing OpenCode connection...");
+    info!("OpenCode binary: {}", config::get_opencode_bin());
+    info!("OpenCode model: {:?}", config::get_opencode_model());
+    info!(
+        "OpenCode permission mode: {}",
+        config::get_opencode_permission_mode()
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| eyre::eyre!("Failed to create tokio runtime: {}", e))?;
+
+    let resp = rt.block_on(request::opencode::check_opencode_connection())?;
+    info!(
+        "OpenCode connection test passed in {:.1}s: {}",
+        resp.elapsed_secs, resp.text
+    );
+    stage_end("OpenCode connection test", _t);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let _t_main = stage_begin("Refiner main");
     config::init_llm_env();  // Initialize based on PROVIDER env var
@@ -1593,6 +1623,8 @@ fn main() -> Result<()> {
         test_dmx_connection()?;
     } else if config::is_provider_openai() {
         test_openai_connection()?;
+    } else if config::is_provider_opencode() {
+        test_opencode_connection()?;
     } else {
         error!("Unknown provider: {}", config::get_llm_provider());
         return Err(eyre::eyre!("Unknown provider: {}", config::get_llm_provider()));
@@ -1657,7 +1689,7 @@ fn main() -> Result<()> {
             &usable_drivers,
             &executor,
             &deopt,
-            NORMAL_FUZZ_TIME_OUT,
+            get_normal_fuzz_timeout_secs(),
         );
         time_initial_dynamic_collection_secs = _timer_start.elapsed().as_secs();
         stage_end("dynamic collection", _t_stage);
@@ -1765,7 +1797,7 @@ fn main() -> Result<()> {
         &api_based_new_driver_programs,
         &executor,
         &deopt,
-        NORMAL_FUZZ_TIME_OUT,
+        get_normal_fuzz_timeout_secs(),
     );
     let time_api_based_dynamic_collection_secs = _timer_start.elapsed().as_secs();
     stage_end("API based driver dynamic collection", _t_stage);
@@ -1817,7 +1849,7 @@ fn main() -> Result<()> {
             &introspector,
             &instrumention_monitor,
             BRANCH_DISTANCE_THRESHOLD,
-            USEFUL_BOTTLENECK_THRESHOLD,
+            get_useful_bottleneck_threshold(),
             &mut llm_record_file,
         );
         storage.save_bottleneck_functions(&bottleneck_prior_queue);
@@ -1914,7 +1946,7 @@ fn main() -> Result<()> {
         &refined_driver_programs,
         &executor,
         &deopt,
-        NEW_DRIVER_FUZZ_TIME_OUT,
+        get_new_driver_fuzz_timeout_secs(),
     );
     time_run_new_drivers_secs = _t_stage.elapsed().as_secs();
     stage_end("Run refined drivers and collect dynamic info", _t_stage);
@@ -1928,7 +1960,7 @@ fn main() -> Result<()> {
         &introspector,
         &instrumention_monitor,
         BRANCH_DISTANCE_THRESHOLD,
-        USEFUL_BOTTLENECK_THRESHOLD,
+        get_useful_bottleneck_threshold(),
         &mut llm_record_file,
     );
 
@@ -1977,7 +2009,7 @@ fn main() -> Result<()> {
     info!(
         "unique covered bottleneck functions: {}/{}",
         unique_covered_func.len(),
-        USEFUL_BOTTLENECK_THRESHOLD
+        get_useful_bottleneck_threshold()
     );
 
     // compute introspector uncovered coverage after refine
@@ -2039,7 +2071,7 @@ fn main() -> Result<()> {
             "unique_covered_count": unique_covered_func.len(),
             "new_drivers_count": new_drivers.len(),
             "api_based_new_drivers_count": api_based_new_drivers.len(),
-            "useful_bottleneck_threshold": USEFUL_BOTTLENECK_THRESHOLD
+            "useful_bottleneck_threshold": get_useful_bottleneck_threshold()
         },
         "introspector_uncovered": {
             "covered_count": covered_oss_uncovered,

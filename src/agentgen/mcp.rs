@@ -1,0 +1,345 @@
+use std::io::{BufRead, Write};
+
+use eyre::{eyre, Result};
+use serde_json::{json, Value};
+
+use super::{analysis::LoadedTargetState, verify::verify_driver_source};
+
+/// Pluggable backend for MCP tool execution (allows unit testing without disk fixtures).
+pub trait McpToolBackend {
+    fn allow_verify(&self) -> bool;
+    fn call_tool(&self, name: &str, args: &Value) -> Result<Value>;
+}
+
+/// Real backend backed by `LoadedTargetState` and `verify_driver_source`.
+pub struct TargetMcpBackend {
+    pub target: String,
+    pub allow_verify: bool,
+}
+
+impl TargetMcpBackend {
+    pub fn new(target: impl Into<String>, allow_verify: bool) -> Self {
+        Self {
+            target: target.into(),
+            allow_verify,
+        }
+    }
+}
+
+impl McpToolBackend for TargetMcpBackend {
+    fn allow_verify(&self) -> bool {
+        self.allow_verify
+    }
+
+    fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        match name {
+            "identify_bottleneck_branches" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                let max_remaining_jumps = args.get("max_remaining_jumps").and_then(|v| v.as_u64());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.clamp(1, 50) as usize)
+                    .unwrap_or(10);
+                let items = state.identify_bottlenecks(max_remaining_jumps, limit)?;
+                Ok(serde_json::to_value(items)?)
+            }
+            "find_nearest_path" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                let func_index = args
+                    .get("func_index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let query = args.get("query").and_then(|v| v.as_str());
+                let ctx = state.find_nearest_path(func_index, query)?;
+                Ok(serde_json::to_value(ctx)?)
+            }
+            "query_call_context" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                let func_index = args
+                    .get("func_index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let query = args.get("query").and_then(|v| v.as_str());
+                let max_neighbors = args
+                    .get("max_neighbors")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.clamp(1, 50) as usize)
+                    .unwrap_or(15);
+                let ctx = state.query_call_context(func_index, query, max_neighbors)?;
+                Ok(serde_json::to_value(ctx)?)
+            }
+            "query_api_gadgets" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                let filter = args.get("filter").and_then(|v| v.as_str());
+                let only_uncovered = args
+                    .get("only_uncovered")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.clamp(1, 200) as usize)
+                    .unwrap_or(50);
+                let apis = state.query_api_gadgets(filter, only_uncovered, limit);
+                Ok(serde_json::to_value(apis)?)
+            }
+            "get_coverage_summary" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                Ok(serde_json::to_value(state.coverage_summary())?)
+            }
+            "verify_driver_usability" => {
+                if !self.allow_verify {
+                    return Err(eyre!(
+                        "verify_driver_usability is disabled (start MCP server with --allow-verify)"
+                    ));
+                }
+                let code = args
+                    .get("driver_code")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| eyre!("Missing required string parameter `driver_code`"))?;
+                let check_new_coverage = args
+                    .get("check_new_coverage")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let report = verify_driver_source(&self.target, code, check_new_coverage)?;
+                Ok(serde_json::to_value(report)?)
+            }
+            other => Err(eyre!("Unknown AgentGen MCP tool: {}", other)),
+        }
+    }
+}
+
+pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "name": "identify_bottleneck_branches",
+            "description": "Retrieve ranked uncovered bottleneck functions/branches from AgentGen's static+dynamic path-aware analysis (Algorithm 1: ordered by entry distance, remaining jumps, and coverage gain).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_remaining_jumps": {
+                        "type": "integer",
+                        "description": "Optional upper bound on remaining uncovered branch jumps."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of ranked bottleneck candidates to return (1-50, default 10)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "find_nearest_path",
+            "description": "Retrieve the nearest matched path prefix (pi_ref), remaining uncovered branch conditions Delta(d_ref, pi_b), call chain from LLVMFuzzerTestOneInput, and executable reference driver (d_ref) for a bottleneck function.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "func_index": {
+                        "type": "integer",
+                        "description": "Instrumented function index of the target bottleneck."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Function name or signature substring if func_index is unknown."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "query_call_context",
+            "description": "Inspect static callers, callees, dynamic coverage status, and source code of an instrumented function in the target library.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "func_index": {
+                        "type": "integer",
+                        "description": "Instrumented function index."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Function name or signature substring."
+                    },
+                    "max_neighbors": {
+                        "type": "integer",
+                        "description": "Max callers/callees to return (default 15)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "query_api_gadgets",
+            "description": "List exported public library APIs (gadgets) with signatures and optional coverage status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter on API name or signature."
+                    },
+                    "only_uncovered": {
+                        "type": "boolean",
+                        "description": "If true, only return APIs not yet covered by existing drivers."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max APIs to return (default 50)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "get_coverage_summary",
+            "description": "Get overall branch coverage, API coverage, instrumented function coverage, and bottleneck count for the current target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ];
+
+    if allow_verify {
+        tools.push(json!({
+            "name": "verify_driver_usability",
+            "description": "Run AgentGen's staged verification pipeline (syntax/link -> sanitizer execute -> short fuzz -> optional observer new-branch check) on candidate C/C++ fuzz driver code.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["driver_code"],
+                "properties": {
+                    "driver_code": {
+                        "type": "string",
+                        "description": "Complete C/C++ fuzz driver source containing LLVMFuzzerTestOneInput."
+                    },
+                    "check_new_coverage": {
+                        "type": "boolean",
+                        "description": "Whether to also check if the driver increases branch coverage over the persisted observer (default false)."
+                    }
+                }
+            }
+        }));
+    }
+
+    tools
+}
+
+/// Handle a single JSON-RPC 2.0 request. Returns `None` for notifications (no `id`).
+pub fn handle_jsonrpc_message<B: McpToolBackend>(msg: &Value, backend: &B) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = match msg.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            return id.map(|req_id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32600, "message": "Invalid Request: missing method" }
+                })
+            });
+        }
+    };
+
+    // Notifications have no id and expect no response.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let req_id = id.unwrap();
+
+    let response = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "agentgen",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": list_tools_schema(backend.allow_verify())
+            }
+        }),
+        "tools/call" => {
+            let params = msg.get("params").unwrap_or(&Value::Null);
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            match backend.call_tool(tool_name, args) {
+                Ok(data) => {
+                    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    })
+                }
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("Error: {}", err) }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {}", other)
+            }
+        }),
+    };
+
+    Some(response)
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP server loop over arbitrary reader/writer streams.
+pub fn serve_stdio_loop<R: BufRead, W: Write, B: McpToolBackend>(
+    reader: R,
+    mut writer: W,
+    backend: &B,
+) -> Result<()> {
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+                });
+                writeln!(writer, "{}", serde_json::to_string(&err_resp)?)?;
+                writer.flush()?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_jsonrpc_message(&msg, backend) {
+            writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}

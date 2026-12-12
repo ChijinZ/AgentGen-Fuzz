@@ -52,6 +52,36 @@ pub const MAX_REFINE_ITERATION: u64 = 10;
 pub const MAX_NEW_DRIVER_FOR_UNCOVERED_APIS: u64 = 30;
 pub const MAX_RETRY_FOR_UNCOVERED_APIS: u64 = 5;
 
+fn env_u64_or(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+pub fn get_normal_fuzz_timeout_secs() -> u64 {
+    env_u64_or("AGENTGEN_NORMAL_FUZZ_TIMEOUT_SECS", NORMAL_FUZZ_TIME_OUT)
+}
+
+pub fn get_new_driver_fuzz_timeout_secs() -> u64 {
+    env_u64_or("AGENTGEN_NEW_DRIVER_FUZZ_TIMEOUT_SECS", NEW_DRIVER_FUZZ_TIME_OUT)
+}
+
+pub fn get_max_refine_iteration() -> u64 {
+    env_u64_or("AGENTGEN_MAX_REFINE_ITERATION", MAX_REFINE_ITERATION)
+}
+
+pub fn get_useful_bottleneck_threshold() -> u64 {
+    env_u64_or("AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD", USEFUL_BOTTLENECK_THRESHOLD)
+}
+
+pub fn get_max_new_driver_for_uncovered_apis() -> u64 {
+    env_u64_or(
+        "AGENTGEN_MAX_NEW_DRIVER_FOR_UNCOVERED_APIS",
+        MAX_NEW_DRIVER_FOR_UNCOVERED_APIS,
+    )
+}
+
 // Global concurrency limit for parallel LLM requests
 pub const MAX_LLM_REQUEST_PAR_N: usize = 30;
 
@@ -192,6 +222,20 @@ pub async fn generate_driver_for_bottleneck(
     last_error_program: &Option<String>,
     last_thought: &Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
+    if config::is_provider_opencode() {
+        return crate::agentgen::refiner_bridge::generate_driver_for_bottleneck_with_opencode(
+            bottleneck_function,
+            static_info,
+            driver_path_cc,
+            driver_path_c,
+            prompt_record_file,
+            last_error_msg,
+            last_error_program,
+            last_thought,
+        )
+        .await;
+    }
+
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 
@@ -764,6 +808,25 @@ fn is_easy_to_cover_via_llm(
     monitor: &MyInstrumentationMonitor,
     prompt_record_file: &mut std::fs::File,
 ) -> Result<(bool, String), RefineError> {
+    if config::is_provider_opencode() {
+        let driver_path_cc = monitor
+            .get_driver_file_path_for_monitor(bottleneck_function.most_relevant_driver_id, &None);
+        let driver_path_c = monitor.get_driver_file_path_for_monitor(
+            bottleneck_function.most_relevant_driver_id,
+            &Some("c".to_string()),
+        );
+        let rt = get_shared_runtime();
+        return rt.block_on(
+            crate::agentgen::refiner_bridge::evaluate_bottleneck_feasibility_with_opencode(
+                bottleneck_function,
+                static_info,
+                driver_path_cc,
+                driver_path_c,
+                prompt_record_file,
+            ),
+        );
+    }
+
     let project_name: String = get_library_name();
     let bottleneck_func_signature: &str = &bottleneck_function.function.signature;
 

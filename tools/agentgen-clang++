@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+export AGENTGEN_REAL_CLANG="${AGENTGEN_REAL_CLANGXX:-clang++}"
+exec "$script_dir/agentgen-clang" "$@"

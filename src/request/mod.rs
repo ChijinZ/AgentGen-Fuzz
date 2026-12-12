@@ -9,6 +9,7 @@ use self::prompt::Prompt;
 
 pub mod openai;
 pub mod dmx;
+pub mod opencode;
 pub mod prompt;
 
 pub trait Handler {
@@ -35,14 +36,20 @@ pub fn create_handler() -> Box<dyn Handler> {
     } else if config::is_provider_openai() {
         log::info!("Creating OpenAI handler");
         Box::<openai::OpenAIHanler>::default()
+    } else if config::is_provider_opencode() {
+        log::info!("Creating OpenCode handler");
+        Box::<opencode::OpenCodeHandler>::default()
     } else {
         let provider = config::get_llm_provider();
-        panic!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider);
+        panic!(
+            "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+            provider
+        );
     }
 }
 
 /// Create a chat request using the configured LLM provider
-/// This function automatically delegates to the appropriate provider (OpenAI or DMX)
+/// This function automatically delegates to the appropriate provider (OpenAI, DMX, or OpenCode)
 /// based on the PROVIDER environment variable.
 /// Uses the default model configured for the provider.
 pub fn create_chat_request(
@@ -56,14 +63,20 @@ pub fn create_chat_request(
     } else if config::is_provider_openai() {
         let model = config::get_openai_model_name();
         openai::create_chat_request(model, msgs, stop, response_format)
+    } else if config::is_provider_opencode() {
+        let model = config::get_opencode_model().unwrap_or_else(|| "opencode-default".to_string());
+        opencode::create_chat_request(model, msgs, stop, response_format)
     } else {
         let provider = config::get_llm_provider();
-        Err(eyre::eyre!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider))
+        Err(eyre::eyre!(
+            "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+            provider
+        ))
     }
 }
 
 /// Create a chat request with a specific model name using the configured LLM provider
-/// This function automatically delegates to the appropriate provider (OpenAI or DMX)
+/// This function automatically delegates to the appropriate provider (OpenAI, DMX, or OpenCode)
 /// based on the PROVIDER environment variable.
 pub fn create_chat_request_with_model(
     model: String,
@@ -75,14 +88,19 @@ pub fn create_chat_request_with_model(
         dmx::create_chat_request(model, msgs, stop, response_format)
     } else if config::is_provider_openai() {
         openai::create_chat_request(model, msgs, stop, response_format)
+    } else if config::is_provider_opencode() {
+        opencode::create_chat_request(model, msgs, stop, response_format)
     } else {
         let provider = config::get_llm_provider();
-        Err(eyre::eyre!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider))
+        Err(eyre::eyre!(
+            "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+            provider
+        ))
     }
 }
 
 /// Get a chat response using the configured LLM provider
-/// This function automatically delegates to the appropriate provider (OpenAI or DMX)
+/// This function automatically delegates to the appropriate provider (OpenAI, DMX, or OpenCode)
 /// based on the PROVIDER environment variable.
 pub async fn get_chat_response(
     request: CreateChatCompletionRequest,
@@ -91,9 +109,14 @@ pub async fn get_chat_response(
         dmx::get_chat_response(request).await
     } else if config::is_provider_openai() {
         openai::get_chat_response(request).await
+    } else if config::is_provider_opencode() {
+        opencode::get_chat_response(request).await
     } else {
         let provider = config::get_llm_provider();
-        Err(eyre::eyre!("Unknown provider: {}. Supported: 'openai', 'dmx'", provider))
+        Err(eyre::eyre!(
+            "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
+            provider
+        ))
     }
 }
 

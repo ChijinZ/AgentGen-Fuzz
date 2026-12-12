@@ -1,0 +1,613 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use eyre::{eyre, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config,
+    deopt::Deopt,
+    dynamic_analysis_helper::{
+        get_code_between_lines, BottleneckFunction, DynamicInfoForAnalysis, InstrumentedFunction,
+        MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, StaticInfoFromInstrumentation,
+    },
+    feedback::observer::Observer,
+    program::gadget::get_func_gadgets,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchConditionView {
+    pub jump_id: usize,
+    pub line: u64,
+    pub col: u64,
+    pub required_direction: String,
+    pub source_line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BottleneckCandidateView {
+    pub func_index: usize,
+    pub name: String,
+    pub signature: String,
+    pub file_path: String,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub entry_distance: u64,
+    pub remaining_jumps: u64,
+    pub coverage_gain_lines: u64,
+    pub most_relevant_driver_id: usize,
+    pub most_relevant_caller_id: usize,
+    pub most_relevant_caller_signature: Option<String>,
+    pub most_relevant_api_id: usize,
+    pub most_relevant_api_signature: Option<String>,
+    pub uncovered_branch_conditions: Vec<BranchConditionView>,
+    pub thought: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NearestPathContext {
+    pub target_func_index: usize,
+    pub target_signature: String,
+    pub target_file_path: String,
+    pub entry_distance: u64,
+    pub matched_prefix_jumps: usize,
+    pub total_path_jumps: usize,
+    pub remaining_jumps: u64,
+    pub call_chain_from_entry: Vec<String>,
+    pub reference_driver_id: usize,
+    pub reference_driver_path: Option<String>,
+    pub reference_driver_code: Option<String>,
+    pub caller_signature: Option<String>,
+    pub caller_file_path: Option<String>,
+    pub caller_source: Option<String>,
+    pub uncovered_branch_conditions: Vec<BranchConditionView>,
+    pub path_source_snippets: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedFuncView {
+    pub func_index: usize,
+    pub name: String,
+    pub signature: String,
+    pub file_path: String,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub covered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallContextView {
+    pub function: RelatedFuncView,
+    pub source_code: String,
+    pub callers: Vec<RelatedFuncView>,
+    pub callees: Vec<RelatedFuncView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiGadgetView {
+    pub name: String,
+    pub signature: String,
+    pub covered: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverageSummaryView {
+    pub project: String,
+    pub observer_covered_branches: usize,
+    pub observer_total_branches: usize,
+    pub api_total: usize,
+    pub api_covered: usize,
+    pub api_uncovered: usize,
+    pub instrumented_functions_total: usize,
+    pub instrumented_functions_covered: usize,
+    pub persisted_bottlenecks_count: usize,
+}
+
+/// Extract the uncovered suffix branch conditions Δ(d, π) along `bottleneck.most_relevant_path`.
+pub fn extract_uncovered_branch_conditions(
+    bottleneck: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+) -> Vec<BranchConditionView> {
+    let total = bottleneck.most_relevant_path.len();
+    let remaining = bottleneck.number_of_uncover_jumps_along_the_path as usize;
+    let covered_prefix = total.saturating_sub(remaining);
+
+    let caller_file = static_info
+        .funcs
+        .get(bottleneck.most_relevant_caller_id)
+        .map(|f| f.file_path.as_str())
+        .unwrap_or("");
+
+    let mut out = Vec::new();
+    for (idx, jump) in bottleneck.most_relevant_path.iter().enumerate() {
+        if idx < covered_prefix {
+            continue;
+        }
+        if let Some(jinfo) = static_info.jumps.get(jump.jump_id) {
+            let file_for_line = static_info
+                .funcs
+                .get(jinfo.func_index)
+                .map(|f| f.file_path.as_str())
+                .filter(|p| !p.is_empty())
+                .unwrap_or(caller_file);
+            let source_line = if !file_for_line.is_empty() && Path::new(file_for_line).exists() {
+                get_code_between_lines(file_for_line, jinfo.line, jinfo.line)
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            out.push(BranchConditionView {
+                jump_id: jump.jump_id,
+                line: jinfo.line,
+                col: jinfo.col,
+                required_direction: if jump.jump_direction == 1 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                },
+                source_line,
+            });
+        }
+    }
+    out
+}
+
+/// Convert a `BottleneckFunction` into a serializable candidate view.
+pub fn bottleneck_to_view(
+    b: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+) -> BottleneckCandidateView {
+    let caller_sig = static_info
+        .funcs
+        .get(b.most_relevant_caller_id)
+        .map(|f| f.signature.clone());
+    let api_sig = static_info
+        .funcs
+        .get(b.most_relevant_api_id)
+        .map(|f| f.signature.clone());
+    BottleneckCandidateView {
+        func_index: b.function.func_index,
+        name: b.function.name.clone(),
+        signature: b.function.signature.clone(),
+        file_path: b.function.file_path.clone(),
+        start_line: b.function.start_line,
+        end_line: b.function.end_line,
+        entry_distance: b.distance_to_main_entry,
+        remaining_jumps: b.number_of_uncover_jumps_along_the_path,
+        coverage_gain_lines: b.number_of_lines_this_func_will_increase,
+        most_relevant_driver_id: b.most_relevant_driver_id,
+        most_relevant_caller_id: b.most_relevant_caller_id,
+        most_relevant_caller_signature: caller_sig,
+        most_relevant_api_id: b.most_relevant_api_id,
+        most_relevant_api_signature: api_sig,
+        uncovered_branch_conditions: extract_uncovered_branch_conditions(b, static_info),
+        thought: b.thought_of_cover_it.clone(),
+    }
+}
+
+/// Paper Algorithm 1 (`IdentifyBottleneckBranches`): rank bottleneck candidates by
+/// (entry_distance ASC, remaining_jumps ASC, coverage_gain DESC), optionally filtering
+/// by max remaining jumps and limiting to top-K.
+pub fn rank_bottleneck_candidates(
+    bottlenecks: &[BottleneckFunction],
+    static_info: &StaticInfoFromInstrumentation,
+    max_remaining_jumps: Option<u64>,
+    limit: usize,
+) -> Vec<BottleneckCandidateView> {
+    let mut filtered: Vec<&BottleneckFunction> = bottlenecks
+        .iter()
+        .filter(|b| {
+            max_remaining_jumps
+                .map(|thr| b.number_of_uncover_jumps_along_the_path <= thr)
+                .unwrap_or(true)
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.distance_to_main_entry
+            .cmp(&b.distance_to_main_entry)
+            .then_with(|| {
+                a.number_of_uncover_jumps_along_the_path
+                    .cmp(&b.number_of_uncover_jumps_along_the_path)
+            })
+            .then_with(|| {
+                b.number_of_lines_this_func_will_increase
+                    .cmp(&a.number_of_lines_this_func_will_increase)
+            })
+    });
+
+    filtered
+        .into_iter()
+        .take(limit)
+        .map(|b| bottleneck_to_view(b, static_info))
+        .collect()
+}
+
+/// Paper Algorithm 1 (`FindNearestPath`): retrieve the nearest matched path prefix π_ref,
+/// remaining uncovered branch conditions Δ(d_ref, π_b), and executable reference driver d_ref.
+pub fn build_nearest_path_context(
+    bottleneck: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    driver_path_cc: Option<PathBuf>,
+    driver_path_c: Option<PathBuf>,
+) -> NearestPathContext {
+    let total_path_jumps = bottleneck.most_relevant_path.len();
+    let remaining_jumps = bottleneck.number_of_uncover_jumps_along_the_path;
+    let matched_prefix_jumps = total_path_jumps.saturating_sub(remaining_jumps as usize);
+
+    let resolved_driver_path = driver_path_cc
+        .filter(|p| p.exists())
+        .or_else(|| driver_path_c.filter(|p| p.exists()));
+    let reference_driver_code = resolved_driver_path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+
+    let caller = static_info.funcs.get(bottleneck.most_relevant_caller_id);
+    let caller_source = caller.and_then(|c| {
+        if Path::new(&c.file_path).exists() && c.end_line >= c.start_line {
+            Some(get_code_between_lines(&c.file_path, c.start_line, c.end_line))
+        } else {
+            None
+        }
+    });
+
+    let path_source_snippets = bottleneck
+        .function_source_code
+        .as_ref()
+        .map(|v| {
+            v.iter()
+                .map(|(fname, lines)| (fname.clone(), lines.join("\n")))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    NearestPathContext {
+        target_func_index: bottleneck.function.func_index,
+        target_signature: bottleneck.function.signature.clone(),
+        target_file_path: bottleneck.function.file_path.clone(),
+        entry_distance: bottleneck.distance_to_main_entry,
+        matched_prefix_jumps,
+        total_path_jumps,
+        remaining_jumps,
+        call_chain_from_entry: bottleneck
+            .path_from_main_entry
+            .clone()
+            .unwrap_or_default(),
+        reference_driver_id: bottleneck.most_relevant_driver_id,
+        reference_driver_path: resolved_driver_path.map(|p| p.to_string_lossy().to_string()),
+        reference_driver_code,
+        caller_signature: caller.map(|c| c.signature.clone()),
+        caller_file_path: caller.map(|c| c.file_path.clone()),
+        caller_source,
+        uncovered_branch_conditions: extract_uncovered_branch_conditions(bottleneck, static_info),
+        path_source_snippets,
+    }
+}
+
+fn to_related_func(
+    f: &InstrumentedFunction,
+    dynamic_info: Option<&DynamicInfoForAnalysis>,
+) -> RelatedFuncView {
+    let covered = dynamic_info
+        .map(|d| d.is_function_covered(f.func_index))
+        .unwrap_or(false);
+    RelatedFuncView {
+        func_index: f.func_index,
+        name: f.name.clone(),
+        signature: f.signature.clone(),
+        file_path: f.file_path.clone(),
+        start_line: f.start_line,
+        end_line: f.end_line,
+        covered,
+    }
+}
+
+/// Query static callers, callees, coverage status, and source code for a function by index or name/signature substring.
+pub fn query_call_context_in_memory(
+    static_info: &StaticInfoFromInstrumentation,
+    dynamic_info: Option<&DynamicInfoForAnalysis>,
+    func_index: Option<usize>,
+    query: Option<&str>,
+    max_neighbors: usize,
+) -> Result<CallContextView> {
+    let target: &InstrumentedFunction = if let Some(idx) = func_index {
+        static_info
+            .funcs
+            .get(idx)
+            .ok_or_else(|| eyre!("Function index {} out of bounds", idx))?
+    } else if let Some(q) = query {
+        static_info
+            .funcs
+            .iter()
+            .find(|f| f.name == q || f.signature == q)
+            .or_else(|| {
+                static_info
+                    .funcs
+                    .iter()
+                    .find(|f| f.signature.contains(q) || f.name.contains(q))
+            })
+            .ok_or_else(|| eyre!("No instrumented function matching `{}`", q))?
+    } else {
+        return Err(eyre!("Provide either `func_index` or `query`"));
+    };
+
+    let caller_ids: HashSet<usize> = static_info.get_callers_ids(target.func_index);
+    let callee_ids: HashSet<usize> = static_info.get_callees_ids(target.func_index);
+
+    let mut callers: Vec<RelatedFuncView> = caller_ids
+        .into_iter()
+        .filter_map(|id| static_info.funcs.get(id))
+        .map(|f| to_related_func(f, dynamic_info))
+        .collect();
+    callers.sort_by(|a, b| b.covered.cmp(&a.covered).then_with(|| a.func_index.cmp(&b.func_index)));
+    callers.truncate(max_neighbors);
+
+    let mut callees: Vec<RelatedFuncView> = callee_ids
+        .into_iter()
+        .filter_map(|id| static_info.funcs.get(id))
+        .map(|f| to_related_func(f, dynamic_info))
+        .collect();
+    callees.sort_by(|a, b| b.covered.cmp(&a.covered).then_with(|| a.func_index.cmp(&b.func_index)));
+    callees.truncate(max_neighbors);
+
+    let source_code = if !target.file_path.is_empty()
+        && Path::new(&target.file_path).exists()
+        && target.end_line >= target.start_line
+    {
+        get_code_between_lines(&target.file_path, target.start_line, target.end_line)
+    } else {
+        String::new()
+    };
+
+    Ok(CallContextView {
+        function: to_related_func(target, dynamic_info),
+        source_code,
+        callers,
+        callees,
+    })
+}
+
+/// Loaded target artifacts from `output/<target>/misc/`.
+pub struct LoadedTargetState {
+    pub deopt: Deopt,
+    pub misc_dir: PathBuf,
+    pub monitor: Option<MyInstrumentationMonitor>,
+    pub bottlenecks: Vec<BottleneckFunction>,
+    pub observer: Option<Observer>,
+}
+
+impl LoadedTargetState {
+    pub fn load(target: &str) -> Result<Self> {
+        // Ensure CONFIG_INSTANCE is initialized for library helpers that read target name.
+        if config::CONFIG_INSTANCE.get().is_none() {
+            let cfg = config::Config {
+                target: target.to_string(),
+                n_sample: 1,
+                temperature: 0.9,
+                disable_power_schedule: false,
+                fuzz_round_succ: 1,
+                fuzz_converge_round: 10,
+                query_budget: 5.0,
+                cores: 1,
+                max_cores: 0,
+                exponent_branch: false,
+                recheck: false,
+                fuzzer_run: false,
+                refine_drivers_dir: None,
+            };
+            let _ = config::CONFIG_INSTANCE.set(std::sync::RwLock::new(cfg));
+        }
+
+        let deopt = Deopt::new(target.to_string())?;
+        let misc_dir = deopt.get_library_misc_dir()?;
+        let storage = MiscStorage::new(misc_dir.clone());
+
+        let monitor_json = misc_dir.join("monitor.json");
+        let monitor_legacy = misc_dir.join(format!("{}_monitor", target));
+        let monitor = if monitor_json.exists() {
+            Some(MyInstrumentationMonitor::load_from_file(&monitor_json))
+        } else if monitor_legacy.exists() {
+            Some(MyInstrumentationMonitor::load_from_file(&monitor_legacy))
+        } else {
+            None
+        };
+
+        let bottlenecks = if storage.bottleneck_path().exists() {
+            let mut heap: MinBinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
+            let mut vec = Vec::new();
+            while let Some(b) = heap.pop_min() {
+                vec.push(b);
+            }
+            vec
+        } else {
+            Vec::new()
+        };
+
+        let observer_final = misc_dir.join("observer_final.json");
+        let observer_default = misc_dir.join("observer");
+        let observer = if observer_final.exists() {
+            Observer::load_from_path(&observer_final).ok()
+        } else if observer_default.exists() {
+            Observer::load_from_path(&observer_default).ok()
+        } else {
+            None
+        };
+
+        Ok(Self {
+            deopt,
+            misc_dir,
+            monitor,
+            bottlenecks,
+            observer,
+        })
+    }
+
+    pub fn identify_bottlenecks(
+        &self,
+        max_remaining_jumps: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<BottleneckCandidateView>> {
+        let monitor = self
+            .monitor
+            .as_ref()
+            .ok_or_else(|| eyre!("No instrumentation monitor found in {:?}", self.misc_dir))?;
+        let static_info = monitor.static_info.lock().unwrap();
+        Ok(rank_bottleneck_candidates(
+            &self.bottlenecks,
+            &static_info,
+            max_remaining_jumps,
+            limit,
+        ))
+    }
+
+    pub fn find_nearest_path(
+        &self,
+        func_index: Option<usize>,
+        query: Option<&str>,
+    ) -> Result<NearestPathContext> {
+        let monitor = self
+            .monitor
+            .as_ref()
+            .ok_or_else(|| eyre!("No instrumentation monitor found in {:?}", self.misc_dir))?;
+        let static_info = monitor.static_info.lock().unwrap();
+
+        let bottleneck = if let Some(idx) = func_index {
+            self.bottlenecks
+                .iter()
+                .find(|b| b.function.func_index == idx)
+                .ok_or_else(|| eyre!("Bottleneck func_index {} not found", idx))?
+        } else if let Some(q) = query {
+            self.bottlenecks
+                .iter()
+                .find(|b| {
+                    b.function.name == q
+                        || b.function.signature == q
+                        || b.function.signature.contains(q)
+                        || b.function.name.contains(q)
+                })
+                .ok_or_else(|| eyre!("Bottleneck matching `{}` not found", q))?
+        } else {
+            self.bottlenecks
+                .first()
+                .ok_or_else(|| eyre!("No persisted bottlenecks available"))?
+        };
+
+        let cc = monitor.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);
+        let c = monitor.get_driver_file_path_for_monitor(
+            bottleneck.most_relevant_driver_id,
+            &Some("c".to_string()),
+        );
+        Ok(build_nearest_path_context(
+            bottleneck,
+            &static_info,
+            Some(cc),
+            Some(c),
+        ))
+    }
+
+    pub fn query_call_context(
+        &self,
+        func_index: Option<usize>,
+        query: Option<&str>,
+        max_neighbors: usize,
+    ) -> Result<CallContextView> {
+        let monitor = self
+            .monitor
+            .as_ref()
+            .ok_or_else(|| eyre!("No instrumentation monitor found in {:?}", self.misc_dir))?;
+        let static_info = monitor.static_info.lock().unwrap();
+        let dynamic_info = monitor.dynamic_info.lock().unwrap();
+        query_call_context_in_memory(
+            &static_info,
+            Some(&dynamic_info),
+            func_index,
+            query,
+            max_neighbors,
+        )
+    }
+
+    pub fn query_api_gadgets(
+        &self,
+        filter: Option<&str>,
+        only_uncovered: bool,
+        limit: usize,
+    ) -> Vec<ApiGadgetView> {
+        let api_status: HashMap<String, bool> = self
+            .observer
+            .as_ref()
+            .map(|o| o.get_api_covered_status())
+            .unwrap_or_default();
+
+        let filter_lower = filter.map(|s| s.to_ascii_lowercase());
+        let mut results: Vec<ApiGadgetView> = Vec::new();
+        for g in get_func_gadgets().iter() {
+            let name = g.get_func_name().to_string();
+            let sig = g.gen_signature();
+            let covered = api_status.get(&name).copied();
+            if only_uncovered && covered == Some(true) {
+                continue;
+            }
+            if let Some(ref f) = filter_lower {
+                if !name.to_ascii_lowercase().contains(f) && !sig.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+            results.push(ApiGadgetView {
+                name,
+                signature: sig,
+                covered,
+            });
+            if results.len() >= limit {
+                break;
+            }
+        }
+        results
+    }
+
+    pub fn coverage_summary(&self) -> CoverageSummaryView {
+        let (observer_covered_branches, observer_total_branches) = self
+            .observer
+            .as_ref()
+            .map(|o| o.get_global_branches().compute_branch_coverage())
+            .unwrap_or((0, 0));
+
+        let api_status = self
+            .observer
+            .as_ref()
+            .map(|o| o.get_api_covered_status())
+            .unwrap_or_default();
+        let api_total = api_status.len();
+        let api_covered = api_status.values().filter(|&&v| v).count();
+        let api_uncovered = api_total.saturating_sub(api_covered);
+
+        let (instrumented_functions_total, instrumented_functions_covered) =
+            if let Some(mon) = &self.monitor {
+                let s = mon.static_info.lock().unwrap();
+                let d = mon.dynamic_info.lock().unwrap();
+                let total = s.funcs.len();
+                let covered = s
+                    .funcs
+                    .iter()
+                    .filter(|f| d.is_function_covered(f.func_index))
+                    .count();
+                (total, covered)
+            } else {
+                (0, 0)
+            };
+
+        CoverageSummaryView {
+            project: self.deopt.project_name.clone(),
+            observer_covered_branches,
+            observer_total_branches,
+            api_total,
+            api_covered,
+            api_uncovered,
+            instrumented_functions_total,
+            instrumented_functions_covered,
+            persisted_bottlenecks_count: self.bottlenecks.len(),
+        }
+    }
+}

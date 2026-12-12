@@ -51,8 +51,7 @@ function build_oss_fuzz() {
             cms_overwrite_transform_fuzzer \
             cms_transform_all_fuzzer       \
             cms_profile_fuzzer             \
-            cms_universal_transform_fuzzer \
-            cms_transform_extended_fuzzer"
+            cms_universal_transform_fuzzer"
 
     for F in $FUZZERS; do
         $CC $CFLAGS -c -Iinclude \
