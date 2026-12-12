@@ -19,6 +19,10 @@ use crate::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchConditionView {
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub source_context: String,
     pub jump_id: usize,
     pub line: u64,
     pub col: u64,
@@ -28,6 +32,8 @@ pub struct BranchConditionView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckCandidateView {
+    #[serde(default)]
+    pub target_kind: String,
     pub func_index: usize,
     pub name: String,
     pub signature: String,
@@ -48,6 +54,10 @@ pub struct BottleneckCandidateView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NearestPathContext {
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_function_preview: String,
     pub target_func_index: usize,
     pub target_signature: String,
     pub target_file_path: String,
@@ -109,6 +119,27 @@ pub struct CoverageSummaryView {
     pub persisted_bottlenecks_count: usize,
 }
 
+/// Numbered source excerpts preserve the original condition and make the exact
+/// branch location reviewable even when the model never invokes a source tool.
+fn source_excerpt(file: &str, start: u64, end: u64) -> String {
+    if end < start.max(1) {
+        return String::new();
+    }
+    std::fs::read_to_string(file)
+        .ok()
+        .map(|source| {
+            source
+                .lines()
+                .enumerate()
+                .skip(start.max(1).saturating_sub(1) as usize)
+                .take(end.saturating_sub(start.max(1)).saturating_add(1) as usize)
+                .map(|(idx, line)| format!("{:>5} | {}", idx + 1, line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 /// Extract the uncovered suffix branch conditions Δ(d, π) along `bottleneck.most_relevant_path`.
 pub fn extract_uncovered_branch_conditions(
     bottleneck: &BottleneckFunction,
@@ -144,6 +175,12 @@ pub fn extract_uncovered_branch_conditions(
                 String::new()
             };
             out.push(BranchConditionView {
+                file_path: file_for_line.to_string(),
+                source_context: source_excerpt(
+                    file_for_line,
+                    jinfo.line.saturating_sub(10).max(1),
+                    jinfo.line.saturating_add(10),
+                ),
                 jump_id: jump.jump_id,
                 line: jinfo.line,
                 col: jinfo.col,
@@ -179,6 +216,7 @@ pub fn bottleneck_to_view(
         .get(b.most_relevant_api_id)
         .map(|f| f.signature.clone());
     BottleneckCandidateView {
+        target_kind: b.target_kind().to_string(),
         func_index: b.function.func_index,
         name: b.function.name.clone(),
         signature: b.function.signature.clone(),
@@ -265,6 +303,17 @@ pub fn build_nearest_path_context(
         .unwrap_or_default();
 
     NearestPathContext {
+        target_kind: bottleneck.target_kind().to_string(),
+        target_function_preview: source_excerpt(
+            &bottleneck.function.file_path,
+            bottleneck.function.start_line.max(1),
+            bottleneck
+                .function
+                .start_line
+                .max(1)
+                .saturating_add(34)
+                .min(bottleneck.function.end_line),
+        ),
         target_func_index: bottleneck.function.func_index,
         target_signature: bottleneck.function.signature.clone(),
         target_file_path: bottleneck.function.file_path.clone(),
@@ -380,7 +429,8 @@ pub struct LoadedTargetState {
 }
 
 impl LoadedTargetState {
-    pub fn load(target: &str) -> Result<Self> {
+    /// Load build configuration without reading or validating coverage/checkpoint artifacts.
+    pub fn load_build(target: &str) -> Result<(Deopt, PathBuf)> {
         // Ensure CONFIG_INSTANCE is initialized for library helpers that read target name.
         if config::CONFIG_INSTANCE.get().is_none() {
             let cfg = config::Config {
@@ -401,8 +451,13 @@ impl LoadedTargetState {
             let _ = config::CONFIG_INSTANCE.set(std::sync::RwLock::new(cfg));
         }
 
-        let mut deopt = Deopt::new(target.to_string())?;
+        let deopt = Deopt::new(target.to_string())?;
         let misc_dir = deopt.get_library_misc_dir()?;
+        Ok((deopt, misc_dir))
+    }
+
+    pub fn load(target: &str) -> Result<Self> {
+        let (mut deopt, misc_dir) = Self::load_build(target)?;
         let storage = MiscStorage::new(misc_dir.clone());
 
         let checkpoint = crate::refiner::state::Checkpoint::load_validated(&misc_dir)?;
@@ -459,34 +514,50 @@ impl LoadedTargetState {
         func_index: Option<usize>,
         query: Option<&str>,
     ) -> Result<NearestPathContext> {
+        self.find_nearest_path_for_jump(func_index, query, None)
+    }
+
+    /// Select a specific intra-procedural frontier when a function has several.
+    pub fn find_nearest_path_for_jump(
+        &self,
+        func_index: Option<usize>,
+        query: Option<&str>,
+        jump_id: Option<usize>,
+    ) -> Result<NearestPathContext> {
         let monitor = self
             .monitor
             .as_ref()
             .ok_or_else(|| eyre!("No instrumentation monitor found in {:?}", self.misc_dir))?;
         let static_info = monitor.static_info.lock().unwrap();
 
-        let bottleneck = if let Some(idx) = func_index {
-            self.bottlenecks
-                .iter()
-                .find(|b| b.function.func_index == idx)
-                .ok_or_else(|| eyre!("Bottleneck func_index {} not found", idx))?
-        } else if let Some(q) = query {
-            self.bottlenecks
-                .iter()
-                .find(|b| {
-                    b.function.name == q
-                        || b.function.signature == q
-                        || b.function.signature.contains(q)
-                        || b.function.name.contains(q)
-                })
-                .ok_or_else(|| eyre!("Bottleneck matching `{}` not found", q))?
-        } else {
-            self.bottlenecks
-                .first()
-                .ok_or_else(|| eyre!("No persisted bottlenecks available"))?
-        };
+        let bottleneck = self
+            .bottlenecks
+            .iter()
+            .filter(|b| {
+                jump_id
+                    .map(|id| b.most_relevant_path.iter().any(|jump| jump.jump_id == id))
+                    .unwrap_or(true)
+            })
+            .find(|b| {
+                if let Some(idx) = func_index {
+                    b.function.func_index == idx
+                } else if let Some(q) = query {
+                    b.function.name.contains(q) || b.function.signature.contains(q)
+                } else {
+                    true
+                }
+            })
+            .ok_or_else(|| {
+                eyre!(
+                    "No bottleneck matching func_index={:?}, query={:?}, jump_id={:?}",
+                    func_index,
+                    query,
+                    jump_id
+                )
+            })?;
 
-        let cc = monitor.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);
+        let cc =
+            monitor.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);
         let c = monitor.get_driver_file_path_for_monitor(
             bottleneck.most_relevant_driver_id,
             &Some("c".to_string()),

@@ -8,7 +8,7 @@ use eyre::Result;
 use prompt_fuzz::agentgen::{
     analysis::LoadedTargetState,
     mcp::{serve_stdio_loop, TargetMcpBackend},
-    verify::verify_driver_source,
+    verify::{verify_driver_source_with_mode, VerificationMode},
 };
 
 #[derive(Parser, Debug)]
@@ -53,6 +53,9 @@ enum Commands {
         func_index: Option<usize>,
         #[arg(long)]
         query: Option<String>,
+        /// Select the exact branch within a function with multiple frontiers.
+        #[arg(long)]
+        jump_id: Option<usize>,
     },
     /// Inspect static callers, callees, dynamic coverage, and source snippet of an instrumented function.
     QueryCallContext {
@@ -88,6 +91,9 @@ enum Commands {
         /// Path to the candidate C/C++ fuzz driver file.
         #[arg(long)]
         driver_file: PathBuf,
+        /// Verification depth; compile-only checks syntax/types and linking without execution.
+        #[arg(long, value_enum, default_value = "full")]
+        mode: VerificationMode,
         #[arg(long, default_value_t = false)]
         check_new_coverage: bool,
     },
@@ -122,9 +128,10 @@ fn main() -> Result<()> {
             target,
             func_index,
             query,
+            jump_id,
         } => {
             let state = LoadedTargetState::load(&target)?;
-            let ctx = state.find_nearest_path(func_index, query.as_deref())?;
+            let ctx = state.find_nearest_path_for_jump(func_index, query.as_deref(), jump_id)?;
             println!("{}", serde_json::to_string_pretty(&ctx)?);
         }
         Commands::QueryCallContext {
@@ -156,12 +163,45 @@ fn main() -> Result<()> {
             target,
             driver_file,
             check_new_coverage,
+            mode,
         } => {
             let code = std::fs::read_to_string(&driver_file)?;
-            let report = verify_driver_source(&target, &code, check_new_coverage)?;
+            let report = verify_driver_source_with_mode(&target, &code, check_new_coverage, mode)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_cli_keeps_full_default_and_accepts_compile_only() {
+        for (extra, expected) in [
+            (vec![], VerificationMode::Full),
+            (
+                vec!["--mode", "compile-only"],
+                VerificationMode::CompileOnly,
+            ),
+            (vec!["--mode", "full"], VerificationMode::Full),
+        ] {
+            let mut args = vec![
+                "agentgen_tool",
+                "verify-driver",
+                "--target",
+                "fixture",
+                "--driver-file",
+                "candidate.cc",
+            ];
+            args.extend(extra);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::VerifyDriver { mode, .. } = cli.command else {
+                panic!("wrong command")
+            };
+            assert_eq!(mode, expected);
+        }
+    }
 }

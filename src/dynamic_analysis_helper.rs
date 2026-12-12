@@ -70,6 +70,14 @@ pub fn get_max_refine_iteration() -> u64 {
     env_u64_or("AGENTGEN_MAX_REFINE_ITERATION", MAX_REFINE_ITERATION)
 }
 
+pub fn get_refine_rounds() -> usize {
+    env_u64_or("AGENTGEN_REFINE_ROUNDS", 1).clamp(1, 10) as usize
+}
+
+pub fn get_max_intra_per_func() -> usize {
+    env_u64_or("AGENTGEN_MAX_INTRA_PER_FUNC", 2).clamp(1, usize::MAX as u64) as usize
+}
+
 pub fn get_useful_bottleneck_threshold() -> u64 {
     env_u64_or("AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD", USEFUL_BOTTLENECK_THRESHOLD)
 }
@@ -171,8 +179,33 @@ pub async fn generate_driver_for_bottleneck(
     last_error_program: &Option<String>,
     last_thought: &Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
+    generate_driver_for_bottleneck_with_session(
+        bottleneck_function,
+        static_info,
+        driver_path_cc,
+        driver_path_c,
+        prompt_record_file,
+        last_error_msg,
+        last_error_program,
+        last_thought,
+        &mut None,
+    )
+    .await
+}
+
+pub async fn generate_driver_for_bottleneck_with_session(
+    bottleneck_function: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
+    prompt_record_file: &mut std::fs::File,
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+    last_thought: &Option<String>,
+    session_id: &mut Option<String>,
+) -> Result<DriverFromLLM, RefineError> {
     if config::is_provider_opencode() {
-        return crate::agentgen::refiner_bridge::generate_driver_for_bottleneck_with_opencode(
+        return crate::agentgen::refiner_bridge::generate_driver_for_bottleneck_with_opencode_session(
             bottleneck_function,
             static_info,
             driver_path_cc,
@@ -181,6 +214,7 @@ pub async fn generate_driver_for_bottleneck(
             last_error_msg,
             last_error_program,
             last_thought,
+            session_id,
         )
         .await;
     }
@@ -1157,6 +1191,111 @@ fn collect_branch_bottlenecks(
     result
 }
 
+/// Discover the one-flip frontier inside functions which already execute. Direction
+/// coverage is unioned across *all* drivers/APIs before declaring a direction absent.
+/// Keep the original jump ID/location: only the required direction is flipped.
+pub fn find_intraprocedural_branch_bottlenecks(
+    static_info: &StaticInfoFromInstrumentation,
+    dynamic_info: &DynamicInfoForAnalysis,
+) -> MinBinaryHeap<BottleneckFunction> {
+    let mut result = MinBinaryHeap::new();
+    let mut jumps_by_function: HashMap<usize, Vec<&InstrumentedJump>> = HashMap::new();
+    for jump in &static_info.jumps {
+        if matches!(jump.jump_type.as_str(), "if" | "br" | "branch" | "bool") {
+            jumps_by_function
+                .entry(jump.func_index)
+                .or_default()
+                .push(jump);
+        }
+    }
+    for function in &static_info.funcs {
+        let path = function.file_path.as_str();
+        if function.func_index == 0
+            || is_skip_func(function.func_index, static_info)
+            || function.name.starts_with("LLVMFuzzerTestOneInput")
+            || [
+                "/usr/include/",
+                "/usr/local/include/",
+                "/usr/lib/",
+                "/lib/clang/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+            || path.contains("/lib/clang/")
+        {
+            continue;
+        }
+        let Some(traces) = dynamic_info.traces_for_function.get(&function.func_index) else {
+            continue;
+        };
+        let Some(jumps) = jumps_by_function.get(&function.func_index) else {
+            continue;
+        };
+        // jump -> (true observed, false observed, deterministic reference driver/API)
+        let mut observed: HashMap<usize, (bool, bool, (usize, usize))> = HashMap::new();
+        for (trace, owners) in &traces.inner_map {
+            let Some(owner) = owners.iter().min().copied() else {
+                continue;
+            };
+            for hit in trace {
+                if hit.jump_true_count == 0 && hit.jump_false_count == 0 {
+                    continue;
+                }
+                let entry = observed.entry(hit.jump_id).or_insert((false, false, owner));
+                entry.0 |= hit.jump_true_count > 0;
+                entry.1 |= hit.jump_false_count > 0;
+                entry.2 = entry.2.min(owner);
+            }
+        }
+        let frontier: Vec<_> = jumps
+            .iter()
+            .filter_map(|jump| {
+                let &(hit_true, hit_false, owner) = observed.get(&jump.jump_id)?;
+                (hit_true != hit_false).then_some((*jump, i64::from(!hit_true), owner))
+            })
+            .collect();
+        if frontier.is_empty() {
+            continue;
+        }
+        let size = function
+            .end_line
+            .saturating_sub(function.start_line)
+            .saturating_add(1);
+        let missing = frontier.len() as u64;
+        // Estimate untested lines using the fraction of missing directions, while
+        // allowing both function size and the number of frontiers to affect rank.
+        let gain = size
+            .saturating_mul(missing)
+            .checked_div(jumps.len() as u64 + missing)
+            .unwrap_or(0)
+            .max(missing)
+            .min(size)
+            .max(1);
+        let (distance, chain, source) =
+            get_distance_from_main_entry(function.func_index, static_info, dynamic_info);
+        for (jump, required_direction, (driver_id, api_id)) in frontier {
+            result.push(BottleneckFunction {
+                function: function.clone(),
+                most_relevant_driver_id: driver_id,
+                most_relevant_api_id: api_id,
+                most_relevant_caller_id: function.func_index,
+                most_relevant_path: vec![ConditionalJump {
+                    jump_id: jump.jump_id,
+                    jump_type: jump.jump_type.clone(),
+                    jump_direction: required_direction,
+                }],
+                number_of_uncover_jumps_along_the_path: 1,
+                number_of_lines_this_func_will_increase: gain,
+                thought_of_cover_it: None,
+                distance_to_main_entry: distance,
+                path_from_main_entry: chain.clone(),
+                function_source_code: source.clone(),
+            });
+        }
+    }
+    result
+}
+
 /// return a prior queue of bottleneck functions
 pub fn find_bottleneck_functions(
     inspector: &OSSFuzzIntrospector,
@@ -1164,6 +1303,25 @@ pub fn find_bottleneck_functions(
     branch_distance_threshold: u64,
     useful_bottleneck_theshold: u64,
     prompt_record_file: &mut std::fs::File,
+) -> MinBinaryHeap<BottleneckFunction> {
+    find_bottleneck_functions_excluding(
+        inspector,
+        instrumentor,
+        branch_distance_threshold,
+        useful_bottleneck_theshold,
+        prompt_record_file,
+        &HashSet::new(),
+    )
+}
+
+/// Exclude attempted/covered targets before top-K selection and LLM feasibility calls.
+pub fn find_bottleneck_functions_excluding(
+    inspector: &OSSFuzzIntrospector,
+    instrumentor: &MyInstrumentationMonitor,
+    branch_distance_threshold: u64,
+    useful_bottleneck_theshold: u64,
+    prompt_record_file: &mut std::fs::File,
+    attempted: &HashSet<BottleneckTargetKey>,
 ) -> MinBinaryHeap<BottleneckFunction> {
     let oss_uncovered_functions: Vec<FuzzIntrospectorFunction> =
         inspector.get_uncovered_function_info();
@@ -1238,6 +1396,9 @@ pub fn find_bottleneck_functions(
     );
     let mut uncovered_functions: Vec<usize> = uncovered_functions.into_iter().collect();
     uncovered_functions.sort();
+    // Exclude inter-procedural attempts before distance fallback too: otherwise
+    // stale low-distance candidates can prevent discovery at the next threshold.
+    uncovered_functions.retain(|func_index| !attempted.contains(&(*func_index, None)));
 
     // for (caller, callee_info) in static_info.call_graph.iter() {
     //     let callees: Vec<usize> = callee_info.keys().cloned().collect();
@@ -1258,9 +1419,7 @@ pub fn find_bottleneck_functions(
         uncovered_functions.len()
     );
     if uncovered_functions.is_empty() {
-        warn!(
-            "no uncovered functions remain after union of introspector and instrumentation; return empty bottleneck set"
-        );
+        warn!("no uncovered functions remain; checking the intra-procedural branch frontier");
     }
     info!("number of all functions: {}", static_info.funcs.len());
 
@@ -1268,56 +1427,83 @@ pub fn find_bottleneck_functions(
         branch_distance_threshold,
         env_u64_or("AGENTGEN_BRANCH_DISTANCE_FALLBACK_THRESHOLD", 6),
     );
-    let mut result = collect_branch_bottlenecks(
-        &uncovered_functions, &static_info, &dynamic_info, &thresholds,
+    let result = collect_branch_bottlenecks(
+        &uncovered_functions,
+        &static_info,
+        &dynamic_info,
+        &thresholds,
     );
 
-    let mut filter_result: MinBinaryHeap<BottleneckFunction> = MinBinaryHeap::new();
-    let initial_candidate_count: usize = result.len();
-    let mut seen_func_indices: HashSet<usize> = HashSet::new();
-    let mut cnt_seen_duplicates: u64 = 0;
-    let mut cnt_easy_check_err: u64 = 0;
-    let mut cnt_easy_check_false: u64 = 0;
-
-    while filter_result.len() < useful_bottleneck_theshold as usize && !result.is_empty() {
-        let mut bottleneck: BottleneckFunction = result.pop_min().unwrap();
-        if seen_func_indices.contains(&bottleneck.function.func_index) {
-            cnt_seen_duplicates += 1;
-            continue;
-        }
-        let easy_check =
-            is_easy_to_cover_via_llm(&bottleneck, &static_info, instrumentor, prompt_record_file);
-        let (is_easy, thought) = match easy_check {
-            Ok(v) => v,
+    let result = select_bottleneck_candidates(
+        result,
+        || find_intraprocedural_branch_bottlenecks(&static_info, &dynamic_info),
+        &dynamic_info,
+        attempted,
+        useful_bottleneck_theshold as usize,
+        get_max_intra_per_func(),
+        |bottleneck| match is_easy_to_cover_via_llm(
+            bottleneck,
+            &static_info,
+            instrumentor,
+            prompt_record_file,
+        ) {
+            Ok((true, thought)) => Some(thought),
+            Ok((false, _)) => None,
             Err(e) => {
                 warn!(
                     "LLM easy-check failed for func {}: {}",
                     bottleneck.function.signature, e
                 );
-                cnt_easy_check_err += 1;
-                continue;
+                None
             }
+        },
+    );
+    info!("find {} bottleneck functions", result.len());
+    result
+}
+
+/// Apply exclusions and the per-function cap before top-K truncation. Keep the
+/// complete raw frontier so capped/skipped targets remain available next round.
+/// Feasibility is lazy: rejected targets do not consume the diversity allowance.
+pub fn select_bottleneck_candidates(
+    mut candidates: MinBinaryHeap<BottleneckFunction>,
+    intra_frontier: impl FnOnce() -> MinBinaryHeap<BottleneckFunction>,
+    dynamic: &DynamicInfoForAnalysis,
+    attempted: &HashSet<BottleneckTargetKey>,
+    limit: usize,
+    max_intra: usize,
+    mut assess: impl FnMut(&BottleneckFunction) -> Option<String>,
+) -> MinBinaryHeap<BottleneckFunction> {
+    let mut result = MinBinaryHeap::new();
+    let mut intra_frontier = Some(intra_frontier);
+    let mut seen = HashSet::new();
+    let mut counts = HashMap::new();
+    while result.len() < limit {
+        let Some(mut target) = candidates.pop_min() else {
+            let Some(frontier) = intra_frontier.take() else {
+                break;
+            };
+            candidates = frontier();
+            continue;
         };
-        if !is_easy {
-            cnt_easy_check_false += 1;
+        let key = target.target_key();
+        if attempted.contains(&key)
+            || !seen.insert(key)
+            || target.is_covered(dynamic)
+            || !target.within_intra_cap(&counts, max_intra)
+        {
             continue;
         }
-        bottleneck.thought_of_cover_it = Some(thought);
-        seen_func_indices.insert(bottleneck.function.func_index);
-        filter_result.push(bottleneck);
+        let Some(thought) = assess(&target) else {
+            continue;
+        };
+        target.thought_of_cover_it = Some(thought);
+        if target.is_intraprocedural() {
+            *counts.entry(target.function.func_index).or_insert(0) += 1;
+        }
+        result.push(target);
     }
-    info!("find {} bottleneck functions", filter_result.len());
-    if filter_result.len() == 0 && initial_candidate_count > 0 {
-        warn!(
-            "all bottleneck candidates filtered out: initial_candidates={}, duplicates_filtered={}, easy_check_errors={}, easy_check_not_easy={}",
-            initial_candidate_count,
-            cnt_seen_duplicates,
-            cnt_easy_check_err,
-            cnt_easy_check_false
-        );
-    }
-
-    return filter_result;
+    result
 }
 
 pub fn is_same_function(
@@ -2708,7 +2894,90 @@ fn is_branch_bottleneck(remaining: u64) -> bool {
     remaining > 0 && remaining != u64::MAX
 }
 
+pub type BottleneckTargetKey = (usize, Option<ConditionalJump>);
+
 impl BottleneckFunction {
+    /// Structural tagging keeps existing persisted bottleneck artifacts compatible.
+    pub fn is_intraprocedural(&self) -> bool {
+        self.function.func_index == self.most_relevant_caller_id
+            && self.number_of_uncover_jumps_along_the_path == 1
+            && self.most_relevant_path.len() == 1
+    }
+
+    pub fn target_kind(&self) -> &'static str {
+        if self.is_intraprocedural() {
+            "intraprocedural_branch"
+        } else {
+            "uncovered_function"
+        }
+    }
+
+    pub fn target_key(&self) -> BottleneckTargetKey {
+        (
+            self.function.func_index,
+            if self.is_intraprocedural() {
+                self.most_relevant_path.first().cloned()
+            } else {
+                None
+            },
+        )
+    }
+
+    pub fn within_intra_cap(&self, counts: &HashMap<usize, usize>, cap: usize) -> bool {
+        !self.is_intraprocedural()
+            || counts.get(&self.function.func_index).copied().unwrap_or(0) < cap
+    }
+
+    /// Union coverage across all drivers, used when choosing the next round's frontier.
+    pub fn is_covered(&self, dynamic: &DynamicInfoForAnalysis) -> bool {
+        if !self.is_intraprocedural() {
+            return dynamic.is_function_covered(self.function.func_index);
+        }
+        let required = &self.most_relevant_path[0];
+        dynamic
+            .traces_for_function
+            .get(&self.function.func_index)
+            .is_some_and(|traces| {
+                traces.inner_map.iter().any(|(trace, owners)| {
+                    !owners.is_empty()
+                        && trace.iter().any(|hit| {
+                            hit.jump_id == required.jump_id
+                                && if required.jump_direction == 1 {
+                                    hit.jump_true_count > 0
+                                } else {
+                                    hit.jump_false_count > 0
+                                }
+                        })
+                })
+            })
+    }
+
+    /// Intra-procedural success requires the missing direction to be hit by the
+    /// generated harness itself, not merely a previously covered function entry.
+    pub fn is_covered_by_driver(&self, dynamic: &DynamicInfoForAnalysis, driver_id: usize) -> bool {
+        if !self.is_intraprocedural() {
+            return dynamic.is_function_covered(self.function.func_index);
+        }
+        let required = &self.most_relevant_path[0];
+        dynamic
+            .traces_for_function
+            .get(&self.function.func_index)
+            .map(|traces| {
+                traces.inner_map.iter().any(|(trace, owners)| {
+                    owners.iter().any(|(driver, _)| *driver == driver_id)
+                        && trace.iter().any(|hit| {
+                            hit.jump_id == required.jump_id
+                                && if required.jump_direction == 1 {
+                                    hit.jump_true_count > 0
+                                } else {
+                                    hit.jump_false_count > 0
+                                }
+                        })
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn has_uncovered_branches(&self) -> bool {
         is_branch_bottleneck(self.number_of_uncover_jumps_along_the_path)
     }
@@ -3327,5 +3596,253 @@ mod tests {
         let (distance, path, _) = get_distance_from_main_entry(2, &s, &d);
         assert_eq!(distance, 2);
         assert!(path.unwrap().last().unwrap().contains("depth unknown"));
+    }
+    fn cjson_frontier_fixture() -> (StaticInfoFromInstrumentation, DynamicInfoForAnalysis) {
+        let value: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/cjson_intra_frontier.json"))
+                .unwrap();
+        (
+            serde_json::from_value(value["static_info"].clone()).unwrap(),
+            serde_json::from_value(value["dynamic_info"].clone()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn cjson_frontier_without_any_interprocedural_edges() {
+        let (s, d) = cjson_frontier_fixture();
+        assert!(s.call_graph.is_empty());
+        assert!(collect_branch_bottlenecks(&[3], &s, &d, &[1, 6]).is_empty());
+        let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+        assert_eq!(heap.len(), 3); // neither unseen, fully hit, nor switch branches
+        let first = heap.pop_min().unwrap();
+        assert_eq!(first.function.func_index, 2); // larger function, more frontiers
+        assert_eq!(first.distance_to_main_entry, 1);
+        assert_eq!(first.most_relevant_driver_id, 8);
+        assert_eq!(first.most_relevant_api_id, 2);
+        let second = heap.pop_min().unwrap();
+        assert_eq!(second.function.func_index, 2);
+        assert_ne!(first.target_key(), second.target_key());
+        let third = heap.pop_min().unwrap();
+        assert!(
+            first.number_of_lines_this_func_will_increase
+                > third.number_of_lines_this_func_will_increase
+        );
+        assert_eq!(third.most_relevant_caller_id, 1);
+        assert_eq!(third.most_relevant_driver_id, 3);
+        assert_eq!(third.most_relevant_api_id, 1);
+        assert_eq!(
+            third.most_relevant_path,
+            vec![ConditionalJump {
+                jump_id: 1,
+                jump_type: "br".into(),
+                jump_direction: 0,
+            }]
+        );
+        assert_eq!(third.number_of_uncover_jumps_along_the_path, 1);
+        assert!(third.is_intraprocedural());
+        // No schema change: existing artifacts still load and retain target identity.
+        let roundtrip: BottleneckFunction =
+            serde_json::from_str(&serde_json::to_string(&third).unwrap()).unwrap();
+        assert_eq!(roundtrip.target_key(), third.target_key());
+    }
+
+    #[test]
+    fn intra_frontier_unions_directions_across_drivers_and_apis() {
+        let (s, mut d) = cjson_frontier_fixture();
+        d.traces_for_function.get_mut(&1).unwrap().insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 1,
+                jump_false_count: 1,
+                ..Default::default()
+            }],
+            20,
+            2,
+        );
+        let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+        assert_eq!(heap.len(), 2);
+        while let Some(b) = heap.pop_min() {
+            assert_eq!(b.function.func_index, 2);
+        }
+    }
+
+    #[test]
+    fn intra_frontier_coverage_requires_exact_direction_and_generated_driver() {
+        let (s, mut d) = cjson_frontier_fixture();
+        let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+        let mut targets = Vec::new();
+        while let Some(b) = heap.pop_min() {
+            targets.push(b);
+        }
+        let target = targets.iter().find(|b| b.function.func_index == 1).unwrap();
+        assert!(d.is_function_covered(1));
+        assert!(!target.is_covered_by_driver(&d, 3)); // original opposite direction
+        let traces = d.traces_for_function.get_mut(&1).unwrap();
+        traces.insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 1,
+                jump_true_count: 1,
+                ..Default::default()
+            }],
+            42,
+            1,
+        );
+        assert!(!target.is_covered_by_driver(&d, 42));
+        d.traces_for_function.get_mut(&1).unwrap().insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 1,
+                jump_false_count: 1,
+                ..Default::default()
+            }],
+            43,
+            1,
+        );
+        assert!(!target.is_covered_by_driver(&d, 42)); // another harness hit it
+        assert!(target.is_covered_by_driver(&d, 43));
+        let other = targets
+            .iter()
+            .find(|b| b.most_relevant_path[0].jump_id == 6)
+            .unwrap();
+        assert_eq!(other.most_relevant_path[0].jump_direction, 1);
+        assert!(!other.is_covered_by_driver(&d, 8));
+        d.traces_for_function.get_mut(&2).unwrap().insert(
+            &vec![DynamicJumpInfo {
+                jump_id: 6,
+                jump_true_count: 1,
+                ..Default::default()
+            }],
+            44,
+            2,
+        );
+        assert!(other.is_covered_by_driver(&d, 44));
+        assert!(!targets
+            .iter()
+            .find(|b| b.most_relevant_path[0].jump_id == 7)
+            .unwrap()
+            .is_covered_by_driver(&d, 44));
+    }
+
+    #[test]
+    fn intra_frontier_skips_instrumentation_system_and_driver_functions() {
+        for excluded in [
+            "/tmp/FDSan.h",
+            "/usr/include/stdlib.h",
+            "/usr/local/include/system.h",
+            "/opt/llvm/lib/clang/18/include/stdint.h",
+        ] {
+            let (mut s, d) = cjson_frontier_fixture();
+            s.funcs[1].file_path = excluded.into();
+            s.funcs[2].name = "LLVMFuzzerTestOneInput".into();
+            assert!(
+                find_intraprocedural_branch_bottlenecks(&s, &d).is_empty(),
+                "{excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn intra_frontier_ranking_rewards_more_missing_branches_at_equal_size() {
+        let (mut s, d) = cjson_frontier_fixture();
+        s.funcs[1].end_line = s.funcs[2].end_line;
+        let best = find_intraprocedural_branch_bottlenecks(&s, &d)
+            .pop_min()
+            .unwrap();
+        assert_eq!(best.function.func_index, 2);
+    }
+
+    #[test]
+    fn cjson_scale_33_covered_functions_expose_578_uncovered_directions() {
+        let mut s = StaticInfoFromInstrumentation::default();
+        let mut d = DynamicInfoForAnalysis::default();
+        s.funcs.push(InstrumentedFunction::default());
+        s.jumps.push(InstrumentedJump::default());
+        for func_id in 1..=33 {
+            let mut function =
+                make_instrumented_function(func_id, &format!("cJSON_func_{func_id}"));
+            function.end_line = 100 + func_id as u64;
+            s.funcs.push(function);
+            s.apis.push(func_id);
+            let mut trace = Vec::new();
+            for _ in 0..(17 + usize::from(func_id <= 17)) {
+                let jump_id = s.jumps.len();
+                s.jumps.push(InstrumentedJump {
+                    func_index: func_id,
+                    jump_id,
+                    jump_type: "br".into(),
+                    line: 2,
+                    col: 1,
+                });
+                trace.push(DynamicJumpInfo {
+                    jump_id,
+                    jump_true_count: 1,
+                    ..Default::default()
+                });
+            }
+            d.traces_for_function.entry(func_id).or_default().insert(
+                &trace,
+                func_id + 100,
+                func_id,
+            );
+        }
+        assert_eq!(d.traces_for_function.len(), 33);
+        assert!(s.call_graph.is_empty());
+        let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+        assert_eq!(heap.len(), 578);
+        while let Some(target) = heap.pop_min() {
+            assert!(target.is_intraprocedural());
+            assert_eq!(target.number_of_uncover_jumps_along_the_path, 1);
+            assert_eq!(target.most_relevant_path[0].jump_direction, 0);
+            assert_eq!(
+                target.most_relevant_driver_id,
+                target.function.func_index + 100
+            );
+        }
+    }
+    #[test]
+    fn intra_top_k_caps_large_functions_without_losing_next_round_frontiers() {
+        let (mut s, mut d) = cjson_frontier_fixture();
+        // Fifty additional observed one-sided branches in the higher-ranked function.
+        for jump_id in 100..150 {
+            s.jumps.push(InstrumentedJump {
+                func_index: 2,
+                jump_id,
+                jump_type: "br".into(),
+                ..Default::default()
+            });
+            d.traces_for_function.get_mut(&2).unwrap().insert(
+                &vec![DynamicJumpInfo {
+                    jump_id,
+                    jump_true_count: 1,
+                    ..Default::default()
+                }],
+                8,
+                2,
+            );
+        }
+        let select = |attempted: &HashSet<BottleneckTargetKey>| {
+            select_bottleneck_candidates(
+                MinBinaryHeap::new(),
+                || find_intraprocedural_branch_bottlenecks(&s, &d),
+                &d,
+                attempted,
+                3,
+                2,
+                |_| Some("feasible".into()),
+            )
+        };
+        let mut first = select(&HashSet::new());
+        assert_eq!(first.len(), 3);
+        let mut counts = HashMap::new();
+        let mut attempted = HashSet::new();
+        while let Some(target) = first.pop_min() {
+            *counts.entry(target.function.func_index).or_insert(0) += 1;
+            attempted.insert(target.target_key());
+        }
+        assert_eq!(counts, HashMap::from([(1, 1), (2, 2)]));
+        let mut next = select(&attempted);
+        assert_eq!(next.len(), 2); // old targets never consume the next round's cap
+        while let Some(target) = next.pop_min() {
+            assert!(!attempted.contains(&target.target_key()));
+            assert_eq!(target.function.func_index, 2);
+        }
     }
 }

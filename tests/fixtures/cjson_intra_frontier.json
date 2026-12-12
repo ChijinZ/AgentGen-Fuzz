@@ -1,0 +1,138 @@
+{
+  "static_info": {
+    "APIs": [
+      1,
+      2
+    ],
+    "CallGraph": {},
+    "Funcs": [
+      {},
+      {
+        "name": "cJSON_Parse",
+        "signature": "void cJSON_Parse()",
+        "returnType": "void",
+        "parameters": [],
+        "start_line": 1,
+        "start_scope_line": 1,
+        "end_line": 100,
+        "file_path": "/fixture/cJSON.c",
+        "func_index": 1
+      },
+      {
+        "name": "parse_string",
+        "signature": "void parse_string()",
+        "returnType": "void",
+        "parameters": [],
+        "start_line": 1,
+        "start_scope_line": 1,
+        "end_line": 300,
+        "file_path": "/fixture/cJSON.c",
+        "func_index": 2
+      },
+      {
+        "name": "never_called",
+        "signature": "void never_called()",
+        "returnType": "void",
+        "parameters": [],
+        "start_line": 1,
+        "start_scope_line": 1,
+        "end_line": 200,
+        "file_path": "/fixture/cJSON.c",
+        "func_index": 3
+      }
+    ],
+    "Jumps": [
+      {},
+      {
+        "jump_id": 1,
+        "func_index": 1,
+        "line": 11,
+        "col": 3,
+        "type": "br"
+      },
+      {
+        "jump_id": 2,
+        "func_index": 1,
+        "line": 12,
+        "col": 3,
+        "type": "if"
+      },
+      {
+        "jump_id": 3,
+        "func_index": 1,
+        "line": 13,
+        "col": 3,
+        "type": "br"
+      },
+      {
+        "jump_id": 4,
+        "func_index": 1,
+        "line": 14,
+        "col": 3,
+        "type": "switch"
+      },
+      {
+        "jump_id": 5,
+        "func_index": 1,
+        "line": 15,
+        "col": 3,
+        "type": "br"
+      },
+      {
+        "jump_id": 6,
+        "func_index": 2,
+        "line": 16,
+        "col": 3,
+        "type": "br"
+      },
+      {
+        "jump_id": 7,
+        "func_index": 2,
+        "line": 17,
+        "col": 3,
+        "type": "if"
+      },
+      {
+        "jump_id": 8,
+        "func_index": 3,
+        "line": 18,
+        "col": 3,
+        "type": "br"
+      }
+    ]
+  },
+  "dynamic_info": {
+    "traces_for_function": {
+      "1": {
+        "inner_map": {
+          "[{\"jump_id\": 1, \"jump_true_count\": 1, \"jump_false_count\": 0, \"switch_jump_count\": {}}, {\"jump_id\": 2, \"jump_true_count\": 1, \"jump_false_count\": 0, \"switch_jump_count\": {}}, {\"jump_id\": 5, \"jump_true_count\": 1, \"jump_false_count\": 1, \"switch_jump_count\": {}}]": [
+            [
+              7,
+              1
+            ],
+            [
+              3,
+              1
+            ]
+          ],
+          "[{\"jump_id\": 2, \"jump_true_count\": 0, \"jump_false_count\": 1, \"switch_jump_count\": {}}, {\"jump_id\": 4, \"jump_true_count\": 1, \"jump_false_count\": 0, \"switch_jump_count\": {}}]": [
+            [
+              9,
+              1
+            ]
+          ]
+        }
+      },
+      "2": {
+        "inner_map": {
+          "[{\"jump_id\": 6, \"jump_true_count\": 0, \"jump_false_count\": 1, \"switch_jump_count\": {}}, {\"jump_id\": 7, \"jump_true_count\": 1, \"jump_false_count\": 0, \"switch_jump_count\": {}}]": [
+            [
+              8,
+              2
+            ]
+          ]
+        }
+      }
+    }
+  }
+}

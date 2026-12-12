@@ -702,3 +702,265 @@ fn cli_help_and_missing_input_do_not_require_provider_settings() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--refine-drivers-dir"));
 }
+
+#[test]
+fn iterative_frontier_deduplicates_targets_and_exposes_new_directions() -> eyre::Result<()> {
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, select_bottleneck_candidates, BottleneckFunction,
+        DynamicJumpInfo, InstrumentedJump,
+    };
+    use std::collections::HashSet;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json"))?;
+    let mut static_info: StaticInfoFromInstrumentation =
+        serde_json::from_value(fixture["static_info"].clone())?;
+    let mut dynamic: DynamicInfoForAnalysis =
+        serde_json::from_value(fixture["dynamic_info"].clone())?;
+    let mut progress = Progress {
+        refinement: Some(RefinementProgress::default()),
+        ..Default::default()
+    };
+    let mut discovered = Vec::new();
+    for round in 1..=2 {
+        assert_eq!(progress.next_refinement_round(10), Some(round));
+        let state = progress.refinement.as_mut().unwrap();
+        let mut assessments = 0;
+        let mut queue = select_bottleneck_candidates(
+            MinBinaryHeap::new(),
+            || find_intraprocedural_branch_bottlenecks(&static_info, &dynamic),
+            &dynamic,
+            &state.attempted_targets,
+            10,
+            2,
+            |_| {
+                assessments += 1;
+                Some("feasible".into())
+            },
+        );
+        let count = queue.len();
+        assert_eq!(assessments, count);
+        let mut targets = Vec::new();
+        while let Some(target) = queue.pop_min() {
+            assert!(state.attempted_targets.insert(target.target_key()));
+            targets.push(target);
+        }
+        discovered.push(count);
+        if round == 1 {
+            // One accepted driver covers one old target and exposes a previously
+            // unexecuted branch. Other attempted targets must stay excluded too.
+            let target = &targets[0];
+            let jump = &target.most_relevant_path[0];
+            dynamic
+                .traces_for_function
+                .get_mut(&target.function.func_index)
+                .unwrap()
+                .insert(
+                    &vec![DynamicJumpInfo {
+                        jump_id: jump.jump_id,
+                        jump_true_count: u64::from(jump.jump_direction == 1),
+                        jump_false_count: u64::from(jump.jump_direction == 0),
+                        ..Default::default()
+                    }],
+                    90,
+                    2,
+                );
+            static_info.jumps.push(InstrumentedJump {
+                func_index: 1,
+                jump_id: 100,
+                jump_type: "br".into(),
+                ..Default::default()
+            });
+            dynamic.traces_for_function.get_mut(&1).unwrap().insert(
+                &vec![DynamicJumpInfo {
+                    jump_id: 100,
+                    jump_true_count: 1,
+                    ..Default::default()
+                }],
+                90,
+                1,
+            );
+            // A stale already-covered candidate is also filtered without assessment.
+            let mut stale = MinBinaryHeap::new();
+            stale.push(target.clone());
+            let filtered = select_bottleneck_candidates(
+                stale,
+                MinBinaryHeap::<BottleneckFunction>::new,
+                &dynamic,
+                &HashSet::new(),
+                10,
+                2,
+                |_| panic!("covered target reassessed"),
+            );
+            assert!(filtered.is_empty());
+        } else {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].most_relevant_path[0].jump_id, 100);
+        }
+        state.phase = RefinementPhase::Discover;
+        progress.rounds.push(RoundSummary {
+            round,
+            discovered_bottlenecks: count,
+            accepted_drivers: usize::from(round == 1),
+            covered_branches_after: Some(10),
+            covered_lines_after: Some(20),
+            covered_functions_after: Some(2),
+        });
+        // Round state and attempted target identities survive a checkpoint round trip.
+        progress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
+    }
+    assert_eq!(discovered, [3, 1]);
+    assert_eq!(progress.next_refinement_round(10), None); // no accepted drivers
+    for name in ["before_refine", "after_api", "after_refine"] {
+        progress.record(
+            name,
+            CoverageSnapshot::from_result(&Ok(Some(coverage_fixture()))),
+            10,
+            20,
+        );
+    }
+    let summary = progress.summary("same_run", None, vec![])?;
+    assert_eq!(summary["rounds"], serde_json::to_value(&progress.rounds)?);
+    for key in [
+        "CodeCoverage",
+        "coverage",
+        "timings_secs",
+        "tasks",
+        "coverage_snapshots",
+    ] {
+        assert!(!summary[key].is_null(), "missing compatibility key {key}");
+    }
+    let mut old = serde_json::to_value(&progress)?;
+    old.as_object_mut().unwrap().remove("rounds");
+    old.as_object_mut().unwrap().remove("refinement");
+    let old: Progress = serde_json::from_value(old)?;
+    assert!(old.rounds.is_empty() && old.refinement.is_none());
+    Ok(())
+}
+
+#[test]
+fn refinement_stops_on_empty_discovery_or_round_limit() {
+    let mut progress = Progress::default();
+    assert_eq!(progress.next_refinement_round(1), Some(1));
+    progress.rounds.push(RoundSummary {
+        round: 1,
+        discovered_bottlenecks: 2,
+        accepted_drivers: 1,
+        covered_branches_after: None,
+        covered_lines_after: None,
+        covered_functions_after: None,
+    });
+    assert_eq!(progress.next_refinement_round(1), None);
+    assert_eq!(progress.next_refinement_round(10), Some(2));
+    progress.rounds.push(RoundSummary {
+        round: 2,
+        discovered_bottlenecks: 0,
+        accepted_drivers: 0,
+        covered_branches_after: None,
+        covered_lines_after: None,
+        covered_functions_after: None,
+    });
+    assert_eq!(progress.next_refinement_round(10), None);
+    assert!(progress.rounds[1].should_stop());
+}
+
+#[test]
+fn later_round_checkpoint_restores_phase_attempts_and_summaries() -> eyre::Result<()> {
+    let root = tempfile::tempdir()?;
+    let misc = root.path();
+    fixture_files(misc, "refined_collected");
+    let mut progress: Progress = serde_json::from_slice(&std::fs::read(misc.join(PROGRESS))?)?;
+    progress.rounds.push(RoundSummary {
+        round: 1,
+        discovered_bottlenecks: 3,
+        accepted_drivers: 1,
+        covered_branches_after: Some(9),
+        covered_lines_after: Some(12),
+        covered_functions_after: Some(2),
+    });
+    progress.refinement = Some(RefinementProgress {
+        phase: RefinementPhase::Discovered,
+        attempted_targets: [(1, None), (2, None)].into_iter().collect(),
+        driver_start: 1,
+        discovered_bottlenecks: 1,
+    });
+    atomic_write(&misc.join(PROGRESS), &serde_json::to_vec(&progress)?)?;
+    let deopt = Deopt::default();
+    let monitor = monitor_fixture(misc);
+    let observer = Observer::new(&deopt);
+    Checkpoint::publish(
+        misc,
+        "same_run",
+        "refined_collected",
+        &serde_json::json!({}),
+        &deopt,
+        &monitor,
+        &observer,
+    )?;
+    std::fs::write(misc.join(PROGRESS), "interrupted")?;
+    let saved = Checkpoint::load_validated(misc)?.unwrap();
+    saved.restore_outputs(misc)?;
+    let resumed: Progress = serde_json::from_slice(&std::fs::read(misc.join(PROGRESS))?)?;
+    assert_eq!(resumed.next_refinement_round(10), Some(2));
+    assert_eq!(resumed.rounds, progress.rounds);
+    let state = resumed.refinement.unwrap();
+    assert_eq!(state.phase, RefinementPhase::Discovered);
+    assert_eq!(
+        state.attempted_targets,
+        progress.refinement.unwrap().attempted_targets
+    );
+    assert_eq!(state.driver_start, 1);
+    Ok(())
+}
+
+#[test]
+fn interprocedural_targets_deduplicate_across_reference_callers() -> eyre::Result<()> {
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, select_bottleneck_candidates, BottleneckFunction,
+    };
+    use std::collections::HashSet;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json"))?;
+    let static_info: StaticInfoFromInstrumentation =
+        serde_json::from_value(fixture["static_info"].clone())?;
+    let dynamic: DynamicInfoForAnalysis = serde_json::from_value(fixture["dynamic_info"].clone())?;
+    let mut first = find_intraprocedural_branch_bottlenecks(&static_info, &dynamic)
+        .pop_min()
+        .unwrap();
+    first.function = static_info.funcs[3].clone();
+    first.most_relevant_caller_id = 1;
+    let mut second = first.clone();
+    second.most_relevant_caller_id = 2;
+    second.most_relevant_driver_id = 99;
+    assert_eq!(first.target_key(), (3, None));
+    assert_eq!(first.target_key(), second.target_key());
+    let mut candidates = MinBinaryHeap::new();
+    candidates.push(first.clone());
+    candidates.push(second);
+    let mut checks = 0;
+    let chosen = select_bottleneck_candidates(
+        candidates.clone(),
+        MinBinaryHeap::<BottleneckFunction>::new,
+        &dynamic,
+        &HashSet::new(),
+        2,
+        2,
+        |_| {
+            checks += 1;
+            Some("feasible".into())
+        },
+    );
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(checks, 1);
+    let attempted = [first.target_key()].into_iter().collect();
+    let next = select_bottleneck_candidates(
+        candidates,
+        MinBinaryHeap::<BottleneckFunction>::new,
+        &dynamic,
+        &attempted,
+        2,
+        2,
+        |_| panic!("attempted function was selected again"),
+    );
+    assert!(next.is_empty());
+    Ok(())
+}

@@ -37,10 +37,14 @@ fn coverage_summary_excludes_instrumentation_zero_slot() {
                 "parameters": [], "start_line": 1, "start_scope_line": 1, "end_line": 1,
                 "file_path": "fixture.c", "func_index": 1}]},
         "dynamic_info": {"traces_for_function": {"1": {"inner_map": {"[]": [[0, 1]]}}}}
-    })).unwrap();
+    }))
+    .unwrap();
     let state = LoadedTargetState {
-        deopt: Default::default(), misc_dir: root.path().into(), monitor: Some(monitor),
-        bottlenecks: vec![], observer: None,
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks: vec![],
+        observer: None,
     };
     let summary = state.coverage_summary();
     assert_eq!(summary.instrumented_functions_total, 1);
@@ -180,7 +184,10 @@ fn test_opencode_config_permissions_and_mcp() {
     let cfg = build_opencode_config_json(&ag);
     assert_eq!(cfg["agent"]["ag-agent"]["permission"]["*"], "deny");
     assert_eq!(cfg["agent"]["ag-agent"]["permission"]["read"], "allow");
-    assert_eq!(cfg["agent"]["ag-agent"]["permission"]["agentgen_*"], "allow");
+    assert_eq!(
+        cfg["agent"]["ag-agent"]["permission"]["agentgen_*"],
+        "allow"
+    );
     assert_eq!(cfg["mcp"]["agentgen"]["type"], "local");
     assert_eq!(cfg["mcp"]["agentgen"]["command"][0], "/bin/agentgen_tool");
 }
@@ -298,7 +305,10 @@ fn test_path_aware_ranking_and_nearest_path() {
     assert_eq!(ctx.total_path_jumps, 2);
     assert_eq!(ctx.remaining_jumps, 1);
     assert_eq!(ctx.uncovered_branch_conditions.len(), 1);
-    assert_eq!(ctx.uncovered_branch_conditions[0].required_direction, "false");
+    assert_eq!(
+        ctx.uncovered_branch_conditions[0].required_direction,
+        "false"
+    );
     assert!(ctx.uncovered_branch_conditions[0]
         .source_line
         .contains("p->bd == 8"));
@@ -309,9 +319,14 @@ fn test_path_aware_ranking_and_nearest_path() {
         .contains("LLVMFuzzerTestOneInput"));
 
     // Call context lookup
-    let call_ctx =
-        query_call_context_in_memory(&static_info, Some(&dyn_info), None, Some("av1_fwd_txfm"), 10)
-            .unwrap();
+    let call_ctx = query_call_context_in_memory(
+        &static_info,
+        Some(&dyn_info),
+        None,
+        Some("av1_fwd_txfm"),
+        10,
+    )
+    .unwrap();
     assert!(call_ctx.function.covered);
     assert_eq!(call_ctx.callers.len(), 1);
     assert_eq!(call_ctx.callers[0].name, "LLVMFuzzerTestOneInput");
@@ -330,7 +345,9 @@ fn test_verification_report_stage_mapping() {
     assert_eq!(syn.stage_reached, "syntax");
 
     let exec = DriverVerificationReport::from_program_error(
-        &ProgramError::Execute("ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: ...".into()),
+        &ProgramError::Execute(
+            "ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: ...".into(),
+        ),
         None,
     );
     assert!(exec.compilable && !exec.executable && !exec.usable);
@@ -349,7 +366,9 @@ impl McpToolBackend for MockMcpBackend {
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         match name {
-            "get_coverage_summary" => Ok(json!({"project": "demo", "observer_covered_branches": 42})),
+            "get_coverage_summary" => {
+                Ok(json!({"project": "demo", "observer_covered_branches": 42}))
+            }
             "find_nearest_path" => Ok(json!({"query": args["query"], "remaining_jumps": 1})),
             other => Err(eyre!("unknown tool {}", other)),
         }
@@ -359,12 +378,18 @@ impl McpToolBackend for MockMcpBackend {
 #[test]
 fn test_mcp_stdio_protocol_roundtrip() {
     let input = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_coverage_summary","arguments":{}}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":5,"method":"unknown/method"}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_coverage_summary","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"unknown/method"}"#,
+        "\n",
     );
 
     let backend = MockMcpBackend { allow_verify: true };
@@ -414,4 +439,263 @@ fn branch_conditions_distinguish_switch_cases_from_booleans() {
     let conditions =
         prompt_fuzz::agentgen::analysis::extract_uncovered_branch_conditions(b, &static_info);
     assert_eq!(conditions[0].required_direction, "default");
+}
+
+#[test]
+fn intraprocedural_candidates_select_exact_jump_and_keep_legacy_views_loadable() {
+    use prompt_fuzz::agentgen::analysis::{BottleneckCandidateView, LoadedTargetState};
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, MyInstrumentationMonitor,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("cJSON.c");
+    std::fs::write(
+        &source,
+        (1..=40)
+            .map(|line| match line {
+                16 => "if (can_access_at_index(input_buffer, 4))".to_string(),
+                17 => "if (buffer_at_offset(input_buffer)[0] == '\\0')".to_string(),
+                _ => format!("// line {line}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    for func in fixture["static_info"]["Funcs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .skip(1)
+    {
+        func["file_path"] = json!(source);
+    }
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name": "fixture", "misc_dir": root.path(), "shm_tmp_dir": root.path(),
+        "static_info": fixture["static_info"], "dynamic_info": fixture["dynamic_info"],
+    }))
+    .unwrap();
+    let mut heap = find_intraprocedural_branch_bottlenecks(
+        &monitor.static_info.lock().unwrap(),
+        &monitor.dynamic_info.lock().unwrap(),
+    );
+    let mut bottlenecks = Vec::new();
+    while let Some(b) = heap.pop_min() {
+        bottlenecks.push(b);
+    }
+    let state = LoadedTargetState {
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks,
+        observer: None,
+    };
+    let views = state.identify_bottlenecks(Some(1), 10).unwrap();
+    assert_eq!(views.len(), 3);
+    assert!(views
+        .iter()
+        .all(|v| v.target_kind == "intraprocedural_branch"));
+    let ctx = state
+        .find_nearest_path_for_jump(Some(2), None, Some(7))
+        .unwrap();
+    assert_eq!(ctx.target_func_index, 2);
+    assert_eq!(ctx.reference_driver_id, 8);
+    assert_eq!(ctx.uncovered_branch_conditions[0].jump_id, 7);
+    assert_eq!(ctx.uncovered_branch_conditions[0].line, 17);
+    assert_eq!(
+        ctx.uncovered_branch_conditions[0].required_direction,
+        "false"
+    );
+    assert_eq!(
+        ctx.uncovered_branch_conditions[0].source_line,
+        "if (buffer_at_offset(input_buffer)[0] == '\\0')"
+    );
+    let other = state
+        .find_nearest_path_for_jump(None, Some("parse_string"), Some(6))
+        .unwrap();
+    assert_eq!(
+        other.uncovered_branch_conditions[0].required_direction,
+        "true"
+    );
+    assert_eq!(other.uncovered_branch_conditions[0].line, 16);
+    assert!(state
+        .find_nearest_path_for_jump(Some(1), None, Some(7))
+        .is_err());
+    assert!(state.find_nearest_path(Some(2), None).is_ok());
+
+    let mut legacy = serde_json::to_value(&views[0]).unwrap();
+    legacy.as_object_mut().unwrap().remove("target_kind");
+    for branch in legacy["uncovered_branch_conditions"]
+        .as_array_mut()
+        .unwrap()
+    {
+        branch.as_object_mut().unwrap().remove("file_path");
+        branch.as_object_mut().unwrap().remove("source_context");
+    }
+    let restored: BottleneckCandidateView = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.func_index, views[0].func_index);
+    assert_eq!(
+        restored.uncovered_branch_conditions[0].required_direction,
+        views[0].uncovered_branch_conditions[0].required_direction
+    );
+}
+
+#[test]
+fn verification_modes_and_real_mcp_calls_preserve_report_schema() {
+    use prompt_fuzz::agentgen::{
+        mcp::{handle_jsonrpc_message, verification_mode, TargetMcpBackend},
+        verify::{verify_driver_source, VerificationMode},
+    };
+    assert_eq!(
+        verification_mode(&json!({})).unwrap(),
+        VerificationMode::CompileOnly
+    );
+    for (name, mode) in [
+        ("compile_only", VerificationMode::CompileOnly),
+        ("full", VerificationMode::Full),
+    ] {
+        assert_eq!(serde_json::to_value(mode).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<VerificationMode>(json!(name)).unwrap(),
+            mode
+        );
+        assert_eq!(verification_mode(&json!({"mode": name})).unwrap(), mode);
+    }
+    for invalid in [
+        json!(null),
+        json!(true),
+        json!("compile-only"),
+        json!("unknown"),
+    ] {
+        assert!(verification_mode(&json!({"mode": invalid})).is_err());
+    }
+    let backend = TargetMcpBackend::new("unused_precheck_target", true);
+    let list = handle_jsonrpc_message(
+        &json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        &backend,
+    )
+    .unwrap();
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "verify_driver_usability")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["compile_only", "full"])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["mode"]["default"],
+        "compile_only"
+    );
+    // Invalid escapes are rejected before any target/build lookup in both modes.
+    let bad_code = r#"const char *s = "\q";"#;
+    for mode in [None, Some("compile_only"), Some("full"), Some("invalid")] {
+        let mut args = json!({"driver_code": bad_code, "check_new_coverage": true});
+        if let Some(mode) = mode {
+            args["mode"] = json!(mode);
+        }
+        let reply = handle_jsonrpc_message(&json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"verify_driver_usability", "arguments":args}}), &backend).unwrap();
+        assert_eq!(reply["result"]["isError"], mode == Some("invalid"));
+        if mode != Some("invalid") {
+            let report: DriverVerificationReport =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(report.stage_reached, "precheck");
+            assert!(!report.compilable && !report.executable && !report.usable);
+            assert_eq!(report.new_branch_count, None);
+        }
+    }
+    let disabled = TargetMcpBackend::new("unused", false);
+    let denied = disabled
+        .call_tool("verify_driver_usability", &json!({"driver_code":bad_code}))
+        .unwrap_err();
+    assert!(denied.to_string().contains("disabled"));
+    assert_eq!(
+        verify_driver_source("unused", bad_code, false)
+            .unwrap()
+            .stage_reached,
+        "precheck"
+    );
+}
+
+#[test]
+fn compile_only_cli_checks_syntax_and_target_linking_without_executing() {
+    use std::{fs, process::Command};
+    let scratch = tempfile::tempdir().unwrap();
+    let compiler = scratch.path().join("clang++");
+    fs::write(
+        &compiler,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$VERIFY_CALLS"
+if [ "$1" = '-v' ]; then exit 0; fi
+for arg in "$@"; do
+    if [ "$arg" = '-fsyntax-only' ]; then
+        if [ "$VERIFY_FAIL" = 'syntax' ]; then echo "expected ';'" >&2; exit 1; fi
+        exit 0
+    fi
+done
+if [ "$VERIFY_FAIL" = 'link' ]; then echo 'undefined reference to target_api' >&2; exit 1; fi
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = '-o' ]; then shift; binary_out="$1"; break; fi
+    shift
+done
+printf '#!/bin/sh\necho executed > "$VERIFY_EXECUTED"\nexit 87\n' > "$binary_out"
+/bin/chmod +x "$binary_out"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let candidate = scratch.path().join("candidate.cc");
+    fs::write(&candidate, "extern \"C\" int LLVMFuzzerTestOneInput(const unsigned char *, unsigned long) { return 0; }").unwrap();
+    let calls = scratch.path().join("calls");
+    let executed = scratch.path().join("executed");
+    let output_dir = scratch.path().join("output");
+    fs::create_dir_all(output_dir.join("misc")).unwrap();
+    // The fast path needs build configuration only, even with an invalid checkpoint.
+    fs::write(
+        output_dir.join("misc/refiner_checkpoint.json"),
+        "invalid checkpoint",
+    )
+    .unwrap();
+    for (failure, expected_stage) in [("", "compile_only"), ("syntax", "syntax"), ("link", "link")]
+    {
+        fs::write(&calls, "").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_agentgen_tool"))
+            .args(["verify-driver", "--target", "cJSON", "--driver-file"])
+            .arg(&candidate)
+            .args(["--mode", "compile-only", "--check-new-coverage"])
+            .env("PATH", scratch.path())
+            .env("LIB_OUTPUT_SUBDIR", &output_dir)
+            .env("VERIFY_CALLS", &calls)
+            .env("VERIFY_EXECUTED", &executed)
+            .env("VERIFY_FAIL", failure)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: DriverVerificationReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.stage_reached, expected_stage);
+        assert!(!report.executable && !report.usable);
+        assert_eq!(report.new_branch_count, None);
+        assert!(!executed.exists());
+        let log = fs::read_to_string(&calls).unwrap();
+        assert!(log.contains("-fsyntax-only"));
+        if failure == "syntax" {
+            assert_eq!(log.lines().count(), 2); // version + syntax, no link
+        } else {
+            assert_eq!(log.lines().count(), 3); // version + syntax + link
+            assert!(log.contains("libcjson_fuzzer.a"));
+        }
+        if failure.is_empty() {
+            assert!(report.compilable);
+            assert_eq!(report.error_kind, None);
+            assert_eq!(report.useful, None);
+        }
+    }
 }

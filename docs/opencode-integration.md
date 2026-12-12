@@ -36,7 +36,7 @@ export PROVIDER=opencode
 export OPENCODE_BIN="opencode"                 # 可选，默认 "opencode"
 export OPENCODE_MODEL="deepseek/deepseek-v4-flash" # 可选，不设则使用 OpenCode 默认模型
 export OPENCODE_PERMISSION_MODE="readonly_mcp" # 可选：readonly_mcp（默认）| readonly | tool_free
-export OPENCODE_MAX_STEPS=12                   # 可选，单次 Agent 最大步数（默认 12）
+export OPENCODE_MAX_STEPS=12                   # 可选，单次 Agent 最大步数（默认 16）
 export OPENCODE_TIMEOUT_SECS=300               # 可选，单次调用超时（默认 300s）
 export OPENCODE_ALLOW_MCP_VERIFY=true          # 可选，是否允许 Agent 在输出前调用 verify_driver_usability
 
@@ -91,4 +91,44 @@ export OPENCODE_ALLOW_MCP_VERIFY=true          # 可选，是否允许 Agent 在
     }
   }
 }
+```
+
+## Optimization Pass 1
+
+函数间候选通过筛选后不足阈值时，refiner 会补充已覆盖函数中的单次翻转 frontier：
+仅一个方向执行过的布尔分支。合并所有 driver/API 的方向观测后再判断，排除系统头文件、
+`FDSan.h`、fuzzer 入口及 switch 分支。排序继续使用入口距离、剩余跳转数、预估新增行数。
+同一函数可以有多个分支目标，旧瓶颈与 checkpoint 文件仍可加载。
+
+`identify-bottlenecks` 和 `find-nearest-path` 的 JSON 包含 `target_kind`、原始条件行、
+所需方向及 ±10 行带行号源码。指定某一分支可使用：
+
+```bash
+./target/release/agentgen_tool find-nearest-path --target cJSON --func-index 42 --jump-id 123
+```
+
+MCP 的 `find_nearest_path` 同样接受可选 `jump_id`。`refiner_summary.json` 的
+`bottlenecks.covered_count` 对函数内目标检查生成 driver 是否命中所需方向，
+`targets` 给出逐目标结果，`unique_covered_targets_count` 按函数/分支/方向去重；
+原有 `unique_covered_count` 继续统计唯一函数数。
+
+API 选择每轮并发不超过剩余所需 API 数；`AGENTGEN_API_SELECT_PAR_N` 可指定上限，
+OpenCode 默认 6，其他 provider 默认 30。OpenCode API 生成使用 `agentgen-api-driver`，
+在目标源码目录按现有 `OPENCODE_PERMISSION_MODE` / MCP 配置检查声明、结构体与用法。
+PickBranch 最多 8 步，并要求最多 4–6 次工具调用、预留最终 JSON；生成/修复继续使用
+`OPENCODE_MAX_STEPS`（默认 16）。同一目标的生成与重试保存 session ID，通过
+`--session` 续接，续接失败自动尝试新会话。`openai` / `dmx` 保留原有 chat 生成路径。
+
+## Optimization Pass 2
+
+- `AGENTGEN_REFINE_ROUNDS`：frontier 扩展轮数，默认 `1`，限制为 `1..=10`。每轮使用上一轮已接受 driver 更新后的动态信息，跳过已尝试及已覆盖目标；发现数或新增覆盖 driver 数为零时提前结束。
+- `AGENTGEN_MAX_INTRA_PER_FUNC`：每轮 top-K 中单个函数的 intra-procedural 候选上限，默认 `2`，最小 `1`。完整 frontier 保留，后续轮次仍可选择尚未尝试的分支。
+- `refiner_summary.json` 新增 `rounds` 数组，包含轮次、发现/接受数及轮后分支/行/函数覆盖数；测量缺失时为 `null`。旧顶层键和 checkpoint 阶段名称保留，轮内状态随 progress 一同保存恢复。
+- MCP `verify_driver_usability` 默认 `mode: "compile_only"`，只检查转义、语法/类型及与目标库的编译链接，不运行候选，也不采集覆盖率（即使传入 `check_new_coverage: true`）。成功时 `stage_reached` 为 `compile_only`，`compilable: true`，运行相关的 `executable`/`usable` 仍为 `false`，`error_kind: null`。耗时取决于编译规模，通常约 1–2 秒。
+- CLI 保持完整验证默认值：`agentgen_tool verify-driver --target lcms --driver-file candidate.cc`；快速预检使用 `--mode compile-only`。MCP 完整验证使用 `"mode": "full"`。
+
+OpenCode 的 driver-refiner 和 api-driver 在工具可用时，可在最终 JSON 前调用一次：
+
+```json
+{"driver_code": "<complete candidate source>", "mode": "compile_only"}
 ```

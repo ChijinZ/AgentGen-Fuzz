@@ -1,6 +1,7 @@
 use crate::dynamic_analysis_helper::{
-    find_bottleneck_functions, get_branch_distance_threshold, get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
-    get_new_driver_fuzz_timeout_secs, get_normal_fuzz_timeout_secs,
+    find_bottleneck_functions_excluding, get_branch_distance_threshold, get_max_intra_per_func,
+    get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
+    get_new_driver_fuzz_timeout_secs, get_normal_fuzz_timeout_secs, get_refine_rounds,
     get_useful_bottleneck_threshold, BottleneckAndDriver, BottleneckFunction, MinBinaryHeap,
     MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector,
 };
@@ -70,11 +71,28 @@ pub fn run() -> Result<()> {
         "cli":serde_json::to_value(&*config::get_config())?,
         "useful_bottleneck_threshold":get_useful_bottleneck_threshold(),
         "max_refine_iterations":get_max_refine_iteration(),
+        "refine_rounds":get_refine_rounds(),
+        "max_intra_per_func":get_max_intra_per_func(),
         "max_new_api_drivers":get_max_new_driver_for_uncovered_apis(),
         "normal_fuzz_timeout_secs":get_normal_fuzz_timeout_secs(),
         "new_driver_fuzz_timeout_secs":get_new_driver_fuzz_timeout_secs()
     });
-    let checkpoint = Checkpoint::load_validated(&misc)?;
+    let mut checkpoint = Checkpoint::load_validated(&misc)?;
+    // Legacy manifests omit Pass 2 settings; their semantics match the defaults.
+    if let Some(saved) = &mut checkpoint {
+        saved
+            .config
+            .as_object_mut()
+            .ok_or_else(|| eyre::eyre!("invalid checkpoint config"))?
+            .entry("refine_rounds")
+            .or_insert(json!(1));
+        saved
+            .config
+            .as_object_mut()
+            .unwrap()
+            .entry("max_intra_per_func")
+            .or_insert(json!(2));
+    }
     if let Some(saved) = &checkpoint {
         ensure!(
             saved.version == 2,
@@ -258,10 +276,93 @@ impl<'a> Run<'a> {
         if !self.done("api_collected") {
             self.collect_generated(&api, true)?;
         }
-        let mut queue = self.bottlenecks()?;
-        let refined = self.drivers(Some(&mut queue))?;
-        if !self.done("refined_collected") {
-            self.collect_generated(&refined, false)?;
+        // Old checkpoints have only the legacy stage marker. Hydrate additive round
+        // state once; subsequent resumes use the committed phase inside Progress.
+        if self.progress.refinement.is_none() {
+            let phase = if self.done("refined_collected") {
+                RefinementPhase::Collected
+            } else if self.done("refined_generated") {
+                RefinementPhase::Generated
+            } else if self.done("bottlenecks") {
+                RefinementPhase::Discovered
+            } else {
+                RefinementPhase::Discover
+            };
+            let mut state = RefinementProgress {
+                phase,
+                ..Default::default()
+            };
+            if phase != RefinementPhase::Discover {
+                let mut queue: MinBinaryHeap<BottleneckFunction> =
+                    serde_json::from_slice(&fs::read(self.storage.bottleneck_path())?)?;
+                state.discovered_bottlenecks = queue.len();
+                while let Some(target) = queue.pop_min() {
+                    state.attempted_targets.insert(target.target_key());
+                }
+            }
+            self.progress.refinement = Some(state);
+        }
+        let mut refined: Vec<BottleneckAndDriver> = if self.done("refined_generated") {
+            serde_json::from_slice(&fs::read(self.storage.driver_vec_path())?)?
+        } else {
+            Vec::new()
+        };
+        while let Some(round) = self.progress.next_refinement_round(get_refine_rounds()) {
+            info!("Refinement round {round}/{}", get_refine_rounds());
+            if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discover {
+                self.progress.refinement.as_mut().unwrap().driver_start = refined.len();
+                self.bottlenecks()?;
+            }
+            if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discovered
+                && self
+                    .progress
+                    .refinement
+                    .as_ref()
+                    .unwrap()
+                    .discovered_bottlenecks
+                    == 0
+            {
+                // No new targets: retain the last measurement and skip both
+                // synthesis and execution, while publishing legacy final artifacts.
+                let measurement = self
+                    .progress
+                    .snapshots
+                    .get("after_refine")
+                    .unwrap_or(&self.progress.snapshots["after_api"])
+                    .clone();
+                let (covered, total) = self
+                    .observer
+                    .get_global_branches()
+                    .compute_branch_coverage();
+                self.progress
+                    .record("after_refine", measurement, covered as u64, total as u64);
+                atomic_write(
+                    &self.storage.driver_vec_path(),
+                    &serde_json::to_vec(&refined)?,
+                )?;
+                self.progress.refinement.as_mut().unwrap().phase = RefinementPhase::Collected;
+            }
+            if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discovered {
+                let mut queue = serde_json::from_slice(&fs::read(self.storage.bottleneck_path())?)?;
+                let drivers = self.drivers(Some(&mut queue))?;
+                refined.extend(drivers);
+            }
+            let start = self.progress.refinement.as_ref().unwrap().driver_start;
+            if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Generated {
+                self.collect_generated(&refined[start..], false)?;
+            }
+            let state = self.progress.refinement.as_mut().unwrap();
+            let cov = &self.progress.snapshots["after_refine"];
+            self.progress.rounds.push(RoundSummary {
+                round,
+                discovered_bottlenecks: state.discovered_bottlenecks,
+                accepted_drivers: refined.len() - start,
+                covered_branches_after: cov.branches,
+                covered_lines_after: cov.lines,
+                covered_functions_after: cov.functions,
+            });
+            state.phase = RefinementPhase::Discover;
+            self.checkpoint("refined_collected")?;
         }
         self.finish(&refined, api.len())
     }
@@ -276,8 +377,15 @@ impl<'a> Run<'a> {
         if stage == "api_collected" {
             atomic_write(&self.misc.join(API_HISTORY), history.as_bytes())?;
         }
+        // Later rounds retain the legacy high-water stage. Their exact phase is
+        // persisted above, so existing checkpoint readers still understand stages.
+        let checkpoint_stage = if !self.progress.rounds.is_empty() && stage != "complete" {
+            "refined_collected"
+        } else {
+            stage
+        };
         commit_checkpoint(
-            stage,
+            checkpoint_stage,
             self.run_id,
             &self.settings,
             &self.deopt,
@@ -289,9 +397,7 @@ impl<'a> Run<'a> {
 
     fn timed(&mut self, name: &str, start: Instant) {
         stage_end(name, start);
-        self.progress
-            .timings
-            .insert(name.into(), start.elapsed().as_secs());
+        *self.progress.timings.entry(name.into()).or_default() += start.elapsed().as_secs();
     }
 
     fn prepare(&mut self, input: &Path) -> Result<()> {
@@ -382,6 +488,7 @@ impl<'a> Run<'a> {
                 "refined_driver_run",
                 "after_refine",
             )?;
+            self.progress.refinement.as_mut().unwrap().phase = RefinementPhase::Collected;
             self.checkpoint("refined_collected")
         }
     }
@@ -405,11 +512,12 @@ impl<'a> Run<'a> {
                 config::NEW_DRIVERS_DIR_NAME,
             )
         };
-        if self.done(stage) {
+        let api = queue.is_none();
+        if api && self.done(stage) {
             return Ok(serde_json::from_slice(&fs::read(path)?)?);
         }
         let start = stage_begin(timing);
-        let drivers = if let Some(queue) = queue.filter(|q| !q.is_empty()) {
+        let drivers = if let Some(queue) = queue {
             generate_drivers_from_bottlenecks(
                 queue,
                 &mut self.deopt,
@@ -434,7 +542,19 @@ impl<'a> Run<'a> {
                 &mut self.log,
             )?
         };
-        atomic_write(&path, &serde_json::to_vec(&drivers)?)?;
+        if api {
+            atomic_write(&path, &serde_json::to_vec(&drivers)?)?;
+        } else {
+            let state = self.progress.refinement.as_mut().unwrap();
+            let mut all: Vec<BottleneckAndDriver> = if state.driver_start > 0 {
+                serde_json::from_slice(&fs::read(&path)?)?
+            } else {
+                Vec::new()
+            };
+            all.extend(drivers.clone());
+            atomic_write(&path, &serde_json::to_vec(&all)?)?;
+            state.phase = RefinementPhase::Generated;
+        }
         persist_new_drivers(dir, &drivers, &self.deopt, self.misc)?;
         self.timed(timing, start);
         self.checkpoint(stage)?;
@@ -443,17 +563,22 @@ impl<'a> Run<'a> {
 
     fn bottlenecks(&mut self) -> Result<MinBinaryHeap<BottleneckFunction>> {
         let path = self.storage.bottleneck_path();
-        if self.done("bottlenecks") {
-            return Ok(serde_json::from_slice(&fs::read(path)?)?);
-        }
         let start = stage_begin("bottleneck_discovery");
-        let queue = find_bottleneck_functions(
+        let queue = find_bottleneck_functions_excluding(
             &self.inspector,
             &self.monitor,
             get_branch_distance_threshold(),
             get_useful_bottleneck_threshold(),
             &mut self.log,
+            &self.progress.refinement.as_ref().unwrap().attempted_targets,
         );
+        let mut targets = queue.clone();
+        let state = self.progress.refinement.as_mut().unwrap();
+        state.discovered_bottlenecks = targets.len();
+        while let Some(target) = targets.pop_min() {
+            state.attempted_targets.insert(target.target_key());
+        }
+        state.phase = RefinementPhase::Discovered;
         atomic_write(&path, &serde_json::to_vec(&queue)?)?;
         self.timed("bottleneck_discovery", start);
         self.checkpoint("bottlenecks")?;
@@ -466,14 +591,30 @@ impl<'a> Run<'a> {
         // check if the bottleneck functions are covered by the new drivers
         let mut covered_func_num: u64 = 0;
         let mut unique_covered_func: HashSet<usize> = HashSet::new();
-        for bottleneck_and_driver in new_drivers.iter() {
-            let bottlneck_function: &BottleneckFunction =
-                &bottleneck_and_driver.bottleneck_function;
-            let is_covered = instrumentation_monitor
-                .check_if_a_function_covered(bottlneck_function.function.func_index);
-            if is_covered {
-                covered_func_num += 1;
-                unique_covered_func.insert(bottlneck_function.function.func_index);
+        let mut target_results = Vec::new();
+        let mut unique_covered_targets = HashSet::new();
+        {
+            let static_info = instrumentation_monitor
+                .static_info
+                .lock()
+                .map_err(|_| eyre::eyre!("monitor lock poisoned"))?;
+            let dynamic = instrumentation_monitor
+                .dynamic_info
+                .lock()
+                .map_err(|_| eyre::eyre!("monitor lock poisoned"))?;
+            for item in new_drivers {
+                let target = &item.bottleneck_function;
+                let covered = target.is_covered_by_driver(&dynamic, item.driver_id);
+                if covered {
+                    covered_func_num += 1;
+                    unique_covered_func.insert(target.function.func_index);
+                    unique_covered_targets.insert(target.target_key());
+                }
+                target_results.push(json!({
+                    "target": crate::agentgen::analysis::bottleneck_to_view(target, &static_info),
+                    "driver_id": item.driver_id,
+                    "covered": covered,
+                }));
             }
         }
         // compute introspector uncovered coverage after refine
@@ -506,6 +647,8 @@ impl<'a> Run<'a> {
         )?;
         summary["bottlenecks"] = json!({
             "covered_count": covered_func_num,
+            "targets": target_results,
+            "unique_covered_targets_count": unique_covered_targets.len(),
             "unique_covered_count": unique_covered_func.len(),
             "new_drivers_count": new_drivers.len(),
             "api_based_new_drivers_count": api_count,

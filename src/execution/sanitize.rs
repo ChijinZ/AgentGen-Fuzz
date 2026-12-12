@@ -166,6 +166,23 @@ impl Executor {
         self.check_program_is_correct_with_tracking(seed_path, None)
     }
 
+    /// Syntax/type checking and linking only; never runs the resulting executable.
+    pub fn check_program_compiles(&self, seed_path: &Path) -> Result<Option<ProgramError>> {
+        if let Some(err) = self.is_program_syntax_correct(seed_path)? {
+            return Ok(Some(err));
+        }
+        // Check the submitted source directly, avoiding AST rewriting and runtime
+        // sanitizer/corpus preparation used by the full verification pipeline.
+        Ok(self
+            .compile(
+                vec![seed_path],
+                &seed_path.with_extension("out"),
+                super::Compile::FUZZER,
+            )
+            .err()
+            .map(|err| ProgramError::Link(err.to_string())))
+    }
+
     pub fn check_program_is_correct_with_tracking(
         &self,
         seed_path: &Path,

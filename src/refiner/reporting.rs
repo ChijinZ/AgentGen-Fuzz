@@ -56,6 +56,41 @@ pub const HISTORY: &str = "final_llm_driver_check_history.json";
 pub const API_HISTORY: &str = "api_based_llm_driver_check_history.json";
 pub const SUMMARY: &str = "refiner_summary.json";
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoundSummary {
+    pub round: usize,
+    pub discovered_bottlenecks: usize,
+    pub accepted_drivers: usize,
+    pub covered_branches_after: Option<u64>,
+    pub covered_lines_after: Option<u64>,
+    pub covered_functions_after: Option<u64>,
+}
+
+impl RoundSummary {
+    pub fn should_stop(&self) -> bool {
+        self.discovered_bottlenecks == 0 || self.accepted_drivers == 0
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RefinementPhase {
+    #[default]
+    Discover,
+    Discovered,
+    Generated,
+    Collected,
+}
+
+/// Optional additive progress state keeps legacy checkpoint manifests/stages readable.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RefinementProgress {
+    pub phase: RefinementPhase,
+    pub attempted_targets:
+        std::collections::HashSet<crate::dynamic_analysis_helper::BottleneckTargetKey>,
+    pub driver_start: usize,
+    pub discovered_bottlenecks: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Progress {
     pub baseline_kind: String,
@@ -65,9 +100,21 @@ pub struct Progress {
     #[serde(default)]
     pub interrupted_ids: Vec<std::ops::Range<usize>>,
     pub program_ids: std::collections::BTreeSet<usize>,
+    #[serde(default)]
+    pub rounds: Vec<RoundSummary>,
+    #[serde(default)]
+    pub refinement: Option<RefinementProgress>,
 }
 
 impl Progress {
+    pub fn next_refinement_round(&self, limit: usize) -> Option<usize> {
+        if self.rounds.len() >= limit || self.rounds.last().is_some_and(RoundSummary::should_stop) {
+            None
+        } else {
+            Some(self.rounds.len() + 1)
+        }
+    }
+
     pub fn record(&mut self, stage: &str, snapshot: CoverageSnapshot, covered: u64, total: u64) {
         self.snapshots.insert(stage.into(), snapshot);
         self.observer_counts.insert(stage.into(), covered);
@@ -126,7 +173,8 @@ impl Progress {
                 "covered_after_refine":self.observer_counts.get("after_refine"),
                 "total_branches":self.observer_counts.get("total")
             },
-            "CodeCoverage":code
+            "CodeCoverage":code,
+            "rounds":self.rounds
         }))
     }
 }

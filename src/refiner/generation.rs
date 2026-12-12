@@ -8,7 +8,7 @@ use super::{
 use crate::{
     config::{self, get_library_name},
     dynamic_analysis_helper::{
-        extract_useful_error_message, generate_driver_for_bottleneck,
+        extract_useful_error_message, generate_driver_for_bottleneck_with_session,
         get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
         validate_no_bad_string_escapes, BottleneckAndDriver, BottleneckFunction, DriverFromLLM,
         MinBinaryHeap, MyInstrumentationMonitor, MAX_LLM_REQUEST_PAR_N,
@@ -109,6 +109,17 @@ struct ApiPickResp {
     selected: Vec<ApiPick>,
 }
 
+/// Bound requests by the number of APIs still needed, including on legacy
+/// providers. A zero/invalid override cannot disable progress or create a storm.
+fn api_selection_batch_size(need: usize, opencode: bool, configured: Option<&str>) -> usize {
+    let default_cap = if opencode { 6 } else { MAX_LLM_REQUEST_PAR_N };
+    let cap = configured
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default_cap);
+    need.min(cap)
+}
+
 fn select_apis_from_uncovered(
     uncovered_apis: &[&String],
     max_select: usize,
@@ -158,7 +169,11 @@ fn select_apis_from_uncovered(
         let llm_file_arc: Arc<Mutex<File>> = Arc::new(Mutex::new(llm_record_file.try_clone()?));
 
         // issue multiple parallel selection requests, then merge results
-        let par_n: usize = crate::dynamic_analysis_helper::MAX_LLM_REQUEST_PAR_N;
+        let par_n = api_selection_batch_size(
+            need,
+            config::is_provider_opencode(),
+            std::env::var("AGENTGEN_API_SELECT_PAR_N").ok().as_deref(),
+        );
         let mut tasks = TaskBatch::new(deopt, "api_selection")?;
         let _runtime_guard = rt.enter();
         for index in 0..par_n {
@@ -327,20 +342,24 @@ pub fn generate_drivers_from_bottlenecks(
             let shared_observer = Arc::clone(&shared_observer);
             let shared_exec = Arc::clone(&shared_exec);
 
-            let task_id = bottleneck.function.signature.clone();
+            let task_id = if bottleneck.is_intraprocedural() {
+                let jump = &bottleneck.most_relevant_path[0];
+                format!("{}:jump={}:direction={}", bottleneck.function.signature, jump.jump_id, jump.jump_direction)
+            } else { bottleneck.function.signature.clone() };
             tasks.spawn(task_id, async move {
                 let _p = permit.acquire_owned().await?;
                 let mut last_failure: Option<eyre::Report> = None;
                 let mut last_err_msg: Option<String> = None;
                 let mut last_err_program: Option<String> = None;
                 let mut last_thought: Option<String> = None;
+                let mut session_id = None;
                 let mut refine_iteration: u64 = 0;
                 let start_time = std::time::Instant::now();
 
                 let max_refine_iters = get_max_refine_iteration();
                 while refine_iteration < max_refine_iters {
                     refine_iteration += 1;
-                    let driver_from_llm_result = generate_driver_for_bottleneck(
+                    let driver_from_llm_result = generate_driver_for_bottleneck_with_session(
                         &bottleneck,
                         &static_info,
                         driver_path_cc.clone(),
@@ -349,6 +368,7 @@ pub fn generate_drivers_from_bottlenecks(
                         &last_err_msg,
                         &last_err_program,
                         &last_thought,
+                        &mut session_id,
                     ).await;
                     let driver_from_llm: DriverFromLLM = match driver_from_llm_result {
                         Ok(v) => v,
@@ -525,6 +545,7 @@ pub fn generate_drivers_for_api_picks(
                 let mut last_failure: Option<eyre::Report> = None;
                 let mut last_err_msg: Option<String> = None;
                 let mut last_err_program: Option<String> = None;
+                let mut session_id = None;
                 let per_api_max_retry: usize = std::cmp::max(3, config::RETRY_N as usize);
                 let mut attempts: usize = 0;
 
@@ -547,18 +568,6 @@ pub fn generate_drivers_for_api_picks(
                         user_prompt = format!("{user_prompt}\n{adjust}");
                     }
 
-                    let req = match request::create_chat_request_with_model(
-                        config::get_model_for_api_gen(),
-                        vec![
-                            ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
-                            ChatCompletionRequestMessage::User(user_prompt.clone().into()),
-                        ],
-                        None,
-                        Some(ResponseFormat::JsonObject),
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => { error!("failed to create per-api request: {e:?}"); last_failure = Some(e); continue; }
-                    };
                     {
                         let mut file = llm_file_arc.lock().map_err(|_|eyre::eyre!("log lock poisoned"))?;
                         writeln!(
@@ -571,12 +580,40 @@ pub fn generate_drivers_for_api_picks(
                         )?;
                     }
 
-                    let resp = request::get_chat_response(req).await;
-                    let resp = match resp {
+                    let response_result: Result<String> = if config::is_provider_opencode() {
+                        crate::agentgen::refiner_bridge::generate_api_driver_with_opencode(
+                            &project_name,
+                            &per_api_system_prompt,
+                            &user_prompt,
+                            &mut session_id,
+                        ).await
+                    } else {
+                        let req = match request::create_chat_request_with_model(
+                            config::get_model_for_api_gen(),
+                            vec![
+                                ChatCompletionRequestMessage::System(per_api_system_prompt.clone().into()),
+                                ChatCompletionRequestMessage::User(user_prompt.clone().into()),
+                            ],
+                            None,
+                            Some(ResponseFormat::JsonObject),
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error!("failed to create per-api request: {e:?}");
+                                last_failure = Some(e);
+                                continue;
+                            }
+                        };
+                        request::get_chat_response(req).await.and_then(|resp| {
+                            Ok(resp.choices.first()
+                                .ok_or_else(|| eyre::eyre!("empty driver generation response"))?
+                                .message.content.clone().unwrap_or_default())
+                        })
+                    };
+                    let response = match response_result {
                         Ok(v) => v,
                         Err(e) => { error!("failed to get per-api response: {e:?}"); last_failure = Some(e); continue; }
                     };
-                    let response: String = resp.choices.first().ok_or_else(|| eyre::eyre!("empty driver generation response"))?.message.content.clone().unwrap_or_default();
                     {
                         let mut file = llm_file_arc.lock().map_err(|_|eyre::eyre!("log lock poisoned"))?;
                         writeln!(
@@ -667,4 +704,24 @@ pub fn generate_drivers_for_api_picks(
     batch.commit(deopt, observer)?;
     new_drivers.extend(results);
     Ok(new_drivers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::api_selection_batch_size;
+
+    #[test]
+    fn api_selection_scales_with_remaining_work() {
+        for opencode in [true, false] {
+            assert_eq!(api_selection_batch_size(0, opencode, None), 0);
+            assert_eq!(api_selection_batch_size(1, opencode, None), 1);
+            assert_eq!(api_selection_batch_size(2, opencode, None), 2);
+            assert_eq!(api_selection_batch_size(2, opencode, Some("100")), 2);
+            assert_eq!(api_selection_batch_size(8, opencode, Some("3")), 3);
+        }
+        for invalid in [None, Some("0"), Some("bad"), Some("-1")] {
+            assert_eq!(api_selection_batch_size(100, true, invalid), 6);
+            assert_eq!(api_selection_batch_size(100, false, invalid), 30);
+        }
+    }
 }

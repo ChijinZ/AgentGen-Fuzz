@@ -3,7 +3,18 @@ use std::io::{BufRead, Write};
 use eyre::{eyre, Result};
 use serde_json::{json, Value};
 
-use super::{analysis::LoadedTargetState, verify::verify_driver_source};
+use super::{
+    analysis::LoadedTargetState,
+    verify::{verify_driver_source_with_mode, VerificationMode},
+};
+
+pub fn verification_mode(args: &Value) -> Result<VerificationMode> {
+    match args.get("mode") {
+        None => Ok(VerificationMode::CompileOnly),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| eyre!("`mode` must be \"compile_only\" or \"full\"")),
+    }
+}
 
 /// Pluggable backend for MCP tool execution (allows unit testing without disk fixtures).
 pub trait McpToolBackend {
@@ -51,7 +62,11 @@ impl McpToolBackend for TargetMcpBackend {
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize);
                 let query = args.get("query").and_then(|v| v.as_str());
-                let ctx = state.find_nearest_path(func_index, query)?;
+                let jump_id = args
+                    .get("jump_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let ctx = state.find_nearest_path_for_jump(func_index, query, jump_id)?;
                 Ok(serde_json::to_value(ctx)?)
             }
             "query_call_context" => {
@@ -102,7 +117,9 @@ impl McpToolBackend for TargetMcpBackend {
                     .get("check_new_coverage")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let report = verify_driver_source(&self.target, code, check_new_coverage)?;
+                let mode = verification_mode(args)?;
+                let report =
+                    verify_driver_source_with_mode(&self.target, code, check_new_coverage, mode)?;
                 Ok(serde_json::to_value(report)?)
             }
             other => Err(eyre!("Unknown AgentGen MCP tool: {}", other)),
@@ -138,6 +155,10 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
                     "func_index": {
                         "type": "integer",
                         "description": "Instrumented function index of the target bottleneck."
+                    },
+                    "jump_id": {
+                        "type": "integer",
+                        "description": "Optional exact branch ID when a function has several frontier targets."
                     },
                     "query": {
                         "type": "string",
@@ -201,7 +222,7 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
     if allow_verify {
         tools.push(json!({
             "name": "verify_driver_usability",
-            "description": "Run AgentGen's staged verification pipeline (syntax/link -> sanitizer execute -> short fuzz -> optional observer new-branch check) on candidate C/C++ fuzz driver code.",
+            "description": "Check candidate C/C++ drivers. compile_only (default) checks escapes, syntax/types and library linking without execution (typically 1-2s). full also runs sanitizer/fuzz checks and optional coverage.",
             "inputSchema": {
                 "type": "object",
                 "required": ["driver_code"],
@@ -209,6 +230,12 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
                     "driver_code": {
                         "type": "string",
                         "description": "Complete C/C++ fuzz driver source containing LLVMFuzzerTestOneInput."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["compile_only", "full"],
+                        "default": "compile_only",
+                        "description": "compile_only never executes the candidate; full includes runtime and fuzz verification."
                     },
                     "check_new_coverage": {
                         "type": "boolean",
@@ -277,7 +304,8 @@ pub fn handle_jsonrpc_message<B: McpToolBackend>(msg: &Value, backend: &B) -> Op
             let args = params.get("arguments").unwrap_or(&Value::Null);
             match backend.call_tool(tool_name, args) {
                 Ok(data) => {
-                    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                    let text =
+                        serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,

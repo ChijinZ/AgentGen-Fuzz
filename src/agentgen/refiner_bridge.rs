@@ -15,7 +15,7 @@ use crate::{
         openai::strip_code_wrapper,
         opencode::{
             extract_json_payload, resolve_agentgen_mcp_command, resolve_target_workspace_dir,
-            run_opencode, OpenCodeOptions,
+            run_opencode, OpenCodeOptions, OpenCodeResponse,
         },
     },
 };
@@ -36,19 +36,46 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .iter()
         .map(|b| {
             format!(
-                "- jump_id={} line={} (must take `{}`): {}",
+                "- jump_id={} file={} line={} (must take `{}`): {}\nSource context (±10 lines):\n```cpp\n{}\n```",
                 b.jump_id,
+                b.file_path,
                 b.line,
                 b.required_direction,
                 if b.source_line.is_empty() {
                     "<source unavailable>"
                 } else {
                     b.source_line.as_str()
-                }
+                },
+                b.source_context,
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn bundled_branch_context(ctx: &super::analysis::NearestPathContext) -> String {
+    format!(
+        "{}\n\nTarget kind: {}\nTarget function (first ~35 lines):\n```cpp\n{}\n```",
+        format_branch_conditions(ctx),
+        ctx.target_kind,
+        ctx.target_function_preview
+    )
+}
+
+fn pick_branch_options(
+    system: String,
+    workspace: Option<PathBuf>,
+    mcp: Option<Vec<String>>,
+) -> OpenCodeOptions {
+    let mut opts = OpenCodeOptions::agentic_readonly(
+        "agentgen-pick-branch",
+        "AgentGen bottleneck feasibility evaluator",
+        system,
+        workspace,
+        mcp,
+    );
+    opts.max_steps = opts.max_steps.min(8);
+    opts
 }
 
 fn target_workspace_dir(project_name: &str) -> Option<PathBuf> {
@@ -84,13 +111,15 @@ pub async fn evaluate_bottleneck_feasibility_with_opencode(
          (`query_call_context`, `find_nearest_path`, `query_api_gadgets`).\n\
          Do NOT modify any files. Inspect only what is needed to judge whether the target bottleneck can be reached \
          by a small, local revision of the executable reference driver.\n\
+         Step budget: use at most 4-6 focused tool calls, rely on the bundled source context, \
+         and reserve the final step for JSON. Stop inspecting early enough to answer.\n\
          Your FINAL reply MUST be a single JSON object with exactly two fields:\n\
          {{\"is_easy\": true/false, \"thought\": \"concise technical reasoning\"}}\n\
          Do not wrap with extra commentary outside the JSON.",
         project = project_name
     );
 
-    let branch_text = format_branch_conditions(&ctx);
+    let branch_text = bundled_branch_context(&ctx);
     let call_chain = if ctx.call_chain_from_entry.is_empty() {
         "(unavailable)".to_string()
     } else {
@@ -138,13 +167,7 @@ pub async fn evaluate_bottleneck_feasibility_with_opencode(
         user_prompt
     )?;
 
-    let opts = OpenCodeOptions::agentic_readonly(
-        "agentgen-pick-branch",
-        "AgentGen bottleneck feasibility evaluator",
-        system_prompt,
-        workspace_dir,
-        mcp_cmd,
-    );
+    let opts = pick_branch_options(system_prompt, workspace_dir, mcp_cmd);
     let resp = run_opencode(&opts, &user_prompt)
         .await
         .map_err(|e| RefineError::OpenAI(format!("OpenCode pick_branch failed: {}", e)))?;
@@ -187,6 +210,31 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
     last_error_program: &Option<String>,
     last_thought: &Option<String>,
 ) -> Result<DriverFromLLM, RefineError> {
+    generate_driver_for_bottleneck_with_opencode_session(
+        bottleneck,
+        static_info,
+        driver_path_cc,
+        driver_path_c,
+        prompt_record_file,
+        last_error_msg,
+        last_error_program,
+        last_thought,
+        &mut None,
+    )
+    .await
+}
+
+pub async fn generate_driver_for_bottleneck_with_opencode_session(
+    bottleneck: &BottleneckFunction,
+    static_info: &StaticInfoFromInstrumentation,
+    driver_path_cc: PathBuf,
+    driver_path_c: PathBuf,
+    prompt_record_file: &mut std::fs::File,
+    last_error_msg: &Option<String>,
+    last_error_program: &Option<String>,
+    last_thought: &Option<String>,
+    session_id: &mut Option<String>,
+) -> Result<DriverFromLLM, RefineError> {
     let project_name = get_library_name();
     let ctx = build_nearest_path_context(
         bottleneck,
@@ -211,7 +259,7 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
     let system_prompt = format!(
         "You are AgentGen's fuzz driver refinement agent for the C/C++ library `{project}`.\n\
          Your goal is to minimally revise an executable reference fuzz driver `d_ref` so that execution passes \
-         the remaining uncovered branch conditions Delta(d_ref, pi_b) and reaches the target bottleneck function.\n\n\
+         the remaining uncovered branch conditions Delta(d_ref, pi_b), executing the required target direction.\n\n\
          Rules:\n\
          1. Preserve the working API invocation order, initialization logic, headers, and resource cleanup of `d_ref`.\n\
          2. Make focused, local edits that satisfy the blocking branch conditions.\n\
@@ -221,6 +269,9 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
          5. Release all allocated resources before returning (no memory/FD leaks, no UB/ASAN errors).\n\
          6. Step budget discipline: use at most 4-6 focused tool calls to verify exact types/constants/call sites, \
             and ALWAYS stop calling tools early enough to emit your final JSON response before hitting the step limit.\n\
+         When `agentgen_verify_driver_usability` is available, you may call it once with \
+         {{\"driver_code\": \"<complete candidate source>\", \"mode\": \"compile_only\"}} \
+         to catch syntax/type/link errors (typically 1-2 seconds) before emitting final JSON.\n\
          7. Your FINAL reply MUST be a single valid JSON object with exact keys:\n\
             {{\"driver\": \"<complete C/C++ driver source>\", \"thought\": \"<concise explanation of the revision>\"}}\n\n\
          Exported `{project}` APIs (summary):\n{apis}",
@@ -228,7 +279,7 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
         apis = apis_preview
     );
 
-    let branch_text = format_branch_conditions(&ctx);
+    let branch_text = bundled_branch_context(&ctx);
     let call_chain = if ctx.call_chain_from_entry.is_empty() {
         "(unavailable)".to_string()
     } else {
@@ -317,7 +368,7 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
         mcp_cmd,
     );
 
-    let resp = run_opencode(&opts, &user_prompt)
+    let resp = run_with_session(opts, &user_prompt, session_id)
         .await
         .map_err(|e| RefineError::OpenAI(format!("OpenCode driver generation failed: {}", e)))?;
 
@@ -354,4 +405,229 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
         driver: strip_code_wrapper(&parsed.driver),
         thought: parsed.thought,
     })
+}
+
+/// A session belongs to one target's retry loop. Never share it across parallel
+/// harnesses. Clear failed resumes before trying once more with a fresh session.
+async fn run_with_session(
+    mut opts: OpenCodeOptions,
+    prompt: &str,
+    session_id: &mut Option<String>,
+) -> eyre::Result<OpenCodeResponse> {
+    opts.session_id = session_id.clone();
+    let response = match run_opencode(&opts, prompt).await {
+        Err(err) if opts.session_id.is_some() => {
+            warn!("OpenCode session resume failed; retrying fresh: {err}");
+            *session_id = None;
+            opts.session_id = None;
+            run_opencode(&opts, prompt).await?
+        }
+        result => result?,
+    };
+    if let Some(id) = response
+        .session_id
+        .as_ref()
+        .filter(|id| !id.trim().is_empty())
+    {
+        *session_id = Some(id.clone());
+    }
+    Ok(response)
+}
+
+/// Uncovered public API synthesis uses the same source inspection permissions
+/// and MCP integration as branch refinement; legacy providers stay on chat.
+pub async fn generate_api_driver_with_opencode(
+    project: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    session_id: &mut Option<String>,
+) -> eyre::Result<String> {
+    let opts = OpenCodeOptions::agentic_readonly(
+        "agentgen-api-driver",
+        "AgentGen uncovered public API driver synthesis",
+        format!("{system_prompt}\nInspect the exact header declaration, struct definitions, and usage patterns for the target API before synthesizing a harness. You have read-only source and MCP access. Do not edit files. Use at most 4-6 focused tool calls and reserve the final step for JSON. When agentgen_verify_driver_usability is available, you may call it once with {{\"driver_code\":\"<complete candidate source>\",\"mode\":\"compile_only\"}} to catch syntax/type/link errors (typically 1-2 seconds) before emitting final JSON. Return only {{\"driver\":\"complete C/C++ LLVMFuzzerTestOneInput source\",\"thought\":\"concise reasoning\"}}."),
+        target_workspace_dir(project),
+        resolve_agentgen_mcp_command(project, config::get_opencode_allow_mcp_verify()),
+    );
+    Ok(run_with_session(opts, user_prompt, session_id).await?.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, DynamicInfoForAnalysis,
+    };
+
+    #[test]
+    fn bundled_context_has_exact_condition_and_numbered_ten_line_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cJSON.c");
+        let source = (1..=80)
+            .map(|n| {
+                if n == 35 {
+                    "if (input[0] == '\\0')".to_string()
+                } else {
+                    format!("// source line {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, source).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cjson_intra_frontier.json"
+        ))
+        .unwrap();
+        let mut s: StaticInfoFromInstrumentation =
+            serde_json::from_value(fixture["static_info"].clone()).unwrap();
+        let d: DynamicInfoForAnalysis =
+            serde_json::from_value(fixture["dynamic_info"].clone()).unwrap();
+        s.funcs[1].file_path = path.to_string_lossy().into_owned();
+        s.funcs[1].end_line = 80;
+        s.jumps[1].line = 35;
+        let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
+        let target = loop {
+            let b = heap.pop_min().unwrap();
+            if b.function.func_index == 1 {
+                break b;
+            }
+        };
+        let ctx = build_nearest_path_context(&target, &s, None, None);
+        let condition = &ctx.uncovered_branch_conditions[0];
+        assert_eq!(condition.line, 35);
+        assert_eq!(condition.source_line, "if (input[0] == '\\0')");
+        assert_eq!(condition.required_direction, "false");
+        assert_eq!(condition.source_context.lines().count(), 21);
+        assert!(condition.source_context.starts_with("   25 |"));
+        assert!(condition
+            .source_context
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("   45 |"));
+        assert_eq!(ctx.target_function_preview.lines().count(), 35);
+        let bundled = bundled_branch_context(&ctx);
+        assert!(bundled.contains("must take `false`"));
+        assert!(bundled.contains("   25 | // source line 25"));
+        assert!(bundled.contains("Target kind: intraprocedural_branch"));
+        assert!(bundled.contains("first ~35 lines"));
+        // Clamp at file boundaries, without flipping or rewriting source text.
+        s.jumps[1].line = 1;
+        let early = build_nearest_path_context(&target, &s, None, None);
+        assert_eq!(
+            early.uncovered_branch_conditions[0]
+                .source_context
+                .lines()
+                .count(),
+            11
+        );
+        s.jumps[1].line = 80;
+        let late = build_nearest_path_context(&target, &s, None, None);
+        assert_eq!(
+            late.uncovered_branch_conditions[0]
+                .source_context
+                .lines()
+                .count(),
+            11
+        );
+        s.funcs[1].file_path = "/missing/cJSON.c".into();
+        let missing = build_nearest_path_context(&target, &s, None, None);
+        assert!(missing.uncovered_branch_conditions[0]
+            .source_context
+            .is_empty());
+    }
+
+    #[test]
+    fn pick_branch_budget_preserves_lower_configured_limits() {
+        let opts = pick_branch_options("system".into(), None, None);
+        let generation =
+            OpenCodeOptions::agentic_readonly("generate", "desc", "system", None, None);
+        assert_eq!(opts.max_steps, generation.max_steps.min(8));
+        assert!(opts.max_steps <= 8);
+    }
+
+    fn mock_options(dir: &std::path::Path, script: &str) -> OpenCodeOptions {
+        let bin = dir.join("run");
+        std::fs::write(&bin, script).unwrap();
+        let mut opts = OpenCodeOptions::agentic_readonly(
+            "test-session",
+            "desc",
+            "system",
+            Some(dir.into()),
+            None,
+        );
+        // Invoke the interpreter directly to avoid ETXTBSY when other test
+        // threads fork while the temporary script is being written.
+        opts.executable = "/bin/bash".into();
+        opts.permission_mode = crate::request::opencode::PermissionMode::ReadOnlyCodebase;
+        opts
+    }
+
+    #[tokio::test]
+    async fn session_id_propagates_through_generate_and_refine_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = mock_options(
+            dir.path(),
+            r#"#!/bin/bash
+set -eu
+printf '%s\n' "$@" >> args
+if [ -e generated ]; then
+    case " $* " in *" --session ses_generated "*) ;; *) exit 3 ;; esac
+else
+    case " $* " in *" --session "*) exit 4 ;; esac
+    touch generated
+fi
+echo '{"type":"text","sessionID":"ses_generated","part":{"text":"{\"driver\":\"int f(){}\",\"thought\":\"ok\"}"}}'
+"#,
+        );
+        let mut session = None;
+        run_with_session(opts.clone(), "GenerateDriver", &mut session)
+            .await
+            .unwrap();
+        assert_eq!(session.as_deref(), Some("ses_generated"));
+        run_with_session(opts.clone(), "RefineDriver", &mut session)
+            .await
+            .unwrap();
+        run_with_session(opts, "RefineDriver again", &mut session)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(args.lines().filter(|line| *line == "--session").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_resume_falls_back_to_fresh_and_clears_stale_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = mock_options(
+            dir.path(),
+            r#"#!/bin/bash
+set -eu
+printf '%s\n' "$@" >> args
+case " $* " in *" --session ses_expired "*) exit 3 ;; esac
+echo '{"type":"text","sessionID":"ses_fresh","part":{"text":"{\"thought\":\"ok\"}"}}'
+"#,
+        );
+        let mut session = Some("ses_expired".into());
+        run_with_session(opts, "RefineDriver", &mut session)
+            .await
+            .unwrap();
+        assert_eq!(session.as_deref(), Some("ses_fresh"));
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.lines().filter(|line| *line == "RefineDriver").count(),
+            2
+        );
+        assert_eq!(args.lines().filter(|line| *line == "--session").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_fresh_retry_does_not_retain_expired_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = mock_options(dir.path(), "#!/bin/bash\nexit 3\n");
+        let mut session = Some("ses_expired".into());
+        assert!(run_with_session(opts, "RefineDriver", &mut session)
+            .await
+            .is_err());
+        assert!(session.is_none());
+    }
 }
