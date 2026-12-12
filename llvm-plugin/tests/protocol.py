@@ -24,6 +24,115 @@ class InstrumentationProtocol(unittest.TestCase):
                                  before, "-o", after], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_origins_indirect_candidates_callsites_and_fingerprints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "analysis.c"
+            source.write_text(r"""
+#include <stddef.h>
+struct State { char tag; int level; int (*callback)(int); };
+__attribute__((noinline)) int slow(int x) { return x + 2; }
+__attribute__((noinline)) int fast(int x) { return x + 1; }
+struct Config { int limit; int (*func)(int); };
+static const struct Config configuration_table[] = { {1, slow}, {2, fast} };
+__attribute__((noinline)) void assign(struct State *s) { s->callback = slow; }
+__attribute__((noinline)) int alternate(int x) { return x + 3; }
+__attribute__((noinline)) void assign_via_param(struct State *s, int (*fn)(int)) { s->callback = fn; }
+__attribute__((noinline)) int dispatch(struct State *s, unsigned index) {
+    if (s->level == 7) return fast(s->level);
+    if (index < 2) return configuration_table[index].func(s->level);
+    return s->callback(s->level);
+}
+int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    struct State s = {0, size ? data[0] : 0, fast};
+    assign(&s);
+    assign_via_param(&s, alternate);
+    return dispatch(&s, size);
+}
+""")
+            raw, after = root / "raw.bc", root / "after.bc"
+            env = dict(os.environ, ENABLE_MY_INSTRUMENTATION="false")
+            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-emit-llvm", "-c",
+                            source, "-o", raw], env=env, check=True, capture_output=True)
+            env.update(ENABLE_MY_INSTRUMENTATION="true", MY_OUTPUT_FILE_NAME=str(root / "analysis"))
+            self.instrument(raw, after, env)
+            static = json.loads((root / "analysis.staticinfo.json").read_text())
+            functions = {f["name"]: f["func_index"] for f in static["Funcs"] if f}
+            jumps = [j for j in static["Jumps"] if j.get("func_index") == functions["dispatch"]]
+            field = next(o for j in jumps for o in j["operand_origins"] if o["kind"] == "ArgumentField")
+            self.assertEqual((field["arg_index"], field["arg_name"], field["field_name"], field["offset"]),
+                             (0, "s", "level", 4))
+            for j in jumps:
+                self.assertIn("block_id", j)
+                self.assertRegex(j["jump_fingerprint"], r"^[0-9a-f]{32}$")
+                self.assertTrue(all(re.fullmatch(r"[0-9a-f]{32}", a["arm_fingerprint"]) for a in j["arms"]))
+            indirect = [i for i in static["IndirectCalls"] if i["caller_func_index"] == functions["dispatch"]]
+            table = next(i for i in indirect if any(c["edge_kind"] == "ConstantTableCandidate" for c in i["candidates"]))
+            self.assertEqual({c["function_name"] for c in table["candidates"]}, {"slow", "fast"})
+            callback = next(i for i in indirect if any(c["edge_kind"] == "CallbackAssignmentCandidate" for c in i["candidates"]))
+            self.assertTrue({"slow", "alternate"} <= {c["function_name"] for c in callback["candidates"]})
+            self.assertTrue(all(i["has_unknown_candidates"] for i in indirect))
+            sites = static["CallSites"]
+            self.assertEqual(len({s["callsite_id"] for s in sites}), len(sites))
+            call = next(s for s in sites if s["caller_func_index"] == functions["dispatch"] and s.get("callee_name") == "fast")
+            self.assertEqual(call["edge_kind"], "Direct")
+            self.assertEqual(call["callee_func_index"], functions["fast"])
+            self.assertTrue(call["control_dependencies"])
+            self.assertEqual(call["control_dependencies"][0]["arm_id"], 1)
+            self.assertIn("source_location", call)
+            for site in indirect:
+                self.assertTrue(any(s.get("indirect_callsite_id") == site["callsite_id"] for s in sites))
+            # Candidate edges must not pollute the legacy direct graph.
+            self.assertNotIn(str(functions["slow"]), static["CallGraph"][str(functions["dispatch"])])
+
+    def test_bounded_phi_origins_and_shared_callsite_control_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "cycles.c"
+            source.write_text(r"""
+__attribute__((noinline)) int leaf(int x) { return x + 1; }
+__attribute__((noinline)) int cycle(unsigned count) {
+    unsigned value = 0;
+    while (value < count) value += (count & 1) + 1;
+    return value;
+}
+__attribute__((noinline)) int shared(int x) {
+    if (x == 7) leaf(x);
+    return leaf(x + 1);
+}
+__attribute__((noinline)) int from_call(int x) { if (leaf(x) == 2) return 1; return 0; }
+__attribute__((noinline)) int merge(int x, int y) { if (x + y == 7) return 1; return 0; }
+__attribute__((noinline)) int sw1(int x) { switch(x) {case -1: return leaf(x); default: return 0;} }
+__attribute__((noinline)) int sw2(int x) { switch(x) {case -2: return leaf(x); default: return 0;} }
+""")
+            raw, promoted, after = (root / name for name in ("raw.bc", "promoted.bc", "after.bc"))
+            env = dict(os.environ, ENABLE_MY_INSTRUMENTATION="false")
+            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-Xclang", "-disable-O0-optnone",
+                            "-emit-llvm", "-c", source, "-o", raw], env=env, check=True, capture_output=True)
+            subprocess.run([args.llvm_bin / "opt", "-passes=mem2reg", raw, "-o", promoted],
+                           env=env, check=True, capture_output=True)
+            env.update(ENABLE_MY_INSTRUMENTATION="true", MY_OUTPUT_FILE_NAME=str(root / "cycles"))
+            self.instrument(promoted, after, env)
+            static = json.loads((root / "cycles.staticinfo.json").read_text())
+            funcs = {f["name"]: f["func_index"] for f in static["Funcs"] if f}
+            def origins(function):
+                def walk(origin):
+                    yield origin
+                    for child in origin.get("origins", []):
+                        yield from walk(child)
+                return [o for j in static["Jumps"] if j.get("func_index") == funcs[function]
+                        for origin in j["operand_origins"] for o in walk(origin)]
+            self.assertTrue(any(o["kind"] == "Unknown" and "cyclic" in o.get("uncertainty_reason", "") for o in origins("cycle")))
+            self.assertTrue(any(o["kind"] == "Argument" for o in origins("cycle")))
+            self.assertTrue(any(o["kind"] == "CallResult" for o in origins("from_call")))
+            self.assertTrue(any(o["kind"] == "Merged" for o in origins("merge")))
+            calls = [c for c in static["CallSites"] if c["caller_func_index"] == funcs["shared"]]
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(calls[0]["control_dependencies"])
+            self.assertFalse(calls[1]["control_dependencies"])
+            switches = [next(j for j in static["Jumps"] if j.get("func_index") == funcs[f] and j["type"] == "switch") for f in ("sw1", "sw2")]
+            self.assertNotEqual(switches[0]["jump_fingerprint"], switches[1]["jump_fingerprint"])
+
     def test_lto_plugin_versioned_protocol_and_zero_duplicates_on_llvm17(self):
         version = subprocess.run([args.llvm_bin / "clang", "--version"],
                                  check=True, capture_output=True, text=True).stdout
@@ -61,7 +170,7 @@ int main(void) {
             static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
             self.assertEqual(static["schema_version"], 1)
             self.assertEqual(static["runtime_abi_version"], 1)
-            self.assertEqual(static["pass_version"], "1.1.0")
+            self.assertEqual(static["pass_version"], "1.2.0")
             self.assertTrue(static["llvm_version"].startswith("17."))
             self.assertEqual(static["build_id"], "protocol-lto-test")
             self.assertTrue({"invoke_apis", "ir_condition", "branch_directions"}
@@ -496,6 +605,8 @@ int main() {
                             "-o", binary], env=env, check=True, capture_output=True)
             static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
             functions = {f["name"]: f["func_index"] for f in static["Funcs"] if f}
+            self.assertTrue(any(d.get("control_kind") == "invoke"
+                                for site in static["CallSites"] for d in site["control_dependencies"]))
             shm = root / "shm"
             subprocess.run([binary], env=dict(env, MY_DYNAMIC_INFO_FILE=str(shm)),
                            check=True, capture_output=True)

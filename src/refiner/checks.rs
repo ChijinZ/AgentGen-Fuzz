@@ -12,20 +12,25 @@ pub fn check_program_with_tracking(
     deopt: &Deopt,
     executor: &Executor,
 ) -> Result<Option<ProgramError>> {
-    let mut results = executor
-        .check_programs_are_correct_with_tracking(&[program.clone()], deopt, true)
-        .map_err(|err| {
-            add_driver_check_record(DriverCheckRecord {
-                program_id: program.id,
-                category: DriverCheckCategory::ExecutionError,
-                error_message: Some(format!("{err:#}")),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-            });
-            err
-        })?;
-    results
-        .pop()
-        .ok_or_else(|| eyre::eyre!("missing check result for program {}", program.id))
+    let started = std::time::Instant::now();
+    let result = (|| {
+        let mut results = executor
+            .check_programs_are_correct_with_tracking(&[program.clone()], deopt, true)
+            .map_err(|err| {
+                add_driver_check_record(DriverCheckRecord {
+                    program_id: program.id,
+                    category: DriverCheckCategory::ExecutionError,
+                    error_message: Some(format!("{err:#}")),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+                err
+            })?;
+        results
+            .pop()
+            .ok_or_else(|| eyre::eyre!("missing check result for program {}", program.id))
+    })();
+    super::reporting::task_event(|t| t.verify_secs += started.elapsed().as_secs_f64());
+    result
 }
 
 pub fn save_program(
@@ -65,10 +70,17 @@ pub fn update_observer_and_queue_and_its_quality(
     deopt: &mut Deopt,
     observer: &mut Observer,
 ) -> Result<bool> {
+    let started = std::time::Instant::now();
     let result = (|| -> Result<bool> {
         let coverage = deopt
             .get_seed_coverage(driver.id)
             .wrap_err_with(|| format!("read coverage for program {}", driver.id))?;
+        super::reporting::task_event(|t| {
+            t.driver_ids.insert(driver.id);
+            t.coverage
+                .merge(&super::reporting::CoverageSet::from_coverage(&coverage));
+            t.advance(super::reporting::TargetState::Measured);
+        });
         let unique_branches = observer.has_unique_branch(&coverage);
         let has_new = !unique_branches.is_empty();
         driver.update_quality(unique_branches, deopt)?;
@@ -76,6 +88,11 @@ pub fn update_observer_and_queue_and_its_quality(
         observer.merge_coverage(&coverage);
         Ok(has_new)
     })();
+    super::reporting::task_event(|t| {
+        t.measure_secs += started.elapsed().as_secs_f64();
+        t.measurement_attempts += 1;
+        t.measurement_failures += u64::from(result.is_err());
+    });
     if let Err(err) = &result {
         add_driver_check_record(DriverCheckRecord {
             program_id: driver.id,

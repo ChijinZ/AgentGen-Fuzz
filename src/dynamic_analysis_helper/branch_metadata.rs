@@ -4,6 +4,9 @@ use super::*;
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BranchMetadata {
+    pub block_id: Option<u32>,
+    pub jump_fingerprint: String,
+    pub operand_origins: Vec<OperandOrigin>,
     pub condition_kind: String,
     pub predicate: String,
     pub condition_bitwidth: u32,
@@ -45,6 +48,7 @@ pub struct BranchSourceLocation {
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BranchArm {
+    pub arm_fingerprint: String,
     pub arm_id: u32,
     pub arm_kind: String,
     pub raw_direction: i64,
@@ -325,4 +329,113 @@ pub(super) fn decode_switch_region(
         }
     }
     Ok(())
+}
+
+/// Bounded local hints. Memory aliases, limits and merged dependencies remain explicit.
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OperandOrigin {
+    pub kind: String,
+    pub arg_index: Option<u32>,
+    pub arg_name: Option<String>,
+    pub field_name: Option<String>,
+    pub offset: Option<i64>,
+    #[serde(rename = "type")]
+    pub value_type: String,
+    pub confidence: String,
+    pub uncertainty_reason: Option<String>,
+    pub origins: Vec<OperandOrigin>,
+}
+
+impl InstrumentedJump {
+    fn identity_score(&self, other: &Self) -> Option<u8> {
+        if (self.line, self.col, &self.jump_type) != (other.line, other.col, &other.jump_type) {
+            return None;
+        }
+        let a = &self.branch_metadata;
+        let b = &other.branch_metadata;
+        if !a.jump_fingerprint.is_empty() && !b.jump_fingerprint.is_empty() {
+            return (a.jump_fingerprint == b.jump_fingerprint).then_some(3);
+        }
+        if !a.compatible_arms(b) {
+            return None;
+        }
+        if !a.condition_kind.is_empty() && !b.condition_kind.is_empty() {
+            let shape = |m: &BranchMetadata| {
+                m.operands
+                    .iter()
+                    .map(|o| {
+                        (
+                            o.operand_type.clone(),
+                            o.bitwidth,
+                            o.constant_kind.clone(),
+                            o.constant_bits.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Avoid SSA/debug names, which are build-local.
+            if shape(a) != shape(b) {
+                return None;
+            }
+            let successors = |m: &BranchMetadata| {
+                m.arms
+                    .iter()
+                    .map(|arm| (arm.arm_id, arm.target_block_id, arm.direct_callees.clone()))
+                    .collect::<Vec<_>>()
+            };
+            return Some(if successors(a) == successors(b) { 2 } else { 1 });
+        }
+        Some(0)
+    }
+}
+
+/// Match only uniquely supported identities. Ambiguous legacy duplicates stay separate.
+pub(super) fn match_jump_identities(
+    old: &StaticInfoFromInstrumentation,
+    new: &StaticInfoFromInstrumentation,
+    old_ids: &[usize],
+    new_ids: &[usize],
+) -> HashMap<usize, usize> {
+    let mut result = HashMap::new();
+    for &old_id in old_ids {
+        let score = |old_id: usize, new_id: usize| {
+            let mut instances = old.jumps[old_id].build_instances.clone();
+            if !old.build_id.is_empty() && old.build_ids.len() <= 1 {
+                instances.push(JumpBuildInstance {
+                    build_id: old.build_id.clone(),
+                    local_jump_id: old_id,
+                });
+            }
+            if instances
+                .iter()
+                .any(|i| new.jumps[new_id].build_instances.contains(i))
+            {
+                Some(4)
+            } else {
+                old.jumps[old_id].identity_score(&new.jumps[new_id])
+            }
+        };
+        let scores: Vec<_> = new_ids
+            .iter()
+            .filter_map(|&new_id| score(old_id, new_id).map(|s| (new_id, s)))
+            .collect();
+        let Some(best) = scores.iter().map(|(_, s)| *s).max() else {
+            continue;
+        };
+        let choices: Vec<_> = scores.iter().filter(|(_, s)| *s == best).collect();
+        if choices.len() != 1 {
+            continue;
+        }
+        let new_id = choices[0].0;
+        let reverse: Vec<_> = old_ids
+            .iter()
+            .filter_map(|&id| score(id, new_id).map(|s| (id, s)))
+            .collect();
+        let reverse_best = reverse.iter().map(|(_, s)| *s).max().unwrap();
+        if reverse_best == best && reverse.iter().filter(|(_, s)| *s == best).count() == 1 {
+            result.insert(old_id, new_id);
+        }
+    }
+    result
 }

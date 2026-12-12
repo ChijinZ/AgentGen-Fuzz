@@ -69,6 +69,8 @@ pub enum TaskTerminal<T> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskRecord {
     #[serde(default)]
+    pub telemetry: Option<super::reporting::TaskTelemetry>,
+    #[serde(default)]
     pub run_id: String,
     #[serde(default)]
     pub submission: usize,
@@ -92,6 +94,7 @@ pub struct TaskBatch<T: Send + 'static> {
     submitted: usize,
     ids: HashMap<Id, usize>,
     tasks: JoinSet<Result<Option<T>>>,
+    telemetry: HashMap<Id, std::sync::Arc<std::sync::Mutex<super::reporting::TaskTelemetry>>>,
     failures: HashMap<Id, std::sync::Arc<std::sync::Mutex<FailureCounts>>>,
 }
 
@@ -124,6 +127,9 @@ pub fn recover_pending(path: &Path, run_id: &str) -> Result<()> {
         .iter_mut()
         .filter(|r| r.run_id == run_id && r.state == "Pending")
     {
+        if let Some(t) = &mut record.telemetry {
+            t.advance(super::reporting::TargetState::Cancelled);
+        }
         record.state = "Cancelled".into();
         record.error = Some("interrupted before a terminal result was recorded".into());
         changed = true;
@@ -159,6 +165,7 @@ impl<T: Send + 'static> TaskBatch<T> {
             ids: HashMap::new(),
             tasks: JoinSet::new(),
             failures: HashMap::new(),
+            telemetry: HashMap::new(),
         })
     }
 
@@ -171,9 +178,28 @@ impl<T: Send + 'static> TaskBatch<T> {
         task_id: String,
         task: impl std::future::Future<Output = Result<Option<T>>> + Send + 'static,
     ) -> Result<tokio::task::AbortHandle> {
+        let stage = (self.stage == "apis").then_some(super::reporting::WorkStage::API);
+        self.spawn_work(task_id, stage, None, task)
+    }
+
+    pub fn spawn_work(
+        &mut self,
+        task_id: String,
+        stage: Option<super::reporting::WorkStage>,
+        target_key: Option<crate::dynamic_analysis_helper::BottleneckTargetKey>,
+        task: impl std::future::Future<Output = Result<Option<T>>> + Send + 'static,
+    ) -> Result<tokio::task::AbortHandle> {
+        use super::reporting::{task_event, TargetState, TaskTelemetry, TELEMETRY};
+        let data = TaskTelemetry {
+            work_stage: stage,
+            target_key,
+            lifecycle: vec![TargetState::Discovered, TargetState::Selected],
+            ..Default::default()
+        };
         let index = self.records.len();
         self.submitted += 1;
         self.records.push(TaskRecord {
+            telemetry: Some(data.clone()),
             run_id: self.run_id.clone(),
             submission: self.submitted,
             stage: self.stage.clone(),
@@ -184,7 +210,18 @@ impl<T: Send + 'static> TaskBatch<T> {
         });
         self.flush()?;
         let counts = std::sync::Arc::new(std::sync::Mutex::new(FailureCounts::default()));
-        let handle = self.tasks.spawn(FAILURES.scope(counts.clone(), task));
+        let telemetry = std::sync::Arc::new(std::sync::Mutex::new(data));
+        let handle = self.tasks.spawn(TELEMETRY.scope(
+            telemetry.clone(),
+            FAILURES.scope(counts.clone(), async move {
+                let start = std::time::Instant::now();
+                task_event(|t| t.advance(TargetState::Started));
+                let result = task.await;
+                task_event(|t| t.wall_secs = start.elapsed().as_secs_f64());
+                result
+            }),
+        ));
+        self.telemetry.insert(handle.id(), telemetry);
         self.failures.insert(handle.id(), counts);
         self.ids.insert(handle.id(), index);
         Ok(handle)
@@ -222,6 +259,21 @@ impl<T: Send + 'static> TaskBatch<T> {
             let record = &mut self.records[index];
             if let Some(counts) = self.failures.remove(&id) {
                 record.failure_counts = counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            }
+            if let Some(data) = self.telemetry.remove(&id) {
+                let mut data = data.lock().unwrap_or_else(|e| e.into_inner());
+                use super::reporting::TargetState;
+                if !matches!(
+                    data.lifecycle.last(),
+                    Some(TargetState::Covered | TargetState::MeasuredMiss)
+                ) {
+                    data.advance(if state == "Cancelled" {
+                        TargetState::Cancelled
+                    } else {
+                        TargetState::MeasurementUnknown
+                    });
+                }
+                record.telemetry = Some(data.clone());
             }
             record.state = state.into();
             record.error = error;

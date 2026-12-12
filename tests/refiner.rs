@@ -1149,3 +1149,296 @@ fn p1_bottleneck_round_snapshots_keep_latest_and_survive_checkpoint() -> eyre::R
     assert_eq!(loaded.len(), 3);
     Ok(())
 }
+
+#[test]
+fn batch4_stage_ledgers_deduplicate_against_one_wave_baseline() {
+    use prompt_fuzz::refiner::error::TaskRecord;
+    use std::collections::BTreeSet;
+    fn set(names: &[&str]) -> CoverageSet {
+        let values: BTreeSet<String> = names.iter().map(|n| (*n).into()).collect();
+        CoverageSet {
+            branches: values.clone(),
+            lines: values.clone(),
+            functions: values,
+        }
+    }
+    let mut progress = Progress {
+        coverage_baseline_set: set(&["baseline"]),
+        ..Default::default()
+    };
+    let records: Vec<_> = [
+        (WorkStage::API, vec!["baseline", "api"]),
+        (WorkStage::Inter, vec!["baseline", "shared", "inter"]),
+        (WorkStage::Inter, vec!["shared", "inter"]),
+        (WorkStage::Intra, vec!["baseline", "shared", "intra"]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (stage, names))| TaskRecord {
+        run_id: "test".into(),
+        submission: i + 1,
+        stage: "work".into(),
+        task_id: format!("{i}"),
+        state: "Produced".into(),
+        error: None,
+        failure_counts: Default::default(),
+        telemetry: Some(TaskTelemetry {
+            work_stage: Some(stage),
+            wall_secs: 60.0,
+            verify_secs: 10.0,
+            measure_secs: 20.0,
+            measurement_attempts: 1,
+            coverage: set(&names),
+            ..Default::default()
+        }),
+    })
+    .collect();
+    progress.account_tasks(&records);
+    assert_eq!(progress.stage_ledgers[&WorkStage::API].new_branches, 1);
+    let inter = &progress.stage_ledgers[&WorkStage::Inter];
+    assert_eq!(
+        (
+            inter.submitted,
+            inter.completed,
+            inter.new_branches,
+            inter.new_lines,
+            inter.new_functions
+        ),
+        (2, 2, 2, 2, 2)
+    );
+    assert_eq!(
+        (
+            inter.verify_secs,
+            inter.measure_secs,
+            inter.roi_branches_per_min
+        ),
+        (20.0, 40.0, Some(1.0))
+    );
+    assert_eq!(inter.overlapping_new_branches, 1);
+    assert_eq!(progress.stage_ledgers[&WorkStage::Intra].new_branches, 2);
+    assert_eq!(progress.coverage_baseline_set.branches.len(), 5);
+    progress.account_tasks(&records);
+    assert_eq!(progress.stage_ledgers[&WorkStage::Inter].submitted, 2);
+    let mut failed = records[0].clone();
+    failed.submission = 5;
+    let t = failed.telemetry.as_mut().unwrap();
+    t.work_stage = Some(WorkStage::Intra);
+    t.measurement_failures = 1;
+    t.coverage = set(&["api", "inter"]); // old coverage is not credited again
+    progress.account_tasks(&[failed]);
+    let intra = &progress.stage_ledgers[&WorkStage::Intra];
+    assert_eq!(intra.new_branches, 2);
+    assert_eq!(intra.measurement_failure_rate, Some(0.5));
+    let saved: Progress = serde_json::from_slice(&serde_json::to_vec(&progress).unwrap()).unwrap();
+    assert_eq!(
+        saved.stage_ledgers[&WorkStage::Inter].credited,
+        inter_set(&records)
+    );
+    fn inter_set(records: &[TaskRecord]) -> CoverageSet {
+        let mut set = records[1].telemetry.as_ref().unwrap().coverage.clone();
+        set.branches.remove("baseline");
+        set.lines.remove("baseline");
+        set.functions.remove("baseline");
+        set
+    }
+}
+
+#[test]
+fn batch4_lifecycle_only_measured_outcomes_exclude_targets() {
+    use TargetState::*;
+    assert!(Discovered.transition(Covered).is_none());
+    assert_eq!(Discovered.transition(Selected), Some(Selected));
+    assert_eq!(Selected.transition(Started), Some(Started));
+    assert_eq!(Started.transition(Measured), Some(Measured));
+    assert_eq!(Measured.transition(MeasuredMiss), Some(MeasuredMiss));
+    assert_eq!(MeasurementUnknown.transition(Selected), Some(Selected));
+    assert_eq!(Cancelled.transition(Selected), Some(Selected));
+    assert_eq!(Covered.transition(MeasurementUnknown), Some(Covered));
+    let mut progress = Progress::default();
+    for (i, state) in [
+        Discovered,
+        Selected,
+        Started,
+        Measured,
+        Covered,
+        MeasuredMiss,
+        MeasurementUnknown,
+        Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        progress.target_lifecycles.push(TargetLifecycle {
+            key: (i, None),
+            state,
+            history: vec![state],
+        });
+    }
+    assert_eq!(
+        progress.excluded_targets(),
+        [(4, None), (5, None)].into_iter().collect()
+    );
+    let old: Progress = serde_json::from_value(serde_json::json!({
+        "baseline_kind":"legacy", "timings":{},"snapshots":{},"observer_counts":{},"program_ids":[],
+        "refinement":{"phase":"Discovered","attempted_targets":[[123,null]],"driver_start":0,"discovered_bottlenecks":1}
+    })).unwrap();
+    assert!(old.excluded_targets().is_empty()); // discovery-only legacy attempts are retriable
+}
+
+#[test]
+fn batch4_budget_fixed_is_reproducible_and_adaptive_favors_measured_roi() {
+    use std::collections::BTreeMap;
+    let available: BTreeMap<_, _> = WorkStage::ALL.into_iter().map(|s| (s, 20)).collect();
+    let mut ledgers = BTreeMap::new();
+    for (stage, roi) in [
+        (WorkStage::API, 1.0),
+        (WorkStage::Inter, 9.0),
+        (WorkStage::Intra, 2.0),
+    ] {
+        ledgers.insert(
+            stage,
+            StageLedger {
+                submitted: 2,
+                roi_branches_per_min: Some(roi),
+                ..Default::default()
+            },
+        );
+    }
+    let fixed = allocate_budget(
+        BudgetPolicy::Fixed,
+        2,
+        available.clone(),
+        &ledgers,
+        1,
+        9,
+        100,
+    );
+    assert!(fixed.allocations.values().all(|n| *n == 3));
+    let adaptive = allocate_budget(
+        BudgetPolicy::RoiAdaptive,
+        2,
+        available.clone(),
+        &ledgers,
+        1,
+        9,
+        100,
+    );
+    assert_eq!(
+        adaptive.allocations,
+        [
+            (WorkStage::API, 1),
+            (WorkStage::Inter, 7),
+            (WorkStage::Intra, 1)
+        ]
+        .into_iter()
+        .collect()
+    );
+    let no_measurement = allocate_budget(
+        BudgetPolicy::RoiAdaptive,
+        1,
+        available.clone(),
+        &BTreeMap::new(),
+        1,
+        9,
+        100,
+    );
+    assert_eq!(no_measurement.allocations, fixed.allocations);
+    let cap = allocate_budget(BudgetPolicy::RoiAdaptive, 3, available, &ledgers, 1, 9, 2);
+    assert_eq!(cap.allocations.values().sum::<usize>(), 2);
+    ledgers.get_mut(&WorkStage::Inter).unwrap().submitted += 3;
+    assert_eq!(adaptive.remaining_for(WorkStage::Inter, &ledgers), 4);
+    let restored: BudgetDecision =
+        serde_json::from_slice(&serde_json::to_vec(&adaptive).unwrap()).unwrap();
+    assert_eq!(restored.allocations, adaptive.allocations);
+    assert_eq!(BudgetConfig::default().policy, BudgetPolicy::Fixed);
+}
+
+#[test]
+fn batch4_task_journal_persists_measurements_and_unknowns_without_burning() -> eyre::Result<()> {
+    use prompt_fuzz::refiner::error::TaskBatch;
+    let root = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let mut tasks = TaskBatch::<usize>::open(root.path(), "test", "bottlenecks")?;
+        tasks.spawn_work(
+            "hit".into(),
+            Some(WorkStage::Inter),
+            Some((1, None)),
+            async {
+                record_target_measurement(Some(true), 1.0);
+                Ok(Some(1))
+            },
+        )?;
+        tasks.spawn_work(
+            "unknown".into(),
+            Some(WorkStage::Intra),
+            Some((2, None)),
+            async {
+                record_target_measurement(None, 1.0);
+                Ok(None)
+            },
+        )?;
+        tasks.finish().await?;
+        Ok::<(), eyre::Report>(())
+    })?;
+    let records = read_records(&root.path().join(TASKS))?;
+    assert_eq!(
+        records[0].telemetry.as_ref().unwrap().lifecycle,
+        vec![
+            TargetState::Discovered,
+            TargetState::Selected,
+            TargetState::Started,
+            TargetState::Measured,
+            TargetState::Covered
+        ]
+    );
+    let mut progress = Progress::default();
+    progress.account_tasks(&records);
+    assert_eq!(
+        progress.excluded_targets(),
+        [(1, None)].into_iter().collect()
+    );
+    assert_eq!(
+        progress.stage_ledgers[&WorkStage::Intra].measurement_failure_rate,
+        Some(1.0)
+    );
+    assert_eq!(
+        progress.stage_ledgers[&WorkStage::Intra].roi_branches_per_min,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn batch4_adaptive_tight_total_budget_preserves_unevaluated_stage_floors() {
+    use std::collections::BTreeMap;
+    let ledgers = [(
+        WorkStage::API,
+        StageLedger {
+            submitted: 2,
+            roi_branches_per_min: Some(100.0),
+            ..Default::default()
+        },
+    )]
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    let decision = allocate_budget(
+        BudgetPolicy::RoiAdaptive,
+        1,
+        WorkStage::ALL.into_iter().map(|s| (s, 10)).collect(),
+        &ledgers,
+        2,
+        10,
+        4,
+    );
+    assert_eq!(
+        decision.allocations,
+        [
+            (WorkStage::API, 0),
+            (WorkStage::Inter, 2),
+            (WorkStage::Intra, 2)
+        ]
+        .into_iter()
+        .collect()
+    );
+}

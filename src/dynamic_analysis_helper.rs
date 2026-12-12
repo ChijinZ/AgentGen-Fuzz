@@ -5,7 +5,9 @@ pub use observation::{
 };
 mod branch_metadata;
 mod shm_reader;
-pub use branch_metadata::{BranchArm, BranchMetadata, BranchOperand, SourceLine};
+pub use branch_metadata::{
+    BranchArm, BranchMetadata, BranchOperand, BranchSourceLocation, OperandOrigin, SourceLine,
+};
 mod branch_value;
 use branch_value::classify_branch_value;
 pub use branch_value::BranchValue;
@@ -2981,12 +2983,72 @@ pub struct StaticInfoFromInstrumentation {
     pub source_scope: TargetSourceScope,
     #[serde(rename = "APIs")]
     pub apis: Vec<usize>,
+    #[serde(default, rename = "IndirectCalls")]
+    pub indirect_calls: Vec<IndirectCallSite>,
+    #[serde(default, rename = "CallSites")]
+    pub call_sites: Vec<CallSite>,
     #[serde(rename = "CallGraph")]
     pub call_graph: PathSensitiveCallGraph,
     #[serde(rename = "Funcs", deserialize_with = "deserialize_funcs")]
     pub funcs: Vec<InstrumentedFunction>,
     #[serde(rename = "Jumps", deserialize_with = "deserialize_block")]
     pub jumps: Vec<InstrumentedJump>,
+}
+
+/// Static candidates never enter CallGraph or dynamic coverage counters.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IndirectCallCandidate {
+    pub function_name: String,
+    pub func_index: Option<usize>,
+    pub edge_kind: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IndirectCallSite {
+    pub callsite_id: usize,
+    pub local_callsite_id: Option<usize>,
+    pub build_id: String,
+    pub caller_func_index: usize,
+    pub edge_kind: String,
+    pub has_unknown_candidates: bool,
+    pub candidates: Vec<IndirectCallCandidate>,
+}
+impl Default for IndirectCallSite {
+    fn default() -> Self {
+        Self {
+            callsite_id: 0,
+            local_callsite_id: None,
+            build_id: String::new(),
+            caller_func_index: 0,
+            edge_kind: "Unresolved".into(),
+            has_unknown_candidates: true,
+            candidates: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CallControlDependency {
+    pub control_kind: String,
+    pub jump_id: Option<usize>,
+    pub arm_id: u32,
+    pub control_block_id: u32,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CallSite {
+    pub callsite_id: usize,
+    pub local_callsite_id: Option<usize>,
+    pub build_id: String,
+    pub caller_func_index: usize,
+    pub callee_func_index: Option<usize>,
+    pub callee_name: String,
+    pub indirect_callsite_id: Option<usize>,
+    pub edge_kind: String,
+    pub block_id: u32,
+    pub source_location: Option<BranchSourceLocation>,
+    pub control_dependencies: Vec<CallControlDependency>,
 }
 
 fn deserialize_block<'de, D>(deserializer: D) -> Result<Vec<InstrumentedJump>, D::Error>
@@ -3074,13 +3136,31 @@ impl StaticInfoFromInstrumentation {
         if self.funcs.is_empty() {
             return Ok(());
         }
-        let mut ours = self.capabilities.clone();
+        let analysis_only = |c: &str| {
+            matches!(
+                c,
+                "operand_origins" | "indirect_calls" | "call_sites" | "jump_fingerprints"
+            )
+        };
+        let mut ours: Vec<_> = self
+            .capabilities
+            .iter()
+            .filter(|c| !analysis_only(c))
+            .cloned()
+            .collect();
         ours.sort();
-        let mut theirs = other.capabilities.clone();
+        let mut theirs: Vec<_> = other
+            .capabilities
+            .iter()
+            .filter(|c| !analysis_only(c))
+            .cloned()
+            .collect();
         theirs.sort();
         eyre::ensure!(self.schema_version == other.schema_version
             && self.runtime_abi_version == other.runtime_abi_version
-            && self.pass_version == other.pass_version && self.llvm_version == other.llvm_version
+            && (self.pass_version == other.pass_version ||
+                ["1.1.0", "1.2.0"].contains(&self.pass_version.as_str()) && ["1.1.0", "1.2.0"].contains(&other.pass_version.as_str()))
+            && self.llvm_version == other.llvm_version
             && ours == theirs,
             "incompatible instrumentation protocols; rebuild baselines or select legacy_builtin for legacy artifacts");
         Ok(())
@@ -3095,31 +3175,35 @@ impl StaticInfoFromInstrumentation {
                     && f.start_line == function.start_line
             }) {
                 let positions = |info: &Self, id| {
-                    info.jumps
+                    let mut positions = info
+                        .jumps
                         .iter()
                         .filter(|j| j.func_index == id)
                         .map(|j| (j.line, j.col, j.jump_type.clone()))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    positions.sort();
+                    positions.dedup();
+                    positions
                 };
                 eyre::ensure!(
                     positions(self, existing.func_index) == positions(other, function.func_index),
                     "incompatible instrumentation for {}",
                     function.signature
                 );
-                for (ours, theirs) in self
+                for theirs in other
                     .jumps
                     .iter()
-                    .filter(|j| j.func_index == existing.func_index)
-                    .zip(
-                        other
-                            .jumps
-                            .iter()
-                            .filter(|j| j.func_index == function.func_index),
-                    )
+                    .filter(|j| j.func_index == function.func_index)
                 {
                     eyre::ensure!(
-                        ours.branch_metadata
-                            .compatible_arms(&theirs.branch_metadata),
+                        self.jumps
+                            .iter()
+                            .filter(|j| j.func_index == existing.func_index)
+                            .any(|ours| (ours.line, ours.col, &ours.jump_type)
+                                == (theirs.line, theirs.col, &theirs.jump_type)
+                                && ours
+                                    .branch_metadata
+                                    .compatible_arms(&theirs.branch_metadata)),
                         "incompatible branch predicates or switch arm IDs for {}",
                         function.signature
                     );
@@ -3167,8 +3251,8 @@ impl StaticInfoFromInstrumentation {
     ///
     /// The basic idea is to use function signature to match the functions in two binaries.
     /// we don't consider anonymous functions. So the function signature should be unique.
-    /// Then, we look into the jumps in each function. For the same function, the jumps should
-    /// be identical and in the same order. Therefore, we can match the jumps by their order.
+    /// Match source locations, then structural fingerprints or legacy predicate/arm facts.
+    /// Ambiguous instances remain separate so observations cannot be silently conflated.
     pub fn calibrate_and_update_from(
         &mut self,
         other: &StaticInfoFromInstrumentation,
@@ -3180,6 +3264,16 @@ impl StaticInfoFromInstrumentation {
             self.llvm_version = other.llvm_version.clone();
             self.build_id = other.build_id.clone();
             self.capabilities = other.capabilities.clone();
+        }
+        if !self.build_id.is_empty() && self.build_ids.len() <= 1 {
+            for jump in &mut self.jumps {
+                if jump.build_instances.is_empty() {
+                    jump.build_instances.push(JumpBuildInstance {
+                        build_id: self.build_id.clone(),
+                        local_jump_id: jump.jump_id,
+                    });
+                }
+            }
         }
         if !self.build_id.is_empty() && !self.build_ids.contains(&self.build_id) {
             self.build_ids.push(self.build_id.clone());
@@ -3205,9 +3299,6 @@ impl StaticInfoFromInstrumentation {
         // rather than assuming identical metadata implies identical instance.
         let old_contexts = other.caller_source_contexts();
         let new_contexts = self.caller_source_contexts();
-
-        // record the new function id in the updated "self"
-        let mut functions_in_other_but_not_in_current_self: HashSet<usize> = HashSet::new();
 
         // first, we need to match the functions
 
@@ -3257,73 +3348,6 @@ impl StaticInfoFromInstrumentation {
                     && new_func.start_line == old_func.start_line
                     && new_func.end_line == old_func.end_line
                 {
-                    // check the jumps inside the functions are the same
-                    let empty_vec: Vec<usize> = Vec::new();
-                    let old_jump_ids: &Vec<usize> = old_func_to_jumps_map
-                        .get(&old_func_id)
-                        .unwrap_or(&empty_vec);
-                    let new_jump_ids: &Vec<usize> = new_func_to_jumps_map
-                        .get(&new_func_id)
-                        .unwrap_or(&empty_vec);
-                    if old_jump_ids.len() != new_jump_ids.len() {
-                        error!(
-                            "although the functions are the same, the jumps inside are different\n
-                        old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
-                            old_jump_ids,
-                            new_jump_ids,
-                            other.funcs[old_func_id],
-                            self.funcs[new_func_id]
-                        );
-                        for old_jump_id in old_jump_ids {
-                            error!(
-                                "{} old_jump_info: {:?}",
-                                *old_jump_id, other.jumps[*old_jump_id]
-                            );
-                        }
-                        for new_jump_id in new_jump_ids {
-                            error!(
-                                "{} new_jump_info: {:?}",
-                                *new_jump_id, self.jumps[*new_jump_id]
-                            );
-                        }
-                        continue;
-                    } else {
-                        let mut has_different_jump = false;
-                        for (old_jump_id, new_jump_id) in
-                            old_jump_ids.iter().zip(new_jump_ids.iter())
-                        {
-                            if !(other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
-                                && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
-                                && other.jumps[*old_jump_id].jump_type
-                                    == self.jumps[*new_jump_id].jump_type)
-                            {
-                                // "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
-                                // old_jump_id,
-                                // new_jump_id,
-                                // other.jumps[*old_jump_id],
-                                // self.jumps[*new_jump_id]
-                                error!(
-                                    "although the functions are the same and the length of jumps inside them are the same, the jumps are different. function signature: \n
-                                    old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",old_jump_ids,
-                                    new_jump_ids,
-                                    other.funcs[old_func_id],
-                                    self.funcs[new_func_id]
-                                );
-                                error!(
-                                    "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
-                                    old_jump_id,
-                                    new_jump_id,
-                                    other.jumps[*old_jump_id],
-                                    self.jumps[*new_jump_id]
-                                );
-                                has_different_jump = true;
-                            }
-                        }
-                        if has_different_jump {
-                            continue;
-                        }
-                    }
-
                     old_new_func_id_map.insert(old_func_id, new_func_id);
                     matched_function_ids.insert(new_func_id);
                     matched = true;
@@ -3337,14 +3361,12 @@ impl StaticInfoFromInstrumentation {
                 new_func.func_index = new_func_id;
                 self.funcs.push(new_func);
                 old_new_func_id_map.insert(old_func_id, new_func_id);
-                functions_in_other_but_not_in_current_self.insert(new_func_id);
                 matched_function_ids.insert(new_func_id);
             }
         }
 
         // second, we need to match the jumps.
-        // we can only match the jumps by their functions. The basic idea is that
-        // the jumps in the same function should be the same and in the same order.
+        // Keep injective structural matches within calibrated functions.
         let mut ordered_old_func_ids: Vec<_> = old_func_to_jumps_map.keys().collect();
         ordered_old_func_ids.sort();
         for old_func_id in ordered_old_func_ids {
@@ -3356,49 +3378,121 @@ impl StaticInfoFromInstrumentation {
                 .get(&new_func_id)
                 .unwrap_or(&empty_vec);
 
-            if functions_in_other_but_not_in_current_self.contains(&new_func_id) {
-                // we need to add the jumps into the current "self"
-                assert!(
-                    new_jump_ids.is_empty(),
-                    "new jump ids should be empty. ids: {:?}",
-                    new_jump_ids
-                );
-                for old_jump_id in old_jump_ids {
-                    let new_jump_id = self.jumps.len();
-                    let mut new_jump = other.jumps[*old_jump_id].clone();
-                    new_jump.jump_id = new_jump_id;
-                    new_jump.func_index = new_func_id;
-                    self.jumps.push(new_jump);
-                    old_new_jump_id_map.insert(*old_jump_id, new_jump_id);
+            let identities =
+                branch_metadata::match_jump_identities(other, self, old_jump_ids, new_jump_ids);
+            for old_jump_id in old_jump_ids {
+                if let Some(new_id) = identities.get(old_jump_id) {
+                    let old = &other.jumps[*old_jump_id];
+                    let new = &mut self.jumps[*new_id];
+                    new.calibration_status = if !old.branch_metadata.jump_fingerprint.is_empty()
+                        && old.branch_metadata.jump_fingerprint
+                            == new.branch_metadata.jump_fingerprint
+                    {
+                        "unique_fingerprint"
+                    } else if !old.branch_metadata.condition_kind.is_empty() {
+                        "unique_structure"
+                    } else {
+                        "unique_location_or_build_identity"
+                    }
+                    .into();
+                    new.calibration_reason = None;
+                    let mut instances = old.build_instances.clone();
+                    if !other.build_id.is_empty() && other.build_ids.len() <= 1 {
+                        instances.push(JumpBuildInstance {
+                            build_id: other.build_id.clone(),
+                            local_jump_id: old.jump_id,
+                        });
+                    }
+                    for instance in instances {
+                        if !new.build_instances.contains(&instance) {
+                            new.build_instances.push(instance);
+                        }
+                    }
+                    old_new_jump_id_map.insert(*old_jump_id, *new_id);
+                } else {
+                    let new_id = self.jumps.len();
+                    let mut jump = other.jumps[*old_jump_id].clone();
+                    jump.jump_id = new_id;
+                    jump.func_index = new_func_id;
+                    if !other.build_id.is_empty() && other.build_ids.len() <= 1 {
+                        let instance = JumpBuildInstance {
+                            build_id: other.build_id.clone(),
+                            local_jump_id: *old_jump_id,
+                        };
+                        if !jump.build_instances.contains(&instance) {
+                            jump.build_instances.push(instance);
+                        }
+                    }
+                    jump.calibration_status = if new_jump_ids.is_empty() {
+                        "new_instance"
+                    } else {
+                        "independent_instance"
+                    }
+                    .into();
+                    jump.calibration_reason = (!new_jump_ids.is_empty()).then(|| {
+                        "ambiguous or changed structural identity; observations kept separate"
+                            .into()
+                    });
+                    self.jumps.push(jump);
+                    old_new_jump_id_map.insert(*old_jump_id, new_id);
                 }
-            } else {
-                // we just need to match the jumps by their order
-                assert!(
-                    old_jump_ids.len() == new_jump_ids.len(),
-                    "old: {:?}, new: {:?}, old_func_info: {:?}, new_func_info: {:?}",
-                    old_jump_ids,
-                    new_jump_ids,
-                    other.funcs[*old_func_id],
-                    self.funcs[new_func_id]
-                );
-
-                for (old_jump_id, new_jump_id) in old_jump_ids.iter().zip(new_jump_ids.iter()) {
-                    assert!(
-                        other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
-                            && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
-                            && other.jumps[*old_jump_id].jump_type
-                                == self.jumps[*new_jump_id].jump_type
-                            && other.jumps[*old_jump_id]
-                                .branch_metadata
-                                .compatible_arms(&self.jumps[*new_jump_id].branch_metadata),
-                        "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
-                        old_jump_id,
-                        new_jump_id,
-                        other.jumps[*old_jump_id],
-                        self.jumps[*new_jump_id]
-                    );
-                    old_new_jump_id_map.insert(*old_jump_id, *new_jump_id);
-                }
+            }
+        }
+        // Callsite IDs are module-local; remap both tables and control dependencies.
+        let mut site_ids = HashMap::new();
+        for site in &other.call_sites {
+            let mut site = site.clone();
+            let old_id = site.callsite_id;
+            site.local_callsite_id = Some(site.local_callsite_id.unwrap_or(old_id));
+            site.caller_func_index = old_new_func_id_map[&site.caller_func_index];
+            site.callee_func_index = site
+                .callee_func_index
+                .and_then(|id| old_new_func_id_map.get(&id).copied());
+            if site.build_id.is_empty() {
+                site.build_id = other.build_id.clone();
+            }
+            for dep in &mut site.control_dependencies {
+                dep.jump_id = dep
+                    .jump_id
+                    .and_then(|id| old_new_jump_id_map.get(&id).copied());
+            }
+            let id = self
+                .call_sites
+                .iter()
+                .find(|s| {
+                    s.build_id == site.build_id
+                        && s.local_callsite_id == site.local_callsite_id
+                        && s.caller_func_index == site.caller_func_index
+                        && s.block_id == site.block_id
+                })
+                .map(|s| s.callsite_id)
+                .unwrap_or_else(|| self.call_sites.len() + 1);
+            site.callsite_id = id;
+            if site.indirect_callsite_id.is_some() {
+                site.indirect_callsite_id = Some(id);
+            }
+            site_ids.insert(old_id, id);
+            if !self.call_sites.contains(&site) {
+                self.call_sites.push(site);
+            }
+        }
+        for call in &other.indirect_calls {
+            let mut call = call.clone();
+            call.local_callsite_id = Some(call.local_callsite_id.unwrap_or(call.callsite_id));
+            call.callsite_id = *site_ids
+                .entry(call.callsite_id)
+                .or_insert_with(|| self.call_sites.len() + self.indirect_calls.len() + 1);
+            call.caller_func_index = old_new_func_id_map[&call.caller_func_index];
+            if call.build_id.is_empty() {
+                call.build_id = other.build_id.clone();
+            }
+            for c in &mut call.candidates {
+                c.func_index = c
+                    .func_index
+                    .and_then(|id| old_new_func_id_map.get(&id).copied());
+            }
+            if !self.indirect_calls.contains(&call) {
+                self.indirect_calls.push(call);
             }
         }
 
@@ -3498,8 +3592,20 @@ impl StaticInfoFromInstrumentation {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JumpBuildInstance {
+    pub build_id: String,
+    pub local_jump_id: usize,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct InstrumentedJump {
+    #[serde(default)]
+    pub build_instances: Vec<JumpBuildInstance>,
+    #[serde(default)]
+    pub calibration_status: String,
+    #[serde(default)]
+    pub calibration_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frequency_summary: Option<BranchFrequencySummary>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -3544,7 +3650,7 @@ pub struct InstrumentedFunction {
     pub func_index: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BottleneckFunction {
     #[serde(default)]
     pub branch_value: BranchValue,
@@ -3710,6 +3816,7 @@ impl PartialOrd for BottleneckFunction {
 
 #[cfg(test)]
 mod tests {
+    include!("dynamic_analysis_helper/batch4_tests.rs");
     include!("dynamic_analysis_helper/batch3_tests.rs");
     include!("dynamic_analysis_helper/batch2_tests.rs");
     use super::*;

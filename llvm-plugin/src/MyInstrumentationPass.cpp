@@ -7,6 +7,10 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/UniqueVector.h"
 #include "llvm/Analysis/CallGraph.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Demangle/Demangle.h"
@@ -504,11 +508,19 @@ public:
         Info["condition_bitwidth"] = Cond->getType()->getScalarSizeInBits();
         Info["ir_confidence"] = "ir_exact";
         Info["source_mapping"] = "source_unknown";
+        Info["block_id"] = BlockIDs[&BB];
+        std::string JumpShape = Kind + valueShape(Cond);
+        if (SI) for (auto Case : SI->cases()) JumpShape += "case:" + bitPattern(Case.getCaseValue()->getValue());
+        for (auto *Succ : successors(&BB)) JumpShape += "[" + blockShape(Succ) + "]";
+        std::string Fingerprint = structuralHash(JumpShape);
+        Info["jump_fingerprint"] = Fingerprint;
+        json::Array Origins;
         json::Array Operands;
         if (!SI && isa<Instruction>(Cond)) {
           for (Value *Op : cast<Instruction>(Cond)->operands())
-            if (!isa<BasicBlock>(Op)) Operands.push_back(operandSummary(Op));
-        } else Operands.push_back(operandSummary(Cond));
+            if (!isa<BasicBlock>(Op)) { Operands.push_back(operandSummary(Op)); Origins.push_back(traceCondition(Op)); }
+        } else { Operands.push_back(operandSummary(Cond)); Origins.push_back(traceCondition(Cond)); }
+        Info["operand_origins"] = std::move(Origins);
         Info["operands"] = std::move(Operands);
         json::Array Arms;
         for (unsigned S = 0; S < Term->getNumSuccessors(); ++S) {
@@ -535,6 +547,7 @@ public:
               if (auto *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts()))
                 if (!isIntrinsicFuncName(Callee->getName())) Callees.push_back(Callee->getName().str());
           }
+          Arm["arm_fingerprint"] = structuralHash(Fingerprint + ":" + std::to_string(ArmID) + blockShape(Succ));
           Arm["direct_callees"] = std::move(Callees);
           std::set<BasicBlock *> Reachable;
           SmallVector<BasicBlock *, 16> Work{Succ};
@@ -572,6 +585,7 @@ public:
     }
     std::unique_ptr<json::Object> Graph(getCallGraphWithConditionalJump());
     OriginalCallGraph = std::move(*Graph);
+    prepareCallSites();
   }
 
   void performAPIInvocationInstrumentation() {
@@ -609,7 +623,7 @@ public:
     json::Object Res;
     Res["schema_version"] = 1;
     Res["runtime_abi_version"] = 1;
-    Res["pass_version"] = "1.1.0";
+    Res["pass_version"] = "1.2.0";
     Res["llvm_version"] = LLVM_VERSION_STRING;
     const char *BuildID = getenv("AGENTGEN_INSTRUMENTATION_BUILD_ID");
     // Standalone opt users get a content identity; Executor supplies a unique
@@ -627,7 +641,7 @@ public:
     Res["capabilities"] = json::Array{
         "function_hits", "branch_directions", "api_slots", "invoke_apis",
         "ir_condition", "call_graph", "switch_static", "structured_branches",
-        "switch_arms_v1", "edge_exclusive_lines"};
+        "switch_arms_v1", "edge_exclusive_lines", "operand_origins", "indirect_calls", "call_sites", "jump_fingerprints"};
     json::Array APIArray;
 
     std::string Path = ClangOutputFileName + ".staticinfo.json";
@@ -662,6 +676,10 @@ public:
         << "finish generating call graph with conditional jump, elapsed time: "
         << (double)(clock() - Start) / CLOCKS_PER_SEC << "s\n";
     Res["CallGraph"] = std::move(*CallGraphWithConditionalJump);
+    for (auto &Site : OriginalCallSites) (*Site.getAsObject())["build_id"] = Res.getString("build_id")->str();
+    for (auto &Site : OriginalIndirectCalls) (*Site.getAsObject())["build_id"] = Res.getString("build_id")->str();
+    Res["CallSites"] = std::move(OriginalCallSites);
+    Res["IndirectCalls"] = std::move(OriginalIndirectCalls);
 
     outs() << "[MyPass] "
         << "start dumping result to: " << Path << "\n";
@@ -702,6 +720,8 @@ private:
 
   std::map<Instruction *, json::Object> OriginalBranchMetadata;
   json::Object OriginalCallGraph;
+  json::Array OriginalCallSites;
+  json::Array OriginalIndirectCalls;
 
   UniqueVector<Function *> InvokedAPIFunctions;
   UniqueVector<Instruction *> RecordedConditionalJumps;
@@ -826,25 +846,339 @@ private:
     }
   }
 
-  // 递归追溯每一个条件指令的操作数
-  void traceCondition(Value *V) {
-    if (Instruction *I = dyn_cast<Instruction>(V)) {
-      outs() << "[MyPass] "
-          << "Instruction: " << *I << "\n";
+  static std::string structuralHash(StringRef Text) {
+    MD5 Hash;
+    Hash.update(Text);
+    MD5::MD5Result Result;
+    Hash.final(Result);
+    SmallString<32> Hex;
+    MD5::stringifyResult(Result, Hex);
+    return Hex.str().str();
+  }
 
-      // 遍历每个操作数，继续追溯
-      for (unsigned Index = 0; Index < I->getNumOperands(); ++Index) {
-        Value *Operand = I->getOperand(Index);
-        traceCondition(Operand);
+  // No SSA names or block numbers: these change with the linked driver.
+  std::string valueShape(Value *V, unsigned Depth = 0) {
+    std::string S = getTypeString(V->getType());
+    if (auto *C = dyn_cast<ConstantInt>(V)) return S + bitPattern(C->getValue());
+    if (auto *C = dyn_cast<ConstantFP>(V)) return S + bitPattern(C->getValueAPF().bitcastToAPInt());
+    if (isa<ConstantPointerNull>(V)) return S + "null";
+    if (auto *A = dyn_cast<Argument>(V)) return S + "arg" + std::to_string(A->getArgNo());
+    if (auto *F = dyn_cast<Function>(V)) return S + F->getName().str();
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      S += I->getOpcodeName();
+      if (auto *Cmp = dyn_cast<CmpInst>(I)) S += CmpInst::getPredicateName(Cmp->getPredicate()).str();
+      if (Depth < 3)
+        for (Value *Op : I->operands())
+          if (!isa<BasicBlock>(Op)) S += "[" + valueShape(Op, Depth + 1) + "]";
+    }
+    return S;
+  }
+
+  std::string blockShape(BasicBlock *BB, unsigned Depth = 0) {
+    std::string S;
+    for (Instruction &I : *BB) {
+      if (isa<DbgInfoIntrinsic>(I)) continue;
+      S += std::string(I.getOpcodeName()) + ":" + getTypeString(I.getType()) + ";";
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto *F = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts())) S += F->getName().str();
+    }
+    auto *Term = BB->getTerminator();
+    S += std::to_string(Term->getNumSuccessors());
+    if (Depth < 2)
+      for (auto *Succ : successors(BB)) S += "[" + blockShape(Succ, Depth + 1) + "]";
+    return S;
+  }
+
+  DILocalVariable *argumentDebug(Argument *A) {
+    for (BasicBlock &BB : *A->getParent())
+      for (Instruction &I : BB)
+        if (auto *D = dyn_cast<DbgVariableIntrinsic>(&I))
+          if (D->getVariable()->getArg() == A->getArgNo() + 1) return D->getVariable();
+    return nullptr;
+  }
+
+  DIType *argumentType(Argument *A) {
+    if (auto *D = argumentDebug(A)) return D->getType();
+    if (auto *SP = A->getParent()->getSubprogram())
+      if (auto *Ty = SP->getType()) {
+        auto Types = Ty->getTypeArray();
+        if (Types.size() > A->getArgNo() + 1) return dyn_cast_or_null<DIType>(Types[A->getArgNo() + 1]);
       }
-    } else if (Constant *Const = dyn_cast<Constant>(V)) {
-      // 如果是常量，则停止追溯
-      outs() << "[MyPass] "
-          << "Constant: " << *Const << "\n";
-    } else {
-      // 如果是其他类型，输出信息
-      outs() << "[MyPass] "
-          << "Other Value: " << *V << "\n";
+    return nullptr;
+  }
+
+  std::string fieldAt(DIType *Ty, uint64_t Bits, unsigned Depth = 0) {
+    if (!Ty || Depth > 12) return "";
+    if (auto *D = dyn_cast<DIDerivedType>(Ty)) return fieldAt(D->getBaseType(), Bits, Depth + 1);
+    auto *C = dyn_cast<DICompositeType>(Ty);
+    if (!C || C->getTag() != dwarf::DW_TAG_structure_type) return "";
+    for (DINode *N : C->getElements()) {
+      auto *D = dyn_cast<DIDerivedType>(N);
+      if (!D || D->getTag() != dwarf::DW_TAG_member || D->isBitField()) continue;
+      if (Bits < D->getOffsetInBits() || Bits >= D->getOffsetInBits() + D->getSizeInBits()) continue;
+      std::string Nested = fieldAt(D->getBaseType(), Bits - D->getOffsetInBits(), Depth + 1);
+      if (!Nested.empty()) return D->getName().str() + "." + Nested;
+      if (Bits == D->getOffsetInBits()) return D->getName().str();
+    }
+    return "";
+  }
+
+  json::Object unknownOrigin(StringRef Reason) {
+    return json::Object{{"kind", "Unknown"}, {"confidence", "unknown"}, {"uncertainty_reason", Reason.str()}};
+  }
+
+  // Bounded local provenance, never a whole-program alias or taint claim.
+  json::Object traceCondition(Value *V, std::set<Value *> &Active, unsigned Depth,
+                              unsigned &Remaining) {
+    if (Depth >= 24 || Remaining == 0) return unknownOrigin("origin analysis limit");
+    --Remaining;
+    if (!Active.insert(V).second) return unknownOrigin("cyclic SSA dependency");
+    struct Pop { std::set<Value *> &Set; Value *V; ~Pop() { Set.erase(V); } } Guard{Active, V};
+    if (auto *A = dyn_cast<Argument>(V)) {
+      auto *D = argumentDebug(A);
+      return json::Object{{"kind", "Argument"}, {"arg_index", A->getArgNo()},
+          {"arg_name", D ? D->getName().str() : A->getName().str()}, {"confidence", "local_exact"}};
+    }
+    if (auto *L = dyn_cast<LoadInst>(V)) {
+      Value *Ptr = L->getPointerOperand()->stripPointerCasts();
+      if (auto *Alloc = dyn_cast<AllocaInst>(Ptr)) {
+        // Only the single, dominating, non-escaping local spill is exact.
+        StoreInst *Store = nullptr;
+        for (User *U : Alloc->users()) {
+          if (auto *S = dyn_cast<StoreInst>(U)) {
+            if (S->getPointerOperand() != Alloc || Store) return unknownOrigin("multiple or escaping local stores");
+            Store = S;
+          } else if (!isa<LoadInst>(U) && !isa<DbgInfoIntrinsic>(U)) return unknownOrigin("escaping local storage");
+        }
+        DominatorTree DT(*L->getFunction());
+        if (Store && DT.dominates(Store, L)) return traceCondition(Store->getValueOperand(), Active, Depth + 1, Remaining);
+        return unknownOrigin("local load without a unique dominating store");
+      }
+      if (auto *G = dyn_cast<GlobalVariable>(Ptr)) {
+        if (!G->isConstant()) return unknownOrigin("mutable global memory");
+      }
+      auto O = traceCondition(Ptr, Active, Depth + 1, Remaining);
+      O["confidence"] = "local_hint";
+      O["uncertainty_reason"] = "memory aliasing and intervening writes are not analyzed";
+      return O;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      auto O = traceCondition(GEP->getPointerOperand(), Active, Depth + 1, Remaining);
+      const DataLayout &DL = M->getDataLayout();
+      APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+      if (GEP->accumulateConstantOffset(DL, Offset) && Offset.isSignedIntN(64)) {
+        int64_t Bytes = Offset.getSExtValue() + O.getInteger("offset").value_or(0);
+        O["offset"] = Bytes;
+        if (auto Arg = O.getInteger("arg_index")) {
+          Function *F = dyn_cast<Instruction>(V) ? cast<Instruction>(V)->getFunction() : nullptr;
+          std::string Field = F && Bytes >= 0 ? fieldAt(argumentType(F->getArg(*Arg)), Bytes * 8) : "";
+          O["kind"] = "ArgumentField";
+          if (!Field.empty()) O["field_name"] = Field;
+          else { O["confidence"] = "local_hint"; O["uncertainty_reason"] = "field debug layout unavailable or ambiguous"; }
+        }
+      } else {
+        O["confidence"] = "partial";
+        O["uncertainty_reason"] = "nonconstant GEP offset";
+      }
+      return O;
+    }
+    if (auto *C = dyn_cast<CastInst>(V)) return traceCondition(C->getOperand(0), Active, Depth + 1, Remaining);
+    if (auto *G = dyn_cast<GlobalVariable>(V)) {
+      if (!G->isConstant()) return unknownOrigin("mutable global memory");
+    }
+    if (isa<Constant>(V)) return json::Object{{"kind", "GlobalConstant"}, {"confidence", "local_exact"}};
+    if (isa<CallBase>(V)) return json::Object{{"kind", "CallResult"}, {"confidence", "local_exact"}};
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      if (isa<AllocaInst>(I)) return json::Object{{"kind", "LocalValue"}, {"confidence", "local_exact"}};
+      json::Array Origins;
+      std::set<std::string> Unique;
+      for (Value *Op : I->operands()) {
+        if (isa<BasicBlock>(Op)) continue;
+        auto O = traceCondition(Op, Active, Depth + 1, Remaining);
+        std::string Key; raw_string_ostream OS(Key); OS << json::Value(std::move(O));
+        if (Unique.insert(OS.str()).second) Origins.push_back(*json::parse(Key));
+      }
+      if (Origins.size() == 1) return std::move(*Origins[0].getAsObject());
+      if (!Origins.empty()) return json::Object{{"kind", "Merged"}, {"confidence", "partial"},
+          {"uncertainty_reason", "multiple local dependencies"}, {"origins", std::move(Origins)}};
+      return json::Object{{"kind", "LocalValue"}, {"confidence", "local_exact"}};
+    }
+    return unknownOrigin("unsupported value");
+  }
+
+  json::Object traceCondition(Value *V) {
+    std::set<Value *> Active;
+    unsigned Remaining = 256;
+    auto Origin = traceCondition(V, Active, 0, Remaining);
+    Origin["type"] = getTypeString(V->getType());
+    return Origin;
+  }
+
+  // Match callback fields by IR aggregate layout, never by arbitrary signature.
+  std::string callbackField(Value *V) {
+    auto *G = dyn_cast<GEPOperator>(V->stripPointerCasts());
+    if (!G || !G->getSourceElementType()->isStructTy()) return "";
+    std::string Key = getTypeString(G->getSourceElementType());
+    unsigned Index = 0;
+    for (Value *I : G->indices()) {
+      if (Index++ == 0) continue;
+      auto *C = dyn_cast<ConstantInt>(I);
+      if (!C) return "";
+      Key += ":" + bitPattern(C->getValue());
+    }
+    return Index > 1 ? Key : "";
+  }
+
+  void constantFunctions(Constant *C, std::set<Function *> &Functions,
+                         std::set<Constant *> &Visited, unsigned Depth = 0) {
+    if (!C || Depth > 16 || Visited.size() >= 4096 || !Visited.insert(C).second) return;
+    if (auto *F = dyn_cast<Function>(C->stripPointerCasts())) { Functions.insert(F); return; }
+    for (Value *V : C->operands())
+      if (auto *Op = dyn_cast<Constant>(V)) constantFunctions(Op, Functions, Visited, Depth + 1);
+  }
+
+  // A bounded assignment summary also handles constructors such as
+  // _cmsStageAllocPlaceholder(..., EvalPtr, ...) { stage->EvalPtr = EvalPtr; }.
+  // These remain candidates: callers outside this module and aliases are unknown.
+  void assignmentFunctions(Value *V,
+      const std::map<Argument *, std::vector<Value *>> &Actuals,
+      std::set<Function *> &Functions, std::set<Value *> &Active,
+      unsigned Depth, unsigned &Remaining) {
+    if (Depth >= 16 || !Remaining || !Active.insert(V).second) return;
+    --Remaining;
+    struct Pop { std::set<Value *> &Set; Value *V; ~Pop() { Set.erase(V); } } Guard{Active, V};
+    Value *Stripped = V->stripPointerCasts();
+    if (Stripped != V) { assignmentFunctions(Stripped, Actuals, Functions, Active, Depth + 1, Remaining); return; }
+    if (auto *F = dyn_cast<Function>(V)) { Functions.insert(F); return; }
+    if (auto *A = dyn_cast<Argument>(V)) {
+      auto It = Actuals.find(A);
+      if (It != Actuals.end()) for (Value *Actual : It->second)
+        assignmentFunctions(Actual, Actuals, Functions, Active, Depth + 1, Remaining);
+      return;
+    }
+    if (auto *L = dyn_cast<LoadInst>(V)) {
+      if (auto *Alloc = dyn_cast<AllocaInst>(L->getPointerOperand()->stripPointerCasts()))
+        for (User *U : Alloc->users()) if (auto *Store = dyn_cast<StoreInst>(U))
+          if (Store->getPointerOperand() == Alloc)
+            assignmentFunctions(Store->getValueOperand(), Actuals, Functions, Active, Depth + 1, Remaining);
+      return;
+    }
+    if (auto *Phi = dyn_cast<PHINode>(V))
+      for (Value *Incoming : Phi->incoming_values())
+        assignmentFunctions(Incoming, Actuals, Functions, Active, Depth + 1, Remaining);
+    if (auto *Select = dyn_cast<SelectInst>(V)) {
+      assignmentFunctions(Select->getTrueValue(), Actuals, Functions, Active, Depth + 1, Remaining);
+      assignmentFunctions(Select->getFalseValue(), Actuals, Functions, Active, Depth + 1, Remaining);
+    }
+  }
+
+  void prepareCallSites() {
+    std::map<Argument *, std::vector<Value *>> Actuals;
+    std::set<std::string> CalledFields;
+    for (Function &F : *M) for (BasicBlock &BB : F) for (Instruction &I : BB) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB) continue;
+      if (auto *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts())) {
+        if (Callee->isDeclaration()) continue;
+        unsigned Index = 0;
+        for (Argument &Arg : Callee->args()) {
+          if (Index < CB->arg_size() && Arg.getType()->isPointerTy()) Actuals[&Arg].push_back(CB->getArgOperand(Index));
+          ++Index;
+        }
+      } else if (auto *L = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts())) {
+        auto Key = callbackField(L->getPointerOperand());
+        if (!Key.empty()) CalledFields.insert(Key);
+      }
+    }
+    std::map<std::string, std::set<Function *>> Assignments;
+    for (Function &F : *M) for (BasicBlock &BB : F) for (Instruction &I : BB)
+      if (auto *S = dyn_cast<StoreInst>(&I)) {
+        if (!S->getValueOperand()->getType()->isPointerTy()) continue;
+        auto Key = callbackField(S->getPointerOperand());
+        if (!CalledFields.count(Key)) continue;
+        std::set<Value *> Active;
+        unsigned Remaining = 256;
+        assignmentFunctions(S->getValueOperand(), Actuals, Assignments[Key], Active, 0, Remaining);
+      }
+    for (Function *F : SortedFunctionsOfTheModule) {
+      if (!isInstrumentedFunc(F)) continue;
+      DenseMap<BasicBlock *, unsigned> IDs;
+      unsigned Next = 0;
+      for (BasicBlock &BB : *F) IDs[&BB] = Next++;
+      PostDominatorTree PDT(*F);
+      std::map<BasicBlock *, std::vector<std::pair<Instruction *, unsigned>>> Dependencies;
+      for (BasicBlock &BB : *F) {
+        auto *T = BB.getTerminator();
+        if (T->getNumSuccessors() < 2) continue;
+        auto *Node = PDT.getNode(&BB);
+        auto *Stop = Node && Node->getIDom() ? Node->getIDom()->getBlock() : nullptr;
+        for (unsigned S = 0; S < T->getNumSuccessors(); ++S) {
+          BasicBlock *Runner = T->getSuccessor(S);
+          if (PDT.dominates(Runner, &BB)) continue;
+          std::set<BasicBlock *> Seen;
+          while (Runner && Runner != Stop && Seen.insert(Runner).second) {
+            Dependencies[Runner].push_back({T, S});
+            auto *N = PDT.getNode(Runner);
+            Runner = N && N->getIDom() ? N->getIDom()->getBlock() : nullptr;
+          }
+        }
+      }
+      for (BasicBlock &BB : *F) for (Instruction &I : BB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || isa<DbgInfoIntrinsic>(CB) || isa<IntrinsicInst>(CB)) continue;
+        auto *Direct = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+        unsigned ID = OriginalCallSites.size() + 1;
+        json::Object Site{{"callsite_id", ID}, {"caller_func_index", RecordedFunctions.idFor(F)},
+            {"block_id", IDs[&BB]}, {"edge_kind", Direct ? "Direct" : "Unresolved"},
+            {"build_id", ""}};
+        if (auto Loc = I.getDebugLoc()) Site["source_location"] = json::Object{
+            {"file", debugFilePath(Loc->getFile())}, {"line", Loc.getLine()}, {"col", Loc.getCol()}};
+        json::Array Deps;
+        for (auto Dep : Dependencies[&BB]) {
+          unsigned Arm = isa<BranchInst>(Dep.first) ? (Dep.second == 0 ? 1 : 0) : Dep.second;
+          json::Object Dependency{{"arm_id", Arm}, {"control_block_id", IDs[Dep.first->getParent()]},
+              {"control_kind", Dep.first->getOpcodeName()}};
+          if (auto Jump = RecordedConditionalJumps.idFor(Dep.first)) Dependency["jump_id"] = Jump;
+          Deps.push_back(std::move(Dependency));
+        }
+        Site["control_dependencies"] = std::move(Deps);
+        if (Direct) {
+          Site["callee_name"] = Direct->getName().str();
+          if (auto Index = RecordedFunctions.idFor(Direct)) Site["callee_func_index"] = Index;
+        } else {
+          Site["indirect_callsite_id"] = ID;
+          std::map<Function *, std::string> Candidates;
+          Value *Called = CB->getCalledOperand()->stripPointerCasts();
+          if (auto *L = dyn_cast<LoadInst>(Called)) {
+            Value *Ptr = L->getPointerOperand()->stripPointerCasts();
+            Value *Root = Ptr;
+            std::set<Value *> Seen;
+            while (auto *G = dyn_cast<GEPOperator>(Root)) {
+              if (!Seen.insert(Root).second) break;
+              Root = G->getPointerOperand()->stripPointerCasts();
+            }
+            if (auto *G = dyn_cast<GlobalVariable>(Root)) if (G->isConstant() && G->hasInitializer()) {
+              std::set<Function *> Functions; std::set<Constant *> Visited;
+              constantFunctions(G->getInitializer(), Functions, Visited);
+              for (auto *C : Functions) Candidates[C] = "ConstantTableCandidate";
+            }
+            auto Key = callbackField(Ptr);
+            if (!Key.empty()) for (auto *C : Assignments[Key]) Candidates.emplace(C, "CallbackAssignmentCandidate");
+          }
+          json::Array Entries;
+          std::vector<std::pair<Function *, std::string>> Ordered(Candidates.begin(), Candidates.end());
+          llvm::sort(Ordered, [](const auto &A, const auto &B) { return A.first->getName() < B.first->getName(); });
+          for (auto Pair : Ordered) {
+            json::Object Entry{{"function_name", Pair.first->getName().str()}, {"edge_kind", Pair.second}};
+            if (auto Index = RecordedFunctions.idFor(Pair.first)) Entry["func_index"] = Index;
+            Entries.push_back(std::move(Entry));
+          }
+          OriginalIndirectCalls.push_back(json::Object{{"callsite_id", ID},
+              {"caller_func_index", RecordedFunctions.idFor(F)}, {"edge_kind", "Unresolved"},
+              {"has_unknown_candidates", true}, {"candidates", std::move(Entries)}});
+        }
+        OriginalCallSites.push_back(std::move(Site));
+      }
     }
   }
 

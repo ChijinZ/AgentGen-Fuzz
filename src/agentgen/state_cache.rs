@@ -14,6 +14,8 @@ pub(super) fn stamps(misc: &Path, target: &str) -> Result<Vec<FileStamp>> {
     let mut paths = vec![
         misc.join("refiner_checkpoint.json"),
         misc.join("monitor.json"),
+        misc.join("refiner_progress.json"),
+        misc.join("refiner_summary.json"),
         misc.join(format!("{target}_monitor")),
         misc.join("bottleneck_functions.json"),
         misc.join("observer_final.json"),

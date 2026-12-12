@@ -53,6 +53,8 @@ impl SourceCoverage {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CovFunction {
+    #[serde(default)]
+    pub filenames: Vec<String>,
     #[serde(skip_deserializing)]
     pub lines: Vec<CovLine>,
     pub branches: Vec<CovBranch>,

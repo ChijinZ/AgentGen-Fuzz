@@ -360,6 +360,12 @@ pub struct RelatedFuncView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallContextView {
+    #[serde(default)]
+    pub call_sites: Vec<crate::dynamic_analysis_helper::CallSite>,
+    #[serde(default)]
+    pub indirect_calls: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub dynamically_observed_relations: Vec<serde_json::Value>,
     pub function: RelatedFuncView,
     pub source_code: String,
     pub callers: Vec<RelatedFuncView>,
@@ -375,6 +381,12 @@ pub struct ApiGadgetView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageSummaryView {
+    #[serde(default)]
+    pub stage_ledgers: serde_json::Value,
+    #[serde(default)]
+    pub budget_decisions: serde_json::Value,
+    #[serde(default)]
+    pub budget_policy: serde_json::Value,
     pub project: String,
     #[serde(default)]
     pub observer_snapshot_status: String,
@@ -828,7 +840,36 @@ pub fn query_call_context_in_memory(
         String::new()
     };
 
+    let indirect_calls = static_info.indirect_calls.iter().filter(|site|
+        site.caller_func_index == target.func_index || site.candidates.iter().any(|c| c.func_index == Some(target.func_index)))
+        .take(max_neighbors).map(|site| serde_json::json!({
+            "callsite": site,
+            "dynamic_confirmation_status": "unknown_no_callsite_observations",
+            "callsite_dynamically_confirmed": null,
+            "candidates": site.candidates.iter().map(|c| serde_json::json!({
+                "function_name": c.function_name, "func_index": c.func_index, "edge_kind": c.edge_kind,
+                "function_observed": dynamic_info.and_then(|d| c.func_index.map(|id| function_observed(d, id))),
+                "callsite_dynamically_confirmed": null,
+                "confirmation_scope": "function/API observations cannot confirm a particular indirect callsite"
+            })).collect::<Vec<_>>()
+        })).collect();
+    let mut observed = std::collections::BTreeSet::new();
+    if let Some(dynamic) = dynamic_info {
+        for (callee, traces) in &dynamic.traces_for_function {
+            for (_, api) in traces.inner_map.values().flatten() {
+                if *api == target.func_index || *callee == target.func_index {
+                    observed.insert((*api, *callee));
+                }
+            }
+        }
+    }
     Ok(CallContextView {
+        call_sites: static_info.call_sites.iter().filter(|s| s.caller_func_index == target.func_index
+            || s.callee_func_index == Some(target.func_index)).take(max_neighbors).cloned().collect(),
+        indirect_calls,
+        dynamically_observed_relations: observed.into_iter().take(max_neighbors).map(|(api, callee)|
+            serde_json::json!({"edge_kind": "DynamicallyObserved", "api_func_index": api,
+                "callee_func_index": callee, "scope": "api_execution_reachability", "callsite_id": null})).collect(),
         function: to_related_func(target, dynamic_info),
         source_code,
         callers,
@@ -1090,10 +1131,35 @@ impl LoadedTargetState {
         Ok(context)
     }
 
+    pub fn refiner_budget_status(&self) -> serde_json::Value {
+        use crate::refiner::{
+            reporting::{Progress, PROGRESS},
+            state::Checkpoint,
+        };
+        let read = || -> eyre::Result<Progress> {
+            let legacy = self.misc_dir.join(PROGRESS);
+            let checkpoint = Checkpoint::load_validated(&self.misc_dir)?;
+            let path = checkpoint
+                .as_ref()
+                .and_then(|c| c.committed_path(&self.misc_dir, &legacy))
+                .unwrap_or(legacy);
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        };
+        match read() {
+            Ok(p) => serde_json::json!({"status": "loaded", "stage_ledgers": p.stage_ledgers,
+                "budget_decisions": p.budget_decisions,
+                "budget_policy": p.budget_decisions.last().map(|d| d.policy).unwrap_or_default()}),
+            Err(e) => serde_json::json!({"status": "missing_or_unreadable", "stage_ledgers": {},
+                "budget_decisions": [], "budget_policy": null, "diagnostic": e.to_string()}),
+        }
+    }
+
     pub fn get_instrumentation_status(&self) -> serde_json::Value {
         use serde_json::json;
+        let budget = self.refiner_budget_status();
         let Some(monitor) = &self.monitor else {
-            return json!({"snapshot_id": null, "snapshot_status": "missing", "schema_version": null,
+            return json!({"stage_ledgers": budget["stage_ledgers"], "budget_decisions": budget["budget_decisions"],
+                "budget_policy": budget["budget_policy"], "snapshot_id": null, "snapshot_status": "missing", "schema_version": null,
                 "runtime_abi_version": null, "pass_version": null, "llvm_version": null,
                 "build_id": null, "capabilities": [],
                 "missing_data_diagnostics": ["Instrumentation monitor is missing."]});
@@ -1128,6 +1194,9 @@ impl LoadedTargetState {
             "loaded"
         };
         json!({
+            "stage_ledgers": budget["stage_ledgers"],
+            "budget_decisions": budget["budget_decisions"],
+            "budget_policy": budget["budget_policy"],
             "snapshot_id": evidence_snapshot_id(&(&static_info, &*dynamic)),
             "snapshot_status": status, "snapshot_source": snapshot_source,
             "protocol_status": if static_info.is_legacy_protocol() { "legacy_unversioned" }
@@ -1242,7 +1311,7 @@ impl LoadedTargetState {
                     json!({"arm": a, "observed": hit, "target_status": if hit { TargetStatus::Covered }
                         else if measured { TargetStatus::CurrentlyUncovered } else { TargetStatus::Unknown }})
                 }).collect();
-                json!({"static": jump, "required_direction": query.direction, "required_arm_id": query.arm_id,
+                json!({"operand_origins": jump.branch_metadata.operand_origins, "static": jump, "required_direction": query.direction, "required_arm_id": query.arm_id,
                     "arms": arms, "observed_directions": jump.observed_directions, "target_status": status,
                     "switch_measurement_complete": dynamic.switch_measurement_complete,
                     "frequency_summary": dynamic.branch_frequencies.get(&jump.jump_id),
@@ -1363,7 +1432,11 @@ impl LoadedTargetState {
                 (0, 0)
             };
 
+        let budget = self.refiner_budget_status();
         CoverageSummaryView {
+            stage_ledgers: budget["stage_ledgers"].clone(),
+            budget_decisions: budget["budget_decisions"].clone(),
+            budget_policy: budget["budget_policy"].clone(),
             project: self.deopt.project_name.clone(),
             observer_snapshot_status: match &self.observer {
                 None => "missing",

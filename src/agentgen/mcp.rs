@@ -218,7 +218,7 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
         }),
         json!({
             "name": "query_call_context",
-            "description": "Inspect static callers, callees, dynamic coverage status, and source code of an instrumented function in the target library.",
+            "description": "Inspect direct callers/callees, callsites and control dependencies, graded indirect candidates, API execution observations, and source code. Function observations do not confirm an indirect callsite.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -278,13 +278,13 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
         }),
         json!({
             "name": "get_instrumentation_status",
-            "description": "Read instrumentation pass/schema/runtime ABI versions, declared capabilities, snapshot status and missing data diagnostics. Legacy protocol fields are unknown.",
+            "description": "Read instrumentation pass/schema/runtime ABI versions, declared capabilities, snapshot status, stage ROI ledgers and per-round budget decisions. Legacy protocol fields are unknown.",
             "annotations": {"readOnlyHint": true},
             "inputSchema": {"type": "object", "properties": {}}
         }),
         json!({
             "name": "get_coverage_summary",
-            "description": "Get overall branch coverage, API coverage, instrumented function coverage, and bottleneck count for the current target.",
+            "description": "Get overall branch coverage, API coverage, instrumented function coverage, bottleneck count, independent API/Inter/Intra ROI ledgers and round budget decisions for the current target.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

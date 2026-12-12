@@ -365,7 +365,10 @@ pub fn generate_drivers_from_bottlenecks(
                 let jump = &bottleneck.most_relevant_path[0];
                 format!("{}:jump={}:direction={}", bottleneck.function.signature, jump.jump_id, jump.jump_direction)
             } else { bottleneck.function.signature.clone() };
-            tasks.spawn(task_id, async move {
+            let work_stage = if bottleneck.is_intraprocedural() { super::reporting::WorkStage::Intra }
+                else { super::reporting::WorkStage::Inter };
+            let target_key = bottleneck.target_key();
+            tasks.spawn_work(task_id, Some(work_stage), Some(target_key), async move {
                 let _p = permit.acquire_owned().await?;
                 with_target_deadline(async move {
                 let mut last_failure: Option<eyre::Report> = None;
@@ -445,6 +448,7 @@ pub fn generate_drivers_from_bottlenecks(
                                     update_observer_and_queue_and_its_quality(&mut program, d, o)
                                 })
                             });
+                            let measure_started = std::time::Instant::now();
                             let mut feedback = measure_target(
                                 &program, &bottleneck, &static_info, &shared_exec, &deopt_cloned,
                             );
@@ -471,6 +475,7 @@ pub fn generate_drivers_from_bottlenecks(
                                 });
                             }
                             let target_hit = feedback.target_hit(&bottleneck);
+                            super::reporting::record_target_measurement(target_hit, measure_started.elapsed().as_secs_f64());
                             if target_hit == Some(false) { record_failure(FailureKind::TargetMiss); }
                             let feedback_text = feedback.prompt_text();
                             if has_new_cov || target_hit == Some(true) {
@@ -547,6 +552,26 @@ pub fn generate_drivers_from_uncovered_apis(
     observer: &mut Observer,
     llm_record_file: &mut File,
 ) -> Result<Vec<BottleneckAndDriver>> {
+    generate_drivers_from_uncovered_apis_with_limit(
+        uncovered_apis,
+        deopt,
+        instrumentation_monitor,
+        executor,
+        observer,
+        llm_record_file,
+        usize::MAX,
+    )
+}
+
+pub fn generate_drivers_from_uncovered_apis_with_limit(
+    uncovered_apis: Vec<&String>,
+    deopt: &mut Deopt,
+    instrumentation_monitor: &MyInstrumentationMonitor,
+    executor: &Executor,
+    observer: &mut Observer,
+    llm_record_file: &mut File,
+    limit: usize,
+) -> Result<Vec<BottleneckAndDriver>> {
     if uncovered_apis.is_empty() {
         warn!("no uncovered apis provided");
         return Ok(Vec::new());
@@ -558,8 +583,11 @@ pub fn generate_drivers_from_uncovered_apis(
 
     let max_select: usize = std::cmp::min(
         get_max_new_driver_for_uncovered_apis() as usize,
-        uncovered_apis.len(),
+        uncovered_apis.len().min(limit),
     );
+    if max_select == 0 {
+        return Ok(Vec::new());
+    }
     let selected_items: Vec<ApiPick> = select_apis_from_uncovered(
         &uncovered_apis,
         max_select,
@@ -772,6 +800,12 @@ pub fn generate_drivers_for_api_picks(
                         continue;
                     }
 
+                    if let Some(function) = shared_static_info.funcs.iter().find(|f| f.signature == pick.api_signature) {
+                        let target = BottleneckFunction { function: function.clone(), ..Default::default() };
+                        let started = std::time::Instant::now();
+                        let feedback = measure_target(&program, &target, &shared_static_info, &shared_exec, &deopt_cloned);
+                        super::reporting::record_target_measurement(feedback.target_hit(&target), started.elapsed().as_secs_f64());
+                    }
                     let has_new_cov = shared_deopt.with_mut(|d| shared_observer.with_mut(|o| update_observer_and_queue_and_its_quality(&mut program, d, o)))?;
                     if !has_new_cov {
                         // Track "coverage not increased" error

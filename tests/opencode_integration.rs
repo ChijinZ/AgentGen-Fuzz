@@ -1130,3 +1130,88 @@ fn frequency_provenance_and_operands_reach_mcp_evidence_and_nearest_context() {
     assert_eq!(branch["switch_operand_distribution"]["7"], 1000);
     assert_eq!(evidence["snapshot_id"], ctx.snapshot_id);
 }
+
+#[test]
+fn batch4_operand_origins_and_stage_budgets_reach_mcp_views() {
+    use prompt_fuzz::{
+        agentgen::analysis::{CoverageEvidenceQuery, LoadedTargetState},
+        dynamic_analysis_helper::{
+            find_intraprocedural_branch_bottlenecks, MyInstrumentationMonitor, OperandOrigin,
+        },
+        refiner::reporting::{allocate_budget, BudgetPolicy, Progress, WorkStage},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name":"fixture", "misc_dir":root.path(),"shm_tmp_dir":root.path(),
+        "static_info":fixture["static_info"],"dynamic_info":fixture["dynamic_info"]
+    }))
+    .unwrap();
+    let target = find_intraprocedural_branch_bottlenecks(
+        &monitor.static_info.lock().unwrap(),
+        &monitor.dynamic_info.lock().unwrap(),
+    )
+    .pop_min()
+    .unwrap();
+    let jump = target.most_relevant_path[0].jump_id;
+    monitor.static_info.lock().unwrap().jumps[jump]
+        .branch_metadata
+        .operand_origins = vec![OperandOrigin {
+        kind: "ArgumentField".into(),
+        arg_index: Some(0),
+        arg_name: Some("s".into()),
+        field_name: Some("level".into()),
+        offset: Some(4),
+        confidence: "local_hint".into(),
+        ..Default::default()
+    }];
+    let mut progress = Progress::default();
+    progress.budget_decisions.push(allocate_budget(
+        BudgetPolicy::RoiAdaptive,
+        1,
+        WorkStage::ALL.into_iter().map(|s| (s, 3)).collect(),
+        &Default::default(),
+        1,
+        6,
+        6,
+    ));
+    std::fs::write(
+        root.path().join("refiner_progress.json"),
+        serde_json::to_vec(&progress).unwrap(),
+    )
+    .unwrap();
+    let state = LoadedTargetState {
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks: vec![target.clone()],
+        observer: None,
+    };
+    let evidence = state
+        .get_coverage_evidence(&CoverageEvidenceQuery {
+            jump_id: Some(jump),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        evidence["matches"][0]["jumps"][0]["operand_origins"][0]["field_name"],
+        "level"
+    );
+    let context = state
+        .find_nearest_path_for_jump(Some(target.function.func_index), None, Some(jump))
+        .unwrap();
+    assert_eq!(
+        context.uncovered_branch_conditions[0]
+            .branch_metadata
+            .operand_origins[0]
+            .offset,
+        Some(4)
+    );
+    let status = state.get_instrumentation_status();
+    assert_eq!(status["budget_policy"], "roi_adaptive");
+    assert_eq!(status["budget_decisions"][0]["allocations"]["API"], 2);
+    let summary = serde_json::to_value(state.coverage_summary()).unwrap();
+    assert_eq!(summary["budget_decisions"], status["budget_decisions"]);
+    assert_eq!(summary["budget_policy"], status["budget_policy"]);
+}

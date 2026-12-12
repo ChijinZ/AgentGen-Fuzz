@@ -37,7 +37,7 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .iter()
         .map(|b| {
             format!(
-                "- jump_id={} file={} line={} ({}): {}\nLLVM IR condition: {}\nStructured IR facts and successor arms: {}\nRequired arm: {}\nSource context (±10 lines):\n```cpp\n{}\n```",
+                "- jump_id={} file={} line={} ({}): {}\nLLVM IR condition: {}\nStructured IR facts and successor arms: {}\nOperand origin hints (local analysis): {}\nRequired arm: {}\nSource context (±10 lines):\n```cpp\n{}\n```",
                 b.jump_id,
                 b.file_path,
                 b.line,
@@ -55,6 +55,7 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
                 },
                 if b.ir_condition.is_empty() { "<unavailable in legacy metadata>" } else { b.ir_condition.as_str() },
                 serde_json::to_string(&b.branch_metadata).unwrap(),
+                serde_json::to_string(&b.branch_metadata.operand_origins).unwrap(),
                 serde_json::to_string(&b.required_arm).unwrap(),
                 b.source_context,
             )
@@ -801,6 +802,16 @@ echo '{{"type":"text","sessionID":"new_session","part":{{"text":"{{\"driver\":\"
         s.funcs[1].file_path = path.to_string_lossy().into_owned();
         s.funcs[1].end_line = 80;
         s.jumps[1].line = 35;
+        s.jumps[1].branch_metadata.operand_origins =
+            vec![crate::dynamic_analysis_helper::OperandOrigin {
+                kind: "ArgumentField".into(),
+                arg_index: Some(0),
+                arg_name: Some("s".into()),
+                field_name: Some("level".into()),
+                offset: Some(4),
+                confidence: "local_hint".into(),
+                ..Default::default()
+            }];
         s.refresh_observed_directions(&d);
         let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
         let target = loop {
@@ -829,6 +840,8 @@ echo '{{"type":"text","sessionID":"new_session","part":{{"text":"{{\"driver\":\"
         assert!(bundled.contains("   25 | // source line 25"));
         assert!(bundled.contains("Target kind: intraprocedural_branch"));
         assert!(bundled.contains("first ~35 lines"));
+        assert!(bundled.contains("Operand origin hints (local analysis)"));
+        assert!(bundled.contains("ArgumentField") && bundled.contains("level"));
         // Clamp at file boundaries, without flipping or rewriting source text.
         s.jumps[1].line = 1;
         let early = build_nearest_path_context(&target, &s, None, None);

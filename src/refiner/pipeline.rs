@@ -77,7 +77,27 @@ pub fn run() -> Result<()> {
         "normal_fuzz_timeout_secs":get_normal_fuzz_timeout_secs(),
         "new_driver_fuzz_timeout_secs":get_new_driver_fuzz_timeout_secs()
     });
+    settings["budget"] = serde_json::to_value(BudgetConfig::configured()?)?;
     let mut checkpoint = Checkpoint::load_validated(&misc)?;
+    if let Some(saved) = &mut checkpoint {
+        saved
+            .config
+            .as_object_mut()
+            .ok_or_else(|| eyre::eyre!("invalid checkpoint config"))?
+            .entry("budget")
+            .or_insert(serde_json::to_value(BudgetConfig::default())?);
+        if [
+            "AGENTGEN_BUDGET_POLICY",
+            "AGENTGEN_MIN_STAGE_TASKS",
+            "AGENTGEN_ROUND_TASK_BUDGET",
+            "AGENTGEN_MAX_TOTAL_TASKS",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+        {
+            settings["budget"] = saved.config["budget"].clone();
+        }
+    }
     if std::env::var_os("AGENTGEN_MAX_INTRA_PER_FUNC").is_none() {
         if let Some(saved) = &checkpoint {
             settings["max_intra_per_func"] = saved
@@ -254,6 +274,11 @@ impl<'a> Run<'a> {
             }
             .into();
         }
+        let records: Vec<_> = read_records(&misc.join(TASKS))?
+            .into_iter()
+            .filter(|r| r.run_id == run_id)
+            .collect();
+        progress.account_tasks(&records);
         let executor = Executor::new(&deopt)?;
         let inspector = OSSFuzzIntrospector::new(get_library_name(), misc.to_owned())?;
         let log = storage.open_llm_record_append()?;
@@ -281,6 +306,36 @@ impl<'a> Run<'a> {
         if !self.done("initial") {
             self.prepare(input)?;
         }
+        if !self.done("api_generated")
+            && !self.progress.budget_decisions.iter().any(|d| d.round == 0)
+        {
+            let cfg: BudgetConfig = serde_json::from_value(self.settings["budget"].clone())?;
+            let initial_api_limit = if cfg.policy == BudgetPolicy::RoiAdaptive {
+                cfg.minimum_tasks_per_stage
+                    .min(get_max_new_driver_for_uncovered_apis() as usize)
+            } else {
+                get_max_new_driver_for_uncovered_apis() as usize
+            };
+            let available = [(WorkStage::API, initial_api_limit)].into_iter().collect();
+            self.progress.budget_decisions.push(allocate_budget(
+                cfg.policy,
+                0,
+                available,
+                &self.progress.stage_ledgers,
+                cfg.minimum_tasks_per_stage,
+                cfg.round_tasks,
+                cfg.max_total_tasks.saturating_sub(
+                    self.progress
+                        .stage_ledgers
+                        .values()
+                        .map(|l| l.submitted as usize)
+                        .sum(),
+                ),
+            ));
+            // Commit the allocation before any task dispatch so retries consume
+            // the same remaining budget after interruption.
+            self.checkpoint("initial")?;
+        }
         let api = self.drivers(None)?;
         if !self.done("api_collected") {
             self.collect_generated(&api, true)?;
@@ -302,12 +357,9 @@ impl<'a> Run<'a> {
                 ..Default::default()
             };
             if phase != RefinementPhase::Discover {
-                let mut queue: MinBinaryHeap<BottleneckFunction> =
+                let queue: MinBinaryHeap<BottleneckFunction> =
                     serde_json::from_slice(&fs::read(self.storage.bottleneck_path())?)?;
                 state.discovered_bottlenecks = queue.len();
-                while let Some(target) = queue.pop_min() {
-                    state.attempted_targets.insert(target.target_key());
-                }
             }
             self.progress.refinement = Some(state);
         }
@@ -321,6 +373,9 @@ impl<'a> Run<'a> {
             if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discover {
                 self.progress.refinement.as_mut().unwrap().driver_start = refined.len();
                 self.bottlenecks()?;
+            }
+            if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discovered {
+                self.plan_round_budget(round)?;
             }
             if self.progress.refinement.as_ref().unwrap().phase == RefinementPhase::Discovered
                 && self
@@ -392,6 +447,62 @@ impl<'a> Run<'a> {
         self.finish(&refined, api.len())
     }
 
+    fn plan_round_budget(&mut self, round: usize) -> Result<()> {
+        if self
+            .progress
+            .budget_decisions
+            .iter()
+            .any(|d| d.round == round)
+        {
+            return Ok(());
+        }
+        let cfg: BudgetConfig = serde_json::from_value(self.settings["budget"].clone())?;
+        let mut queue: MinBinaryHeap<BottleneckFunction> =
+            serde_json::from_slice(&fs::read(self.storage.bottleneck_path())?)?;
+        let mut available = std::collections::BTreeMap::<WorkStage, usize>::new();
+        while let Some(target) = queue.pop_min() {
+            let stage = if target.is_intraprocedural() {
+                WorkStage::Intra
+            } else {
+                WorkStage::Inter
+            };
+            *available.entry(stage).or_default() += 1;
+        }
+        if cfg.policy == BudgetPolicy::RoiAdaptive {
+            available.insert(
+                WorkStage::API,
+                self.observer
+                    .get_api_covered_status()
+                    .values()
+                    .filter(|covered| !**covered)
+                    .count()
+                    .min(get_max_new_driver_for_uncovered_apis() as usize),
+            );
+        }
+        let submitted: usize = self
+            .progress
+            .stage_ledgers
+            .values()
+            .map(|l| l.submitted as usize)
+            .sum();
+        let decision = allocate_budget(
+            cfg.policy,
+            round,
+            available,
+            &self.progress.stage_ledgers,
+            cfg.minimum_tasks_per_stage,
+            cfg.round_tasks,
+            cfg.max_total_tasks.saturating_sub(submitted),
+        );
+        self.progress
+            .refinement
+            .as_mut()
+            .unwrap()
+            .discovered_bottlenecks = decision.allocations.values().sum();
+        self.progress.budget_decisions.push(decision);
+        self.checkpoint("bottlenecks")
+    }
+
     fn checkpoint(&self, stage: &str) -> Result<()> {
         atomic_write(
             &self.misc.join(PROGRESS),
@@ -459,6 +570,8 @@ impl<'a> Run<'a> {
             get_normal_fuzz_timeout_secs(),
             "initial_dynamic_collection",
             "before_refine",
+            None,
+            &CoverageSet::default(),
         )?;
         self.checkpoint("initial")
     }
@@ -469,15 +582,22 @@ impl<'a> Run<'a> {
         timeout: u64,
         timing: &str,
         measurement: &str,
+        work_stage: Option<WorkStage>,
+        baseline: &CoverageSet,
     ) -> Result<()> {
         let start = stage_begin(timing);
+        let had_programs = !programs.is_empty();
         self.monitor.run_drivers_and_collect_dynamic_info(
             programs,
             &self.executor,
             &self.deopt,
             timeout,
         )?;
+        let mut measured = CoverageSet::default();
         for driver in programs {
+            measured.merge(&CoverageSet::from_coverage(
+                &self.deopt.get_seed_coverage(driver.id)?,
+            ));
             update_observer_and_queue_and_its_quality(driver, &mut self.deopt, &mut self.observer)?;
             self.progress.program_ids.insert(driver.id);
         }
@@ -497,6 +617,23 @@ impl<'a> Run<'a> {
             &ids,
             &self.progress.interrupted_ids,
         );
+        if let Ok(Some(cov)) = &result {
+            self.progress
+                .coverage_baseline_set
+                .merge(&CoverageSet::from_coverage(cov));
+        }
+        if let Some(stage) = work_stage.filter(|_| had_programs) {
+            let ledger = self.progress.stage_ledgers.entry(stage).or_default();
+            ledger.collection_wall_secs += start.elapsed().as_secs_f64();
+            ledger.measure_secs += start.elapsed().as_secs_f64();
+            ledger.measurement_attempts += 1;
+            if result.as_ref().is_ok_and(|c| c.is_some()) {
+                ledger.credited.merge(&measured.difference(baseline));
+            } else {
+                ledger.measurement_failures += 1;
+            }
+            self.progress.account_tasks(&[]);
+        }
         self.progress.record(
             measurement,
             CoverageSnapshot::from_result(&result),
@@ -508,25 +645,64 @@ impl<'a> Run<'a> {
     }
 
     fn collect_generated(&mut self, drivers: &[BottleneckAndDriver], api: bool) -> Result<()> {
-        let mut programs = drivers
-            .iter()
-            .map(|d| Program::load_from_path(&self.deopt.get_succ_seed_path_by_id(d.driver_id)?))
-            .collect::<Result<Vec<_>>>()?;
-        if api {
+        let mut groups = std::collections::BTreeMap::<WorkStage, Vec<Program>>::new();
+        let records = read_records(&self.misc.join(TASKS))?;
+        for driver in drivers {
+            let stage = if api {
+                WorkStage::API
+            } else {
+                records
+                    .iter()
+                    .filter_map(|r| r.telemetry.as_ref())
+                    .find(|t| t.driver_ids.contains(&driver.driver_id))
+                    .and_then(|t| t.work_stage)
+                    .unwrap_or_else(|| {
+                        if driver.bottleneck_function.is_intraprocedural() {
+                            WorkStage::Intra
+                        } else {
+                            WorkStage::Inter
+                        }
+                    })
+            };
+            groups
+                .entry(stage)
+                .or_default()
+                .push(Program::load_from_path(
+                    &self.deopt.get_succ_seed_path_by_id(driver.driver_id)?,
+                )?);
+        }
+        if groups.is_empty() {
+            groups.insert(
+                if api {
+                    WorkStage::API
+                } else {
+                    WorkStage::Inter
+                },
+                Vec::new(),
+            );
+        }
+        let baseline = self.progress.coverage_baseline_set.clone();
+        for (stage, mut programs) in groups {
             self.collect(
                 &mut programs,
-                get_normal_fuzz_timeout_secs(),
-                "api_based_dynamic_collection",
-                "after_api",
+                if api {
+                    get_normal_fuzz_timeout_secs()
+                } else {
+                    get_new_driver_fuzz_timeout_secs()
+                },
+                if api {
+                    "api_based_dynamic_collection"
+                } else {
+                    "refined_driver_run"
+                },
+                if api { "after_api" } else { "after_refine" },
+                Some(stage),
+                &baseline,
             )?;
+        }
+        if api {
             self.checkpoint("api_collected")
         } else {
-            self.collect(
-                &mut programs,
-                get_new_driver_fuzz_timeout_secs(),
-                "refined_driver_run",
-                "after_refine",
-            )?;
             self.progress.refinement.as_mut().unwrap().phase = RefinementPhase::Collected;
             self.checkpoint("refined_collected")
         }
@@ -557,14 +733,53 @@ impl<'a> Run<'a> {
         }
         let start = stage_begin(timing);
         let drivers = if let Some(queue) = queue {
-            generate_drivers_from_bottlenecks(
+            let decision = self.progress.budget_decisions.last().cloned();
+            if let Some(decision) = &decision {
+                let mut selected = MinBinaryHeap::new();
+                let mut used = std::collections::BTreeMap::<WorkStage, usize>::new();
+                while let Some(target) = queue.pop_min() {
+                    let stage = if target.is_intraprocedural() {
+                        WorkStage::Intra
+                    } else {
+                        WorkStage::Inter
+                    };
+                    let count = used.entry(stage).or_default();
+                    if *count < decision.remaining_for(stage, &self.progress.stage_ledgers) {
+                        *count += 1;
+                        selected.push(target);
+                    }
+                }
+                *queue = selected;
+            }
+            let mut generated = generate_drivers_from_bottlenecks(
                 queue,
                 &mut self.deopt,
                 &self.monitor,
                 &self.executor,
                 &mut self.observer,
                 &mut self.log,
-            )?
+            )?;
+            let api_limit = decision.as_ref().map_or(0, |d| {
+                d.remaining_for(WorkStage::API, &self.progress.stage_ledgers)
+            });
+            if api_limit > 0 {
+                let status = self.observer.get_api_covered_status();
+                let apis = status
+                    .iter()
+                    .filter(|(_, covered)| !**covered)
+                    .map(|(api, _)| api)
+                    .collect();
+                generated.extend(generate_drivers_from_uncovered_apis_with_limit(
+                    apis,
+                    &mut self.deopt,
+                    &self.monitor,
+                    &self.executor,
+                    &mut self.observer,
+                    &mut self.log,
+                    api_limit,
+                )?);
+            }
+            generated
         } else {
             let status = self.observer.get_api_covered_status();
             let apis = status
@@ -572,15 +787,28 @@ impl<'a> Run<'a> {
                 .filter(|(_, covered)| !**covered)
                 .map(|(api, _)| api)
                 .collect();
-            generate_drivers_from_uncovered_apis(
+            generate_drivers_from_uncovered_apis_with_limit(
                 apis,
                 &mut self.deopt,
                 &self.monitor,
                 &self.executor,
                 &mut self.observer,
                 &mut self.log,
+                self.progress
+                    .budget_decisions
+                    .iter()
+                    .find(|d| d.round == 0)
+                    .map_or(usize::MAX, |d| {
+                        d.remaining_for(WorkStage::API, &self.progress.stage_ledgers)
+                    }),
             )?
         };
+        let records = read_records(&self.misc.join(TASKS))?;
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.run_id == self.run_id)
+            .collect();
+        self.progress.account_tasks(&records);
         if api {
             atomic_write(&path, &serde_json::to_vec(&drivers)?)?;
         } else {
@@ -608,20 +836,28 @@ impl<'a> Run<'a> {
             .lock()
             .unwrap()
             .refresh_arm_gains(Some(&self.observer.source_coverage));
+        let excluded = self.progress.excluded_targets();
         let queue = find_bottleneck_functions_excluding_with_cap(
             &self.inspector,
             &self.monitor,
             get_branch_distance_threshold(),
             get_useful_bottleneck_threshold(),
             &mut self.log,
-            &self.progress.refinement.as_ref().unwrap().attempted_targets,
+            &excluded,
             self.settings["max_intra_per_func"].as_u64().unwrap_or(1) as usize,
         );
         let mut targets = queue.clone();
         let state = self.progress.refinement.as_mut().unwrap();
         state.discovered_bottlenecks = targets.len();
         while let Some(target) = targets.pop_min() {
-            state.attempted_targets.insert(target.target_key());
+            let key = target.target_key();
+            if !self.progress.target_lifecycles.iter().any(|l| l.key == key) {
+                self.progress.target_lifecycles.push(TargetLifecycle {
+                    key,
+                    state: TargetState::Discovered,
+                    history: vec![TargetState::Discovered],
+                });
+            }
         }
         state.phase = RefinementPhase::Discovered;
         save_bottleneck_snapshot(self.misc, &path, self.progress.rounds.len() + 1, &queue)?;
