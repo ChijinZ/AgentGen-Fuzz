@@ -39,3 +39,4 @@ env.sh
 *.log
 
 modified_prompt_fuzz
+__pycache__/
