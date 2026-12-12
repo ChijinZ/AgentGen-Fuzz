@@ -1040,3 +1040,93 @@ fn typed_switch_mcp_views_keep_negative_case_default_gain_and_confidence_separat
         "unknown"
     );
 }
+
+#[test]
+fn frequency_provenance_and_operands_reach_mcp_evidence_and_nearest_context() {
+    use prompt_fuzz::agentgen::analysis::{CoverageEvidenceQuery, LoadedTargetState};
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, input_content_id, BranchFrequencySummary,
+        MyInstrumentationMonitor, OperandSummary,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name":"fixture","misc_dir":root.path(),"shm_tmp_dir":root.path(),
+        "static_info":fixture["static_info"],"dynamic_info":fixture["dynamic_info"]
+    }))
+    .unwrap();
+    let mut targets = find_intraprocedural_branch_bottlenecks(
+        &monitor.static_info.lock().unwrap(),
+        &monitor.dynamic_info.lock().unwrap(),
+    );
+    let target = targets.pop_min().unwrap();
+    let jump = target.most_relevant_path[0].jump_id;
+    let input = input_content_id(b"representative bytes");
+    {
+        let mut dynamic = monitor.dynamic_info.lock().unwrap();
+        let summary = BranchFrequencySummary {
+            execution_count: 1000,
+            distinct_input_count: 2,
+            distinct_driver_count: 1,
+            count_saturated: true,
+            observed_arm_counts: HashMap::from([(1, 1000)]),
+            representative_input_id: Some(input.clone()),
+            ..Default::default()
+        };
+        dynamic.branch_frequencies.insert(jump, summary.clone());
+        dynamic
+            .function_frequencies
+            .insert(target.function.func_index, summary);
+        dynamic.operand_summaries.insert(
+            jump,
+            HashMap::from([(
+                0,
+                OperandSummary {
+                    kind: "pointer".into(),
+                    null_count: 1000,
+                    execution_count: 1000,
+                    ..Default::default()
+                },
+            )]),
+        );
+        dynamic
+            .switch_operand_distributions
+            .insert(jump, HashMap::from([(7, 1000)]));
+    }
+    let state = LoadedTargetState {
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks: vec![target.clone()],
+        observer: None,
+    };
+    let ctx = state
+        .find_nearest_path_for_jump(Some(target.function.func_index), None, Some(jump))
+        .unwrap();
+    assert_eq!(ctx.branch_frequencies[&jump].execution_count, 1000);
+    assert_eq!(
+        ctx.branch_frequencies[&jump].representative_input_id,
+        Some(input.clone())
+    );
+    assert_eq!(
+        ctx.function_frequency.as_ref().unwrap().execution_count,
+        1000
+    );
+    assert_eq!(ctx.operand_summaries[&jump][&0].null_count, 1000);
+    let evidence = state
+        .get_coverage_evidence(&CoverageEvidenceQuery {
+            jump_id: Some(jump),
+            ..Default::default()
+        })
+        .unwrap();
+    let branch = &evidence["matches"][0]["jumps"][0];
+    assert_eq!(branch["frequency_summary"]["execution_count"], 1000);
+    assert_eq!(
+        branch["frequency_summary"]["representative_input_id"],
+        input
+    );
+    assert_eq!(branch["operand_summaries"]["0"]["null_count"], 1000);
+    assert_eq!(branch["switch_operand_distribution"]["7"], 1000);
+    assert_eq!(evidence["snapshot_id"], ctx.snapshot_id);
+}

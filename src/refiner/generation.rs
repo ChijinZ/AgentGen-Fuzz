@@ -306,7 +306,7 @@ pub fn generate_drivers_from_bottlenecks(
             .static_info
             .lock()
             .map_err(|_| eyre::eyre!("monitor lock poisoned"))?;
-        guard.clone()
+        Arc::new(guard.clone())
     };
 
     let mut bottlenecks: Vec<BottleneckFunction> = Vec::new();
@@ -351,7 +351,7 @@ pub fn generate_drivers_from_bottlenecks(
 
         for (bottleneck, mut cloned_file) in bottlenecks.into_iter().zip(log_files) {
             let permit = semaphore.clone();
-            let static_info = static_info_cloned.clone();
+            let static_info = Arc::clone(&static_info_cloned);
 
             // Get driver paths before spawning the async task
             let driver_path_cc = instrumentation_monitor.get_driver_file_path_for_monitor(bottleneck.most_relevant_driver_id, &None);

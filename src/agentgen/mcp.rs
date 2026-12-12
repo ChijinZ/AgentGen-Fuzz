@@ -1,4 +1,8 @@
-use std::io::{BufRead, Write};
+use super::state_cache::SnapshotCache;
+use std::{
+    io::{BufRead, Write},
+    sync::{Arc, Mutex},
+};
 
 use eyre::{eyre, Result};
 use serde_json::{json, Value};
@@ -24,6 +28,7 @@ pub trait McpToolBackend {
 
 /// Real backend backed by `LoadedTargetState` and `verify_driver_source`.
 pub struct TargetMcpBackend {
+    cache: Mutex<Option<SnapshotCache<Arc<LoadedTargetState>>>>,
     pub target: String,
     pub allow_verify: bool,
 }
@@ -31,9 +36,26 @@ pub struct TargetMcpBackend {
 impl TargetMcpBackend {
     pub fn new(target: impl Into<String>, allow_verify: bool) -> Self {
         Self {
+            cache: Mutex::new(None),
             target: target.into(),
             allow_verify,
         }
+    }
+}
+
+impl TargetMcpBackend {
+    fn state(&self) -> Result<Arc<LoadedTargetState>> {
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| eyre!("MCP cache lock poisoned"))?;
+        if guard.as_ref().is_none_or(|c| c.target != self.target) {
+            let (_, misc) = LoadedTargetState::load_build(&self.target)?;
+            *guard = Some(SnapshotCache::new(self.target.clone(), misc));
+        }
+        Ok(Arc::clone(guard.as_mut().unwrap().get(|| {
+            LoadedTargetState::load(&self.target).map(Arc::new)
+        })?))
     }
 }
 
@@ -45,7 +67,7 @@ impl McpToolBackend for TargetMcpBackend {
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         match name {
             "identify_bottleneck_branches" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 let max_remaining_jumps = args.get("max_remaining_jumps").and_then(|v| v.as_u64());
                 let limit = args
                     .get("limit")
@@ -64,7 +86,7 @@ impl McpToolBackend for TargetMcpBackend {
                 Ok(serde_json::to_value(items)?)
             }
             "find_nearest_path" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 let func_index = args
                     .get("func_index")
                     .and_then(|v| v.as_u64())
@@ -83,7 +105,7 @@ impl McpToolBackend for TargetMcpBackend {
                 Ok(serde_json::to_value(ctx)?)
             }
             "query_call_context" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 let func_index = args
                     .get("func_index")
                     .and_then(|v| v.as_u64())
@@ -98,7 +120,7 @@ impl McpToolBackend for TargetMcpBackend {
                 Ok(serde_json::to_value(ctx)?)
             }
             "query_api_gadgets" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 let filter = args.get("filter").and_then(|v| v.as_str());
                 let only_uncovered = args
                     .get("only_uncovered")
@@ -113,16 +135,16 @@ impl McpToolBackend for TargetMcpBackend {
                 Ok(serde_json::to_value(apis)?)
             }
             "get_coverage_summary" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 Ok(serde_json::to_value(state.coverage_summary())?)
             }
             "get_coverage_evidence" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 let query: CoverageEvidenceQuery = serde_json::from_value(args.clone())?;
                 state.get_coverage_evidence(&query)
             }
             "get_instrumentation_status" => {
-                let state = LoadedTargetState::load(&self.target)?;
+                let state = self.state()?;
                 Ok(state.get_instrumentation_status())
             }
             "verify_driver_usability" => {
@@ -174,7 +196,7 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
         }),
         json!({
             "name": "find_nearest_path",
-            "description": "Retrieve the nearest matched path prefix (pi_ref), remaining uncovered branch conditions Delta(d_ref, pi_b), call chain from LLVMFuzzerTestOneInput, and executable reference driver (d_ref) for a bottleneck function.",
+            "description": "Retrieve the nearest matched path prefix (pi_ref), remaining uncovered branch conditions Delta(d_ref, pi_b), call chain from LLVMFuzzerTestOneInput, and executable reference driver (d_ref) for a bottleneck function, with observed hit frequencies, content-hash input provenance and bounded operand summaries when available.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +260,7 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
         }),
         json!({
             "name": "get_coverage_evidence",
-            "description": "Read static IR metadata and current aggregate dynamic evidence for a function, jump or source location. Reports all matching jumps, unknown observations and snapshot identity.",
+            "description": "Read static IR metadata and current aggregate dynamic evidence for a function, jump or source location. Reports all matching jumps, raw hit frequencies, content-hash input provenance, optional bounded operand distributions, unknown observations and snapshot identity.",
             "annotations": {"readOnlyHint": true},
             "inputSchema": {
                 "type": "object",

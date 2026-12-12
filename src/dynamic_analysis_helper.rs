@@ -1,4 +1,10 @@
+mod observation;
+pub use observation::{
+    input_content_id, BranchFrequencySummary, FrequencyProvenance, FunctionFrequencySummary,
+    OperandSummary,
+};
 mod branch_metadata;
+mod shm_reader;
 pub use branch_metadata::{BranchArm, BranchMetadata, BranchOperand, SourceLine};
 mod branch_value;
 use branch_value::classify_branch_value;
@@ -2153,6 +2159,7 @@ impl MyInstrumentationMonitor {
         let random_suffix: u128 = random();
         let dynamic_info_path_buf: PathBuf =
             tmp_shm_dir_for_dynamic_info.join(id.to_string() + "-" + &random_suffix.to_string());
+        let input_id = input_content_id(&std::fs::read(input_path)?);
         let child: std::process::Child = executor.try_spawn(
             &instrumented_binary_path,
             vec!["-runs=1", &input_path.to_str().unwrap()],
@@ -2185,8 +2192,9 @@ impl MyInstrumentationMonitor {
         // assert!(dynamic_info_path_buf.exists(), "dynamic info not found");
 
         let start_time = std::time::Instant::now();
-        let dynamic_info: DynamicInfoFromInstrumentation =
+        let mut dynamic_info: DynamicInfoFromInstrumentation =
             Self::try_read_dynamic_info_from_file(&dynamic_info_path_buf)?;
+        dynamic_info.input_id = Some(input_id);
         debug!(
             "id: {}, input path: {}, dynamic info read time: {:?}",
             id,
@@ -2268,70 +2276,9 @@ impl MyInstrumentationMonitor {
     fn try_read_dynamic_info_from_file(
         file_path: &Path,
     ) -> eyre::Result<DynamicInfoFromInstrumentation> {
-        let file: std::fs::File = std::fs::File::open(file_path)?;
-        // let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() }; // this might trigger SIGBUS if the mmap's backing file is not large enough
-
-        // we just use normal read instead of mmap
-        let mut mmap: Vec<u8> = Vec::new();
-        let mut reader = std::io::BufReader::new(file);
-        reader.read_to_end(&mut mmap)?;
-        let mmap_len: usize = mmap.len();
-
-        let mut dynamic_info: DynamicInfoFromInstrumentation = Default::default();
-
-        for i in 0..std::cmp::min(MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE, mmap_len) {
-            if mmap[i] == 0 {
-                continue;
-            }
-            let count: u8 = mmap[i];
-
-            // we have verified that this calculation is correct
-            let api_id: usize = i / (MAX_JUMPS_SIZE * TRUE_FALSE_SIZE);
-            let jump_id: usize = (i / TRUE_FALSE_SIZE) % MAX_JUMPS_SIZE;
-            let true_or_false: usize = i % TRUE_FALSE_SIZE; // 1 for true, 0 for false
-
-            let jump_info: &mut DynamicJumpInfo = dynamic_info
-                .jumps_within_api_execution
-                .entry(api_id)
-                .or_insert(HashMap::new())
-                .entry(jump_id)
-                .or_insert_with(|| DynamicJumpInfo {
-                    jump_id,
-                    ..Default::default()
-                });
-            if true_or_false == 1 {
-                jump_info.jump_true_count += count as u64;
-            } else {
-                jump_info.jump_false_count += count as u64;
-            }
-        }
-
-        let function_start_index: usize = MAX_API_SIZE * MAX_JUMPS_SIZE * TRUE_FALSE_SIZE;
-        for i in function_start_index
-            ..std::cmp::min(
-                function_start_index + MAX_API_SIZE * MAX_FUNCS_SIZE,
-                mmap_len,
-            )
-        {
-            if mmap[i] == 0 {
-                continue;
-            }
-            let count: u8 = mmap[i];
-
-            // we have verified that this calculation is correct
-            let api_id: usize = (i - function_start_index) / MAX_FUNCS_SIZE;
-            let func_id: usize = (i - function_start_index) % MAX_FUNCS_SIZE;
-
-            let func_map: &mut HashMap<usize, u64> = dynamic_info
-                .funcs_within_api_execution
-                .entry(api_id)
-                .or_insert(HashMap::new());
-            let count_in_this_func: &mut u64 = func_map.entry(func_id).or_insert(0);
-            *count_in_this_func += count as u64;
-        }
-
-        branch_metadata::decode_switch_extension(&mmap, &mut dynamic_info)?;
-        return Ok(dynamic_info);
+        let file = std::fs::File::open(file_path)?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        shm_reader::read(&mut reader)
     }
 }
 
@@ -2352,6 +2299,12 @@ fn get_available_space<P: AsRef<std::path::Path>>(path: P) -> io::Result<u64> {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct DynamicInfoFromInstrumentation {
     #[serde(default)]
+    pub saturated_functions: HashMap<usize, HashSet<usize>>,
+    #[serde(default)]
+    pub input_id: Option<String>,
+    #[serde(default)]
+    pub operand_measurement_complete: Option<bool>,
+    #[serde(default)]
     pub switch_measurement_complete: Option<bool>,
     // api function id -> {jump id -> jump info}
     pub jumps_within_api_execution: HashMap<usize, HashMap<usize, DynamicJumpInfo>>,
@@ -2368,14 +2321,26 @@ impl DynamicInfoFromInstrumentation {
                 .ok_or_else(|| eyre::eyre!("invalid instrumentation API slot {}", slot))
         };
         let mut result = Self {
+            input_id: self.input_id.clone(),
+            operand_measurement_complete: self.operand_measurement_complete,
             switch_measurement_complete: self.switch_measurement_complete,
             ..Default::default()
         };
         for (slot, jumps) in self.jumps_within_api_execution {
             let api = resolve(slot)?;
-            let mut part = Self::default();
+            let mut part = Self {
+                input_id: result.input_id.clone(),
+                ..Default::default()
+            };
             part.jumps_within_api_execution.insert(api, jumps);
             result.merge(&part);
+        }
+        for (slot, funcs) in self.saturated_functions {
+            result
+                .saturated_functions
+                .entry(resolve(slot)?)
+                .or_default()
+                .extend(funcs);
         }
         for (slot, funcs) in self.funcs_within_api_execution {
             let api = resolve(slot)?;
@@ -2388,9 +2353,22 @@ impl DynamicInfoFromInstrumentation {
     }
 
     pub fn merge(&mut self, other: &DynamicInfoFromInstrumentation) {
+        if self.input_id != other.input_id {
+            self.input_id = None;
+        }
+        if let Some(complete) = other.operand_measurement_complete {
+            self.operand_measurement_complete =
+                Some(self.operand_measurement_complete.unwrap_or(true) && complete);
+        }
         if let Some(complete) = other.switch_measurement_complete {
             self.switch_measurement_complete =
                 Some(self.switch_measurement_complete.unwrap_or(true) && complete);
+        }
+        for (api, funcs) in &other.saturated_functions {
+            self.saturated_functions
+                .entry(*api)
+                .or_default()
+                .extend(funcs);
         }
         for (api_id, jump_map) in other.jumps_within_api_execution.iter() {
             let self_jump_map: &mut HashMap<usize, DynamicJumpInfo> = self
@@ -2431,9 +2409,17 @@ impl DynamicInfoFromInstrumentation {
         old_new_jump_id_map: &HashMap<usize, usize>,
     ) -> DynamicInfoFromInstrumentation {
         let mut new_dynamic_info: DynamicInfoFromInstrumentation = DynamicInfoFromInstrumentation {
+            input_id: self.input_id.clone(),
+            operand_measurement_complete: self.operand_measurement_complete,
             switch_measurement_complete: self.switch_measurement_complete,
             ..Default::default()
         };
+        for (api, funcs) in &self.saturated_functions {
+            new_dynamic_info.saturated_functions.insert(
+                old_new_func_id_map[api],
+                funcs.iter().map(|f| old_new_func_id_map[f]).collect(),
+            );
+        }
         for (api_id, jump_map) in self.jumps_within_api_execution.iter() {
             let new_api_id = *old_new_func_id_map.get(api_id).unwrap();
             let new_jump_map: HashMap<usize, DynamicJumpInfo> = jump_map
@@ -2471,6 +2457,14 @@ impl DynamicInfoFromInstrumentation {
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DynamicJumpInfo {
     #[serde(default)]
+    pub count_saturated: bool,
+    #[serde(default)]
+    pub operand_summaries: HashMap<u32, OperandSummary>,
+    #[serde(default)]
+    pub switch_operand_distribution: HashMap<u64, u64>,
+    #[serde(default)]
+    pub switch_operand_distribution_dropped_count: u64,
+    #[serde(default)]
     pub switch_arm_counts: HashMap<u32, u64>,
     /// Raw legacy callback operands, never interpreted as default sentinels.
     #[serde(default)]
@@ -2484,6 +2478,27 @@ pub struct DynamicJumpInfo {
 impl DynamicJumpInfo {
     pub fn merge(&mut self, other: &DynamicJumpInfo) {
         assert_eq!(self.jump_id, other.jump_id);
+        self.count_saturated |= other.count_saturated;
+        for (side, summary) in &other.operand_summaries {
+            self.operand_summaries
+                .entry(*side)
+                .or_default()
+                .merge(summary);
+        }
+        self.switch_operand_distribution_dropped_count = self
+            .switch_operand_distribution_dropped_count
+            .saturating_add(other.switch_operand_distribution_dropped_count);
+        for (bits, n) in &other.switch_operand_distribution {
+            if self.switch_operand_distribution.contains_key(bits)
+                || self.switch_operand_distribution.len() < 16
+            {
+                *self.switch_operand_distribution.entry(*bits).or_default() += n;
+            } else {
+                self.switch_operand_distribution_dropped_count = self
+                    .switch_operand_distribution_dropped_count
+                    .saturating_add(*n);
+            }
+        }
         for (bits, count) in &other.switch_operand_counts {
             *self.switch_operand_counts.entry(*bits).or_default() += count;
         }
@@ -2518,6 +2533,22 @@ impl Hash for DynamicJumpInfo {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct DynamicInfoForAnalysis {
+    #[serde(default)]
+    pub branch_provenance: HashMap<usize, FrequencyProvenance>,
+    #[serde(default)]
+    pub function_provenance: HashMap<usize, FrequencyProvenance>,
+    #[serde(default)]
+    pub branch_frequencies: HashMap<usize, BranchFrequencySummary>,
+    #[serde(default)]
+    pub function_frequencies: HashMap<usize, FunctionFrequencySummary>,
+    #[serde(default)]
+    pub operand_summaries: HashMap<usize, HashMap<u32, OperandSummary>>,
+    #[serde(default)]
+    pub switch_operand_distributions: HashMap<usize, HashMap<u64, u64>>,
+    #[serde(default)]
+    pub switch_operand_distribution_dropped_counts: HashMap<usize, u64>,
+    #[serde(default)]
+    pub operand_measurement_complete: Option<bool>,
     #[serde(default)]
     pub switch_measurement_complete: Option<bool>,
     #[serde(
@@ -2603,6 +2634,15 @@ impl DynamicInfoForAnalysis {
         driver_id: usize,
     ) {
         let had_observations = !self.traces_for_function.is_empty();
+        self.operand_measurement_complete = match (
+            self.operand_measurement_complete,
+            dynamic_info.operand_measurement_complete,
+        ) {
+            (None, None) => None,
+            (previous, incoming) => {
+                Some(previous.unwrap_or(!had_observations) && incoming.unwrap_or(false))
+            }
+        };
         self.switch_measurement_complete = match (
             self.switch_measurement_complete,
             dynamic_info.switch_measurement_complete,
@@ -2615,6 +2655,7 @@ impl DynamicInfoForAnalysis {
         let calibrated_dynamic_info: DynamicInfoFromInstrumentation =
             dynamic_info.transform_func_id_and_jump_id(old_new_func_id_map, old_new_jump_id_map);
 
+        self.record_observation(&calibrated_dynamic_info, static_info, driver_id);
         for (api_id, jump_map) in calibrated_dynamic_info.jumps_within_api_execution.iter() {
             let mut function_to_jumps_map: HashMap<usize, Vec<DynamicJumpInfo>> = HashMap::new();
 
@@ -2712,6 +2753,10 @@ impl JumpSetMappingToDriver {
             .iter()
             .map(|jump_info| {
                 let mut new_jump_info: DynamicJumpInfo = jump_info.clone();
+                new_jump_info.count_saturated = false;
+                new_jump_info.operand_summaries.clear();
+                new_jump_info.switch_operand_distribution.clear();
+                new_jump_info.switch_operand_distribution_dropped_count = 0;
                 new_jump_info.jump_true_count = if new_jump_info.jump_true_count > 0 {
                     1
                 } else {
@@ -3086,6 +3131,22 @@ impl StaticInfoFromInstrumentation {
 
     pub fn refresh_observed_directions(&mut self, dynamic: &DynamicInfoForAnalysis) {
         for jump in &mut self.jumps {
+            jump.observed_switch_operand_distribution_dropped_count = dynamic
+                .switch_operand_distribution_dropped_counts
+                .get(&jump.jump_id)
+                .copied()
+                .unwrap_or(0);
+            jump.frequency_summary = dynamic.branch_frequencies.get(&jump.jump_id).cloned();
+            jump.observed_operand_summaries = dynamic
+                .operand_summaries
+                .get(&jump.jump_id)
+                .cloned()
+                .unwrap_or_default();
+            jump.observed_switch_operand_distribution = dynamic
+                .switch_operand_distributions
+                .get(&jump.jump_id)
+                .cloned()
+                .unwrap_or_default();
             jump.observed_directions =
                 dynamic.observed_directions(jump.func_index, jump.jump_id, None);
         }
@@ -3439,6 +3500,14 @@ impl StaticInfoFromInstrumentation {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct InstrumentedJump {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_summary: Option<BranchFrequencySummary>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub observed_operand_summaries: HashMap<u32, OperandSummary>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub observed_switch_operand_distribution: HashMap<u64, u64>,
+    #[serde(default)]
+    pub observed_switch_operand_distribution_dropped_count: u64,
     /// Optional per-jump calibration: source predicate value when IR is true.
     /// Never infer this from a source line, which may contain several predicates.
     #[serde(default)]
@@ -3641,6 +3710,7 @@ impl PartialOrd for BottleneckFunction {
 
 #[cfg(test)]
 mod tests {
+    include!("dynamic_analysis_helper/batch3_tests.rs");
     include!("dynamic_analysis_helper/batch2_tests.rs");
     use super::*;
     #[test]
@@ -4535,6 +4605,7 @@ mod tests {
                 )]),
             )]),
             funcs_within_api_execution: HashMap::from([(1, HashMap::from([(3, 7)]))]),
+            ..Default::default()
         }
         .resolve_api_slots(&local.apis)
         .unwrap()

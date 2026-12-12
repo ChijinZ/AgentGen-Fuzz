@@ -10,9 +10,10 @@ use crate::{
     config,
     deopt::Deopt,
     dynamic_analysis_helper::{
-        get_code_between_lines, BottleneckFunction, BranchArm, BranchMetadata,
-        DynamicInfoForAnalysis, InstrumentedFunction, MinBinaryHeap, MiscStorage,
-        MyInstrumentationMonitor, StaticInfoFromInstrumentation,
+        get_code_between_lines, BottleneckFunction, BranchArm, BranchFrequencySummary,
+        BranchMetadata, DynamicInfoForAnalysis, FunctionFrequencySummary, InstrumentedFunction,
+        MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, OperandSummary,
+        StaticInfoFromInstrumentation,
     },
     feedback::observer::Observer,
     program::gadget::get_func_gadgets,
@@ -46,6 +47,11 @@ pub fn evidence_snapshot_id(value: &impl Serialize) -> String {
             Value::Array(items) => items.iter_mut().for_each(normalize),
             Value::Object(items) => {
                 items.values_mut().for_each(normalize);
+                for name in ["input_ids", "driver_ids"] {
+                    if let Some(Value::Array(ids)) = items.get_mut(name) {
+                        ids.sort_by_cached_key(Value::to_string);
+                    }
+                }
                 // Only these arrays are unordered sets. Function tables, API
                 // slots and ordered path predicates retain their original order.
                 if let Some(Value::Object(traces)) = items.get_mut("inner_map") {
@@ -146,6 +152,9 @@ fn measurement_quality(
         diagnostics.push(
             "Switch extension unavailable or incomplete; absent switch arms are unknown.".into(),
         );
+    }
+    if dynamic.operand_measurement_complete == Some(false) {
+        diagnostics.push("Operand summaries are incomplete (disabled for some observations or capacity exceeded).".into());
     }
     if static_info.is_legacy_protocol() {
         diagnostics
@@ -296,6 +305,18 @@ pub struct BottleneckCandidateView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NearestPathContext {
+    #[serde(default)]
+    pub operand_measurement_complete: Option<bool>,
+    #[serde(default)]
+    pub branch_frequencies: HashMap<usize, BranchFrequencySummary>,
+    #[serde(default)]
+    pub function_frequency: Option<FunctionFrequencySummary>,
+    #[serde(default)]
+    pub operand_summaries: HashMap<usize, HashMap<u32, OperandSummary>>,
+    #[serde(default)]
+    pub switch_operand_distributions: HashMap<usize, HashMap<u64, u64>>,
+    #[serde(default)]
+    pub switch_operand_distribution_dropped_counts: HashMap<usize, u64>,
     #[serde(default)]
     pub snapshot_id: String,
     #[serde(default)]
@@ -649,7 +670,43 @@ pub fn build_nearest_path_context(
         })
         .unwrap_or_default();
 
+    let path_ids: HashSet<_> = bottleneck
+        .most_relevant_path
+        .iter()
+        .map(|j| j.jump_id)
+        .collect();
+    let jumps: Vec<_> = static_info
+        .jumps
+        .iter()
+        .filter(|j| path_ids.contains(&j.jump_id))
+        .collect();
     NearestPathContext {
+        operand_measurement_complete: None,
+        switch_operand_distribution_dropped_counts: jumps
+            .iter()
+            .filter(|j| j.observed_switch_operand_distribution_dropped_count > 0)
+            .map(|j| {
+                (
+                    j.jump_id,
+                    j.observed_switch_operand_distribution_dropped_count,
+                )
+            })
+            .collect(),
+        branch_frequencies: jumps
+            .iter()
+            .filter_map(|j| j.frequency_summary.clone().map(|s| (j.jump_id, s)))
+            .collect(),
+        function_frequency: None,
+        operand_summaries: jumps
+            .iter()
+            .filter(|j| !j.observed_operand_summaries.is_empty())
+            .map(|j| (j.jump_id, j.observed_operand_summaries.clone()))
+            .collect(),
+        switch_operand_distributions: jumps
+            .iter()
+            .filter(|j| !j.observed_switch_operand_distribution.is_empty())
+            .map(|j| (j.jump_id, j.observed_switch_operand_distribution.clone()))
+            .collect(),
         snapshot_id: String::new(),
         target_status: TargetStatus::Unknown,
         observation_scope: "persisted_candidate".into(),
@@ -1021,6 +1078,11 @@ impl LoadedTargetState {
             &Some("c".to_string()),
         );
         let mut context = build_nearest_path_context(bottleneck, &static_info, Some(cc), Some(c));
+        context.operand_measurement_complete = dynamic.operand_measurement_complete;
+        context.function_frequency = dynamic
+            .function_frequencies
+            .get(&bottleneck.function.func_index)
+            .cloned();
         context.snapshot_id = evidence_snapshot_id(&(&static_info, &*dynamic));
         context.target_status = current_target_status(bottleneck, &static_info, &dynamic);
         context.observation_scope = "aggregate_instrumented_api_executions_all_drivers".into();
@@ -1183,10 +1245,16 @@ impl LoadedTargetState {
                 json!({"static": jump, "required_direction": query.direction, "required_arm_id": query.arm_id,
                     "arms": arms, "observed_directions": jump.observed_directions, "target_status": status,
                     "switch_measurement_complete": dynamic.switch_measurement_complete,
+                    "frequency_summary": dynamic.branch_frequencies.get(&jump.jump_id),
+                    "operand_summaries": dynamic.operand_summaries.get(&jump.jump_id),
+                    "operand_measurement_complete": dynamic.operand_measurement_complete,
+                    "switch_operand_distribution": dynamic.switch_operand_distributions.get(&jump.jump_id),
+                    "switch_operand_distribution_dropped_count": dynamic.switch_operand_distribution_dropped_counts.get(&jump.jump_id).copied().unwrap_or(0),
                     "driver_api_owners": owners, "ir_confidence": jump.branch_metadata.ir_confidence,
                     "source_mapping": if jump.source_true_direction.is_some() { "source_verified" } else { "source_unknown" }})
             }).collect();
             matches.push(json!({"function": function, "target_status": function_status(function),
+                "frequency_summary": dynamic.function_frequencies.get(&function.func_index),
                 "source_line_hit": null,
                 "location_coverage_basis": "Function/IR-jump evidence only; source-line coverage is not inferred from a function hit.",
                 "function_hit": if !known || function.name == "LLVMFuzzerTestOneInput" { None }

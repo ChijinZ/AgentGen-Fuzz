@@ -4,3 +4,5 @@ pub mod analysis;
 pub mod mcp;
 pub mod refiner_bridge;
 pub mod verify;
+
+mod state_cache;

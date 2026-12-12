@@ -64,7 +64,7 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
 }
 
 pub(crate) fn bundled_branch_context(ctx: &super::analysis::NearestPathContext) -> String {
-    format!(
+    let mut text = format!(
         "{}\n\nTarget kind: {}\nTarget function (first ~35 lines):\n```cpp\n{}\n```\nObservation scope: {}; target status: {:?}; snapshot: {}.\nMeasurement quality: {}",
         format_branch_conditions(ctx),
         ctx.target_kind,
@@ -72,7 +72,27 @@ pub(crate) fn bundled_branch_context(ctx: &super::analysis::NearestPathContext) 
         ctx.observation_scope, ctx.target_status,
         if ctx.snapshot_id.is_empty() { "unavailable" } else { &ctx.snapshot_id },
         serde_json::to_string(&ctx.measurement_quality).unwrap(),
-    )
+    );
+    if !ctx.branch_frequencies.is_empty() || ctx.function_frequency.is_some() {
+        text.push_str(&format!(
+            "\nHit frequencies and input provenance: {}",
+            serde_json::json!({
+                "branches": ctx.branch_frequencies, "function": ctx.function_frequency,
+            })
+        ));
+    }
+    if !ctx.operand_summaries.is_empty() {
+        text.push_str(&format!(
+            "\nObserved operand summaries: {}; measurement complete: {:?}",
+            serde_json::to_string(&ctx.operand_summaries).unwrap(),
+            ctx.operand_measurement_complete
+        ));
+    }
+    if !ctx.switch_operand_distributions.is_empty() {
+        text.push_str(&format!("\nSwitch operand distribution (up to 16 values per jump): {}; dropped observations: {}",
+            serde_json::to_string(&ctx.switch_operand_distributions).unwrap(),serde_json::to_string(&ctx.switch_operand_distribution_dropped_counts).unwrap()));
+    }
+    text
 }
 
 fn pick_branch_options(
@@ -930,5 +950,40 @@ echo '{"type":"text","sessionID":"ses_fresh","part":{"text":"{\"thought\":\"ok\"
             .await
             .is_err());
         assert!(session.is_none());
+    }
+    #[test]
+    fn bundled_context_exposes_observed_summaries_when_present() {
+        use crate::dynamic_analysis_helper::{BranchFrequencySummary, OperandSummary};
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cjson_intra_frontier.json"
+        ))
+        .unwrap();
+        let s = serde_json::from_value(fixture["static_info"].clone()).unwrap();
+        let d = serde_json::from_value(fixture["dynamic_info"].clone()).unwrap();
+        let target = find_intraprocedural_branch_bottlenecks(&s, &d)
+            .pop_min()
+            .unwrap();
+        let mut ctx = build_nearest_path_context(&target, &s, None, None);
+        ctx.branch_frequencies.insert(
+            7,
+            BranchFrequencySummary {
+                execution_count: 1000,
+                ..Default::default()
+            },
+        );
+        ctx.operand_summaries.insert(
+            7,
+            std::collections::HashMap::from([(
+                0,
+                OperandSummary {
+                    kind: "pointer".into(),
+                    null_count: 42,
+                    ..Default::default()
+                },
+            )]),
+        );
+        let text = bundled_branch_context(&ctx);
+        assert!(text.contains("\"execution_count\":1000"));
+        assert!(text.contains("\"null_count\":42"));
     }
 }

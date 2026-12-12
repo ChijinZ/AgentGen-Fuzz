@@ -912,8 +912,10 @@ private:
         IRB.CreateCall(ICmpCallBack,
                        {IRB.getInt64(BranchID), IRB.getInt64(ICI->getOpcode()),
                         IRB.getInt64(Predicate), Op1Value, Op2Value,
-                        IRB.getInt64(Op1Type->getTypeID()),
-                        IRB.getInt64(Op2Type->getTypeID()), TrueOrFalse});
+                        IRB.getInt64(uint64_t(Op1Type->getTypeID()) |
+                          (Op1Type->isIntegerTy() ? uint64_t(Op1Type->getIntegerBitWidth()) << 32 : 0)),
+                        IRB.getInt64(uint64_t(Op2Type->getTypeID()) |
+                          (Op2Type->isIntegerTy() ? uint64_t(Op2Type->getIntegerBitWidth()) << 32 : 0)), TrueOrFalse});
       } else if (FCmpInst *FCI = dyn_cast<FCmpInst>(Condition)) {
         // get operands
         Value *Op1 = FCI->getOperand(0);

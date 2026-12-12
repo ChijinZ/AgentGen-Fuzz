@@ -17,6 +17,7 @@ pub struct BranchMetadata {
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BranchOperand {
+    pub signed: Option<bool>,
     #[serde(rename = "type")]
     pub operand_type: String,
     pub bitwidth: u32,
@@ -245,16 +246,10 @@ impl StaticInfoFromInstrumentation {
     }
 }
 
-/// Decode the versioned region after the unmodified 256 MiB legacy bitmap.
-/// Unknown/truncated extensions are errors, never evidence of a measured miss.
-pub(super) fn decode_switch_extension(
-    bytes: &[u8],
+pub(super) fn decode_switch_region(
+    ext: &[u8],
     result: &mut DynamicInfoFromInstrumentation,
 ) -> eyre::Result<()> {
-    if bytes.len() <= SHM_SIZE {
-        return Ok(());
-    }
-    let ext = &bytes[SHM_SIZE..];
     eyre::ensure!(
         ext.len() >= 64 && &ext[..8] == b"AGSW0001",
         "invalid switch extension header"
@@ -297,6 +292,26 @@ pub(super) fn decode_switch_extension(
                 jump_id: jump,
                 ..Default::default()
             });
+        let bits = u64::from_le_bytes(record[24..32].try_into().unwrap());
+        // A v1 exact-arm record's bits are only its LAST operand: default
+        // hits may have had many values. Never treat that as a distribution.
+        // Legacy kind=2 records are genuinely keyed by the observed raw bits.
+        if kind == 2
+            && !hit
+                .operand_summaries
+                .get(&0)
+                .is_some_and(|s| s.kind == "switch")
+        {
+            if hit.switch_operand_distribution.contains_key(&bits)
+                || hit.switch_operand_distribution.len() < 16
+            {
+                *hit.switch_operand_distribution.entry(bits).or_default() += count;
+            } else {
+                hit.switch_operand_distribution_dropped_count = hit
+                    .switch_operand_distribution_dropped_count
+                    .saturating_add(count);
+            }
+        }
         match kind {
             1 => {
                 eyre::ensure!(width > 0, "invalid switch condition width");

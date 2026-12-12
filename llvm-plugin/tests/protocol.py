@@ -130,6 +130,82 @@ int main(void) {
                     records.append(record)
             return records
 
+    def test_optional_operand_summaries_and_dirty_page_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, binary = root / "operands.c", root / "operands"
+            source.write_text(r"""
+#include <stddef.h>
+#include <stdint.h>
+volatile int sink;
+__attribute__((noinline)) int probe(int x, void *p, double f) {
+    if (p) sink += 1;
+    if (f < 1.5) sink += 2;
+    if (x < 0) sink += 3;
+    switch (x) { case 0: sink += 4; break; default: sink += 5; }
+    return sink;
+}
+int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    for (int x = -20; x < 20; x++)
+        probe(x, x % 2 ? 0 : (void *)(uintptr_t)0x123456789abcdefULL,
+              x % 3 == 0 ? __builtin_nan("") : x % 3 == 1 ? __builtin_inf() : 0.25);
+    return 0;
+}
+int main(void) { return LLVMFuzzerTestOneInput(0, 0); }
+""")
+            env = dict(os.environ, AGENTGEN_REAL_CLANG=str(args.llvm_bin / "clang"),
+                       AGENTGEN_LLVM_PLUGIN_PATH=str(args.plugin.resolve()),
+                       INSTRUMENTATION_RUNTIME_LIB_PATH=str(args.runtime.resolve()))
+            wrapper = Path(__file__).resolve().parents[2] / "tools" / "agentgen-clang"
+            result = subprocess.run([wrapper, "-O0", "-g", source, "-o", binary],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
+            func = next(f["func_index"] for f in static["Funcs"] if f.get("name") == "probe")
+            jumps = [j for j in static["Jumps"] if j.get("func_index") == func]
+            trailer = (1 << 28) + 64 + 65536 * 48
+            for enabled in (False, True):
+                shm = root / str(enabled)
+                result = subprocess.run([binary], env=dict(env, MY_DYNAMIC_INFO_FILE=str(shm),
+                    MY_OPERAND_SUMMARIES="1" if enabled else "0"), capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with shm.open("rb") as data:
+                    data.seek(trailer)
+                    header = data.read(64)
+                    self.assertEqual(header[:8], b"AGEX0001")
+                    version, page_size, index_size, capacity, record_size, flags = struct.unpack_from("<IIIIII", header, 8)
+                    self.assertEqual((version, page_size, index_size, capacity, record_size), (1, 4096, 8192, 4096, 368))
+                    self.assertEqual(flags, 3 if enabled else 1)
+                    index = data.read(index_size)
+                    self.assertGreater(sum(x.bit_count() for x in index), 0)
+                    self.assertLess(sum(x.bit_count() for x in index), 20)
+                    records = [data.read(record_size) for _ in range(capacity)]
+                    active = [r for r in records if struct.unpack_from("<Q", r, 360)[0]]
+                if not enabled:
+                    self.assertFalse(active)
+                    continue
+                for jump in jumps:
+                    records = [r for r in active if struct.unpack_from("<I", r, 4)[0] == jump["jump_id"]]
+                    self.assertEqual(len(records), 1 if jump["condition_kind"] == "switch" else 2)
+                    operand = next(r for r in records if struct.unpack_from("<I", r, 8)[0] == 0)
+                    kind = struct.unpack_from("<I", operand, 12)[0]
+                    if kind == 2:
+                        self.assertEqual(struct.unpack_from("<QQ", operand, 16), (20, 20))
+                        self.assertEqual(operand[56:352], bytes(296))
+                        self.assertNotIn(struct.pack("<Q", 0x123456789abcdef), b"".join(records))
+                    elif kind == 3:
+                        finite, nan, inf = struct.unpack_from("<QQQ", operand, 32)
+                        self.assertEqual(finite + nan + inf, 40)
+                        self.assertTrue(finite and nan and inf)
+                    elif kind in (1, 4):
+                        self.assertEqual(struct.unpack_from("<qq", operand, 16), (-20, 19))
+                        self.assertEqual(struct.unpack_from("<I", operand, 352)[0], 32)
+                        self.assertEqual(struct.unpack_from("<Q", operand, 88)[0], 24)
+                        self.assertEqual(sum(struct.unpack_from("<Q", operand, i + 8)[0] > 0
+                                             for i in range(96, 352, 16)), 16)
+                    else:
+                        self.fail(f"unexpected summary kind {kind}")
+
     def test_structured_predicates_switch_arms_and_exclusive_gain(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
