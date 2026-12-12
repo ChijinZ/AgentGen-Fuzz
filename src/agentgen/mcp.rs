@@ -4,7 +4,7 @@ use eyre::{eyre, Result};
 use serde_json::{json, Value};
 
 use super::{
-    analysis::LoadedTargetState,
+    analysis::{CoverageEvidenceQuery, LoadedTargetState},
     verify::{verify_driver_source_with_mode, VerificationMode},
 };
 
@@ -52,7 +52,15 @@ impl McpToolBackend for TargetMcpBackend {
                     .and_then(|v| v.as_u64())
                     .map(|v| v.clamp(1, 50) as usize)
                     .unwrap_or(10);
-                let items = state.identify_bottlenecks(max_remaining_jumps, limit)?;
+                let include_covered = args
+                    .get("include_covered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let items = state.identify_bottlenecks_with_options(
+                    max_remaining_jumps,
+                    limit,
+                    include_covered,
+                )?;
                 Ok(serde_json::to_value(items)?)
             }
             "find_nearest_path" => {
@@ -103,6 +111,15 @@ impl McpToolBackend for TargetMcpBackend {
                 let state = LoadedTargetState::load(&self.target)?;
                 Ok(serde_json::to_value(state.coverage_summary())?)
             }
+            "get_coverage_evidence" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                let query: CoverageEvidenceQuery = serde_json::from_value(args.clone())?;
+                state.get_coverage_evidence(&query)
+            }
+            "get_instrumentation_status" => {
+                let state = LoadedTargetState::load(&self.target)?;
+                Ok(state.get_instrumentation_status())
+            }
             "verify_driver_usability" => {
                 if !self.allow_verify {
                     return Err(eyre!(
@@ -135,6 +152,10 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "include_covered": {
+                        "type": "boolean", "default": false,
+                        "description": "Include historical covered and unknown candidates; default returns only currently_uncovered in the loaded snapshot."
+                    },
                     "max_remaining_jumps": {
                         "type": "integer",
                         "description": "Optional upper bound on remaining uncovered branch jumps."
@@ -208,6 +229,29 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
                     }
                 }
             }
+        }),
+        json!({
+            "name": "get_coverage_evidence",
+            "description": "Read static IR metadata and current aggregate dynamic evidence for a function, jump or source location. Reports all matching jumps, unknown observations and snapshot identity.",
+            "annotations": {"readOnlyHint": true},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "func_index": {"type": "integer"},
+                    "query": {"type": "string", "description": "Function name/signature substring."},
+                    "jump_id": {"type": "integer"},
+                    "file_path": {"type": "string", "description": "Exact source path from staticinfo."},
+                    "line": {"type": "integer"},
+                    "col": {"type": "integer"},
+                    "direction": {"type": "integer", "description": "Optional raw LLVM IR direction, 0 or 1; unsupported arms remain unknown."}
+                }
+            }
+        }),
+        json!({
+            "name": "get_instrumentation_status",
+            "description": "Read instrumentation pass/schema/runtime ABI versions, declared capabilities, snapshot status and missing data diagnostics. Legacy protocol fields are unknown.",
+            "annotations": {"readOnlyHint": true},
+            "inputSchema": {"type": "object", "properties": {}}
         }),
         json!({
             "name": "get_coverage_summary",

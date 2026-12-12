@@ -40,3 +40,6 @@ env.sh
 
 modified_prompt_fuzz
 __pycache__/
+
+/llvm-plugin/build/
+/build/llvm-plugin/

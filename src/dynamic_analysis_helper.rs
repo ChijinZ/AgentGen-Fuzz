@@ -324,28 +324,14 @@ pub async fn generate_driver_for_bottleneck_with_feedback(
     let _caller_func_body: String =
         get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
-    let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
-        - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
-    let mut uncovered_branch_condition_bodies: Vec<String> = vec![];
-    for (jump_count_along_the_path, jump) in
-        bottleneck_function.most_relevant_path.iter().enumerate()
-    {
-        if jump_count_along_the_path < covered_jump_number {
-            continue;
-        }
-        let jump_info = static_info.jumps.get(jump.jump_id).unwrap();
-        let body = get_code_between_lines(&caller.file_path, jump_info.line, jump_info.line);
-        let true_or_false: String = if jump.jump_direction == 1 {
-            "true".to_string()
-        } else {
-            "false".to_string()
-        };
-        let comment = format!("// jump_id={} unobserved LLVM IR branch direction: {} (raw={}); observed IR directions: {:?}. Source predicate polarity is uncalibrated; do not equate this with the C expression value.", jump.jump_id, true_or_false, jump.jump_direction, jump_info.observed_directions);
-        let body = format!("{}{}", body, comment);
-        uncovered_branch_condition_bodies.push(body);
-    }
-    let uncovered_branch_condition_bodies_str: String =
-        uncovered_branch_condition_bodies.join("\n");
+    let branch_context = crate::agentgen::analysis::build_nearest_path_context(
+        bottleneck_function,
+        static_info,
+        None,
+        None,
+    );
+    let uncovered_branch_condition_bodies_str =
+        crate::agentgen::refiner_bridge::bundled_branch_context(&branch_context);
 
     // let certain_api = static_info
     //     .funcs
@@ -807,28 +793,14 @@ fn is_easy_to_cover_via_llm(
     let caller_func_body: String =
         get_code_between_lines(&caller.file_path, caller.start_line, caller.end_line);
 
-    let covered_jump_number: usize = bottleneck_function.most_relevant_path.len()
-        - bottleneck_function.number_of_uncover_jumps_along_the_path as usize;
-    let mut uncovered_branch_condition_bodies: Vec<String> = vec![];
-    for (jump_count_along_the_path, jump) in
-        bottleneck_function.most_relevant_path.iter().enumerate()
-    {
-        if jump_count_along_the_path < covered_jump_number {
-            continue;
-        }
-        let jump_info = static_info.jumps.get(jump.jump_id).unwrap();
-        let body = get_code_between_lines(&caller.file_path, jump_info.line, jump_info.line);
-        let true_or_false: String = if jump.jump_direction == 1 {
-            "true".to_string()
-        } else {
-            "false".to_string()
-        };
-        let comment = format!("// jump_id={} unobserved LLVM IR branch direction: {} (raw={}); observed IR directions: {:?}. Source predicate polarity is uncalibrated; do not equate this with the C expression value.", jump.jump_id, true_or_false, jump.jump_direction, jump_info.observed_directions);
-        let body = format!("{}{}", body, comment);
-        uncovered_branch_condition_bodies.push(body);
-    }
-    let uncovered_branch_condition_bodies_str: String =
-        uncovered_branch_condition_bodies.join("\n");
+    let branch_context = crate::agentgen::analysis::build_nearest_path_context(
+        bottleneck_function,
+        static_info,
+        None,
+        None,
+    );
+    let uncovered_branch_condition_bodies_str =
+        crate::agentgen::refiner_bridge::bundled_branch_context(&branch_context);
 
     let certain_api = static_info
         .funcs
@@ -2069,13 +2041,8 @@ impl MyInstrumentationMonitor {
             })?;
 
         for (driver, path) in tasks {
-            let envs = [
-                ("ENABLE_MY_INSTRUMENTATION".to_string(), "true".to_string()),
-                ("ENABLE_DEBUG_INFO".to_string(), "true".to_string()),
-            ]
-            .into_iter()
-            .collect();
             let binary = self.get_driver_instrumented_binary_path(driver.id);
+            let envs = config::instrumentation_envs(&binary);
             executor.compile_with_envs(
                 vec![path],
                 &binary,
@@ -2119,6 +2086,7 @@ impl MyInstrumentationMonitor {
             let collected = collected?;
             let mut global_static = self.static_info.lock().unwrap();
             let mut global_dynamic = self.dynamic_info.lock().unwrap();
+            global_static.validate_protocol_compatibility(&static_info)?;
             let (func_map, jump_map) = global_static.calibrate_and_update_from(&static_info);
             for info in collected.into_iter().flatten() {
                 let info = info.resolve_api_slots(&static_info.apis)?;
@@ -2211,17 +2179,29 @@ impl MyInstrumentationMonitor {
 
     fn get_static_info(project_build_dir: PathBuf) -> eyre::Result<StaticInfoFromInstrumentation> {
         let custom_fuzzer_dir = project_build_dir.join("out/custom_fuzzer");
-        for entry in std::fs::read_dir(&custom_fuzzer_dir)? {
-            let path = entry?.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(".staticinfo.json"))
-            {
-                return Ok(serde_json::from_slice(&std::fs::read(&path)?)?);
+        let mut paths = std::fs::read_dir(&custom_fuzzer_dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.retain(|p| p.is_file() && p.to_string_lossy().ends_with(".staticinfo.json"));
+        paths.sort();
+        // Lexical first is the documented baseline identity. Merge only files
+        // with matching protocol and compatible per-function branch tables.
+        let mut baseline: Option<StaticInfoFromInstrumentation> = None;
+        for path in paths {
+            let info: StaticInfoFromInstrumentation =
+                serde_json::from_slice(&std::fs::read(&path)?)?;
+            info.validate_protocol()?;
+            if let Some(base) = &mut baseline {
+                if let Err(error) = base.validate_calibration_compatibility(&info) {
+                    log::warn!("Skipping incompatible baseline {}: {error}", path.display());
+                    continue;
+                }
+                base.calibrate_and_update_from(&info);
+            } else {
+                baseline = Some(info);
             }
         }
-        Ok(StaticInfoFromInstrumentation::default())
+        Ok(baseline.unwrap_or_default())
     }
 
     pub fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
@@ -2626,7 +2606,7 @@ pub struct JumpSetMappingToDriver {
         serialize_with = "serialize_inner_map",
         deserialize_with = "deserialize_inner_map"
     )]
-    inner_map: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, usize)>>,
+    pub(crate) inner_map: HashMap<Vec<DynamicJumpInfo>, HashSet<(usize, usize)>>,
 }
 
 fn serialize_inner_map<S>(
@@ -2866,6 +2846,21 @@ type PathSensitiveCallGraph = HashMap<usize, HashMap<usize, HashSet<ConditionalJ
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StaticInfoFromInstrumentation {
     #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub runtime_abi_version: u32,
+    #[serde(default)]
+    pub pass_version: String,
+    #[serde(default)]
+    pub llvm_version: String,
+    #[serde(default)]
+    pub build_id: String,
+    /// All contributing binaries when a monitor calibrates several builds.
+    #[serde(default)]
+    pub build_ids: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
     pub source_scope: TargetSourceScope,
     #[serde(rename = "APIs")]
     pub apis: Vec<usize>,
@@ -2887,8 +2882,7 @@ where
             if v == serde_json::json!({}) {
                 Ok(InstrumentedJump::default())
             } else {
-                Ok(serde_json::from_value(v.clone())
-                    .expect(format!("fail to deserialize: {:?}", v).as_str()))
+                serde_json::from_value(v).map_err(serde::de::Error::custom)
             }
         })
         .collect()
@@ -2904,15 +2898,79 @@ where
             if v == serde_json::json!({}) {
                 Ok(InstrumentedFunction::default())
             } else {
-                Ok(serde_json::from_value(v.clone())
-                    .expect(format!("fail to deserialize: {:?}", v).as_str()))
+                serde_json::from_value(v).map_err(serde::de::Error::custom)
             }
         })
         .collect()
 }
 
 impl StaticInfoFromInstrumentation {
+    pub fn is_legacy_protocol(&self) -> bool {
+        self.schema_version == 0
+            && self.runtime_abi_version == 0
+            && self.pass_version.is_empty()
+            && self.llvm_version.is_empty()
+            && self.build_id.is_empty()
+            && self.capabilities.is_empty()
+    }
+
+    /// Missing metadata is accepted only as a fully legacy protocol. A partial
+    /// or unsupported version is an error rather than an implicit ABI match.
+    pub fn validate_protocol(&self) -> eyre::Result<()> {
+        if self.is_legacy_protocol() {
+            return Ok(());
+        }
+        eyre::ensure!(
+            self.schema_version == 1,
+            "unsupported static schema {}",
+            self.schema_version
+        );
+        eyre::ensure!(
+            self.runtime_abi_version == 1,
+            "unsupported runtime ABI {}",
+            self.runtime_abi_version
+        );
+        eyre::ensure!(
+            !self.pass_version.is_empty()
+                && !self.build_id.is_empty()
+                && self.llvm_version.starts_with("17."),
+            "incomplete or incompatible instrumentation metadata"
+        );
+        for required in [
+            "function_hits",
+            "branch_directions",
+            "api_slots",
+            "invoke_apis",
+            "ir_condition",
+        ] {
+            eyre::ensure!(
+                self.capabilities.iter().any(|c| c == required),
+                "missing instrumentation capability {required}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_protocol_compatibility(&self, other: &Self) -> eyre::Result<()> {
+        self.validate_protocol()?;
+        other.validate_protocol()?;
+        if self.funcs.is_empty() {
+            return Ok(());
+        }
+        let mut ours = self.capabilities.clone();
+        ours.sort();
+        let mut theirs = other.capabilities.clone();
+        theirs.sort();
+        eyre::ensure!(self.schema_version == other.schema_version
+            && self.runtime_abi_version == other.runtime_abi_version
+            && self.pass_version == other.pass_version && self.llvm_version == other.llvm_version
+            && ours == theirs,
+            "incompatible instrumentation protocols; rebuild baselines or select legacy_builtin for legacy artifacts");
+        Ok(())
+    }
+
     pub fn validate_calibration_compatibility(&self, other: &Self) -> eyre::Result<()> {
+        self.validate_protocol_compatibility(other)?;
         for function in &other.funcs {
             for existing in self.funcs.iter().filter(|f| {
                 f.signature == function.signature
@@ -2964,6 +3022,27 @@ impl StaticInfoFromInstrumentation {
         &mut self,
         other: &StaticInfoFromInstrumentation,
     ) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+        if self.funcs.is_empty() {
+            self.schema_version = other.schema_version;
+            self.runtime_abi_version = other.runtime_abi_version;
+            self.pass_version = other.pass_version.clone();
+            self.llvm_version = other.llvm_version.clone();
+            self.build_id = other.build_id.clone();
+            self.capabilities = other.capabilities.clone();
+        }
+        if !self.build_id.is_empty() && !self.build_ids.contains(&self.build_id) {
+            self.build_ids.push(self.build_id.clone());
+        }
+        for id in other
+            .build_ids
+            .iter()
+            .chain(std::iter::once(&other.build_id))
+        {
+            if !id.is_empty() && !self.build_ids.contains(id) {
+                self.build_ids.push(id.clone());
+            }
+        }
+        self.build_ids.sort();
         // we refer to "old" as the "other", and "new" as the updated "self"
         let mut old_new_func_id_map: HashMap<usize, usize> = HashMap::new();
         let mut old_new_jump_id_map: HashMap<usize, usize> = HashMap::new();
@@ -3115,7 +3194,10 @@ impl StaticInfoFromInstrumentation {
         // second, we need to match the jumps.
         // we can only match the jumps by their functions. The basic idea is that
         // the jumps in the same function should be the same and in the same order.
-        for (old_func_id, old_jump_ids) in old_func_to_jumps_map.iter() {
+        let mut ordered_old_func_ids: Vec<_> = old_func_to_jumps_map.keys().collect();
+        ordered_old_func_ids.sort();
+        for old_func_id in ordered_old_func_ids {
+            let old_jump_ids = &old_func_to_jumps_map[old_func_id];
             let new_func_id = *old_new_func_id_map.get(old_func_id).unwrap();
 
             let empty_vec: Vec<usize> = Vec::new();
@@ -3466,6 +3548,65 @@ impl PartialOrd for BottleneckFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protocol_defaults_and_deterministic_compatible_baseline_merge() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("out/custom_fuzzer");
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = fixture();
+        assert!(first.is_legacy_protocol());
+        let mut second = first.clone();
+        let mut additional = second.funcs[1].clone();
+        additional.func_index = second.funcs.len();
+        additional.signature = "void z_unique()".into();
+        second.funcs.push(additional);
+        let mut incompatible = first.clone();
+        incompatible.jumps[1].line = 500;
+        // Deliberately create files in the opposite order from their names.
+        for (name, info) in [
+            ("z.staticinfo.json", &incompatible),
+            ("b.staticinfo.json", &second),
+            ("a.staticinfo.json", &first),
+        ] {
+            std::fs::write(directory.join(name), serde_json::to_vec(info).unwrap()).unwrap();
+        }
+        let selected = MyInstrumentationMonitor::get_static_info(root.path().into()).unwrap();
+        let again = MyInstrumentationMonitor::get_static_info(root.path().into()).unwrap();
+        assert_eq!(selected.funcs.len(), first.funcs.len() + 1);
+        assert_eq!(selected.jumps[1].line, first.jumps[1].line);
+        assert_eq!(selected.funcs, again.funcs);
+        assert_eq!(
+            serde_json::to_value(&selected).unwrap(),
+            serde_json::to_value(&again).unwrap()
+        );
+        let mut unsupported = first.clone();
+        unsupported.schema_version = 99;
+        assert!(unsupported.validate_protocol().is_err());
+        assert!(first.validate_protocol_compatibility(&unsupported).is_err());
+        let legacy: StaticInfoFromInstrumentation = serde_json::from_value(serde_json::json!({
+            "Funcs": [{}], "Jumps": [{}], "CallGraph": {}, "APIs": []
+        }))
+        .unwrap();
+        assert!(legacy.is_legacy_protocol());
+        legacy.validate_protocol().unwrap();
+    }
+
+    #[test]
+    fn target_feedback_without_measured_observations_remains_unknown() {
+        let (static_info, dynamic) = cjson_frontier_fixture();
+        let target = find_intraprocedural_branch_bottlenecks(&static_info, &dynamic)
+            .pop_min()
+            .unwrap();
+        let feedback =
+            TargetFeedback::from_dynamic(&target, &DynamicInfoForAnalysis::default(), 111);
+        assert_eq!(feedback.inputs_measured, 0);
+        assert_eq!(feedback.function_hit, None);
+        assert_eq!(feedback.direction_hit, None);
+        assert!(!feedback.measurement_complete);
+        let legacy: TargetFeedback = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, TargetFeedback::default());
+    }
+
     #[test]
     fn p1_branch_value_requires_calibrated_missing_failure_edge() {
         let source = "void *f(void *item, int mode) {\nif (!item) return NULL;\nvoid *newitem = malloc(32);\nif (!newitem) goto fail;\nif (mode == 2) return newitem;\nif (mode == 0) return 0;\nif (done) return;\nfail: return NULL;\n}";
@@ -3913,7 +4054,9 @@ mod tests {
             assert!(target.hit_by_other_driver(&d, 20));
             assert!(!target.hit_by_other_driver(&d, 10));
             let feedback = TargetFeedback::from_dynamic(&target, &d, 20);
-            assert_eq!(feedback.function_hit, Some(false));
+            // Driver 20 has no observation; driver 10's evidence cannot prove a miss.
+            assert_eq!(feedback.inputs_measured, 0);
+            assert_eq!(feedback.function_hit, None);
             assert_eq!(feedback.direction_hit, None);
             let item = BottleneckAndDriver {
                 bottleneck_function: target,
@@ -4200,6 +4343,7 @@ mod tests {
                     }]]),
                 )]),
             )]),
+            ..Default::default()
         }
     }
 

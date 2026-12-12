@@ -136,6 +136,84 @@ pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
     ]
 });
 
+/// CUSTOM instrumentation is selected independently of the LLM provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentationMode {
+    LtoPlugin,
+    LegacyBuiltin,
+    ExplicitOpt,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstrumentationConfig {
+    pub mode: InstrumentationMode,
+    pub plugin_path: Option<PathBuf>,
+}
+
+impl InstrumentationConfig {
+    pub fn from_env() -> eyre::Result<Self> {
+        let configured = std::env::var_os("AGENTGEN_LLVM_PLUGIN_PATH")
+            .or_else(|| std::env::var_os("AGENTGEN_PASS_PLUGIN"));
+        let plugin = configured.map(PathBuf::from).or_else(|| {
+            [
+                "llvm-plugin/build/libAgentGenInstrumentation.so",
+                "build/llvm-plugin/libAgentGenInstrumentation.so",
+            ]
+            .into_iter()
+            .map(|p| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(p))
+            .find(|p| p.is_file())
+        });
+        let mode = match std::env::var("AGENTGEN_INSTRUMENTATION_MODE").as_deref() {
+            Ok("lto_plugin") => InstrumentationMode::LtoPlugin,
+            Ok("legacy_builtin") => InstrumentationMode::LegacyBuiltin,
+            Ok("explicit_opt") => InstrumentationMode::ExplicitOpt,
+            Err(std::env::VarError::NotPresent) => {
+                if plugin.is_some() {
+                    InstrumentationMode::LtoPlugin
+                } else {
+                    InstrumentationMode::LegacyBuiltin
+                }
+            }
+            _ => eyre::bail!(
+                "AGENTGEN_INSTRUMENTATION_MODE must be lto_plugin, legacy_builtin or explicit_opt"
+            ),
+        };
+        let plugin_path = if mode != InstrumentationMode::LegacyBuiltin {
+            let path = plugin.ok_or_else(|| {
+                eyre::eyre!("set AGENTGEN_LLVM_PLUGIN_PATH to libAgentGenInstrumentation.so")
+            })?;
+            eyre::ensure!(
+                path.is_file(),
+                "instrumentation plugin is not a file: {}",
+                path.display()
+            );
+            Some(std::fs::canonicalize(&path).map_err(|err| {
+                eyre::eyre!(
+                    "cannot load instrumentation plugin {}: {err}",
+                    path.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Self { mode, plugin_path })
+    }
+}
+
+/// Both global collection and isolated target checks use the binary as the
+/// metadata prefix. Executor also supplies this default for other CUSTOM users.
+pub fn instrumentation_envs(binary: &std::path::Path) -> std::collections::HashMap<String, String> {
+    [
+        ("ENABLE_MY_INSTRUMENTATION".into(), "true".into()),
+        ("ENABLE_DEBUG_INFO".into(), "true".into()),
+        (
+            "MY_OUTPUT_FILE_NAME".into(),
+            binary.to_string_lossy().into_owned(),
+        ),
+    ]
+    .into()
+}
+
 /// Compatibility with installed passes that only instrument CallInst. Be
 /// conservative about unreadable sources and explicit exception syntax; headers
 /// needing exceptions are handled by the compiler diagnostic fallback.
@@ -238,10 +316,11 @@ pub fn get_opencode_bin() -> String {
 }
 
 pub fn get_opencode_model() -> Option<String> {
-    OPENCODE_MODEL
-        .get()
-        .cloned()
-        .unwrap_or_else(|| std::env::var("OPENCODE_MODEL").ok().filter(|s| !s.trim().is_empty()))
+    OPENCODE_MODEL.get().cloned().unwrap_or_else(|| {
+        std::env::var("OPENCODE_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    })
 }
 
 pub fn get_opencode_timeout_secs() -> u64 {

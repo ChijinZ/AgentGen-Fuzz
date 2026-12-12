@@ -37,12 +37,14 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .iter()
         .map(|b| {
             format!(
-                "- jump_id={} file={} line={} ({}): {}\nSource context (±10 lines):\n```cpp\n{}\n```",
+                "- jump_id={} file={} line={} ({}): {}\nLLVM IR condition: {}\nSource context (±10 lines):\n```cpp\n{}\n```",
                 b.jump_id,
                 b.file_path,
                 b.line,
                 if let Some(source) = b.source_direction {
                     format!("calibrated source condition: {}; LLVM IR direction {}", source, b.raw_direction)
+                } else if b.observed_directions.contains(&b.raw_direction) {
+                    format!("required LLVM IR branch direction {} ({}) is already observed; observed LLVM IR directions {:?}; source predicate polarity uncalibrated", b.raw_direction, b.required_direction, b.observed_directions)
                 } else {
                     format!("unobserved LLVM IR branch direction {} ({}); observed LLVM IR directions {:?}; source predicate polarity uncalibrated: do not equate IR true/false with the C source expression", b.raw_direction, b.required_direction, b.observed_directions)
                 },
@@ -51,6 +53,7 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
                 } else {
                     b.source_line.as_str()
                 },
+                if b.ir_condition.is_empty() { "<unavailable in legacy metadata>" } else { b.ir_condition.as_str() },
                 b.source_context,
             )
         })
@@ -58,12 +61,15 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .join("\n")
 }
 
-fn bundled_branch_context(ctx: &super::analysis::NearestPathContext) -> String {
+pub(crate) fn bundled_branch_context(ctx: &super::analysis::NearestPathContext) -> String {
     format!(
-        "{}\n\nTarget kind: {}\nTarget function (first ~35 lines):\n```cpp\n{}\n```",
+        "{}\n\nTarget kind: {}\nTarget function (first ~35 lines):\n```cpp\n{}\n```\nObservation scope: {}; target status: {:?}; snapshot: {}.\nMeasurement quality: {}",
         format_branch_conditions(ctx),
         ctx.target_kind,
-        ctx.target_function_preview
+        ctx.target_function_preview,
+        ctx.observation_scope, ctx.target_status,
+        if ctx.snapshot_id.is_empty() { "unavailable" } else { &ctx.snapshot_id },
+        serde_json::to_string(&ctx.measurement_quality).unwrap(),
     )
 }
 
@@ -773,6 +779,7 @@ echo '{{"type":"text","sessionID":"new_session","part":{{"text":"{{\"driver\":\"
         s.funcs[1].file_path = path.to_string_lossy().into_owned();
         s.funcs[1].end_line = 80;
         s.jumps[1].line = 35;
+        s.refresh_observed_directions(&d);
         let mut heap = find_intraprocedural_branch_bottlenecks(&s, &d);
         let target = loop {
             let b = heap.pop_min().unwrap();

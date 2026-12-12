@@ -38,6 +38,8 @@ use sysinfo::System;
 
 use std::fmt::Write;
 
+mod instrumentation;
+
 #[derive(Debug, Clone, clap::ValueEnum)]
 pub enum Compile {
     SANITIZE,
@@ -103,6 +105,7 @@ impl Executor {
     pub fn compile(&self, programs: Vec<&Path>, out: &Path, kind: Compile) -> Result<()> {
         let disable_exceptions =
             matches!(kind, Compile::CUSTOM) && config::custom_can_disable_exceptions(&programs);
+        let is_custom = matches!(kind, Compile::CUSTOM);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut use_cpp = false;
@@ -138,6 +141,11 @@ impl Executor {
             .arg(out)
             .arg(lib);
         self.deopt.add_extra_c_flags(cmd)?;
+        let custom = if is_custom {
+            Some(instrumentation::CustomBuild::prepare(cmd, out)?)
+        } else {
+            None
+        };
 
         let output = compiler_output(cmd, disable_exceptions)
             .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
@@ -148,6 +156,9 @@ impl Executor {
                 String::from_utf8_lossy(&output.stderr),
                 pretty_command(&cmd)
             );
+        }
+        if let Some(custom) = custom {
+            custom.finish(self, None)?;
         }
         Ok(())
     }
@@ -184,6 +195,7 @@ impl Executor {
     ) -> Result<()> {
         let disable_exceptions =
             matches!(kind, Compile::CUSTOM) && config::custom_can_disable_exceptions(&programs);
+        let is_custom = matches!(kind, Compile::CUSTOM);
         let (cflags, lib) = self.get_compile_flags(kind);
 
         let mut cmd = Command::new("clang++");
@@ -205,6 +217,12 @@ impl Executor {
             .arg(lib)
             .envs(env_vars);
         self.deopt.add_extra_c_flags(cmd)?;
+        let custom = if is_custom {
+            Some(instrumentation::CustomBuild::prepare(cmd, out)?)
+        } else {
+            None
+        };
+        let started = std::time::Instant::now();
 
         let output = match timeout {
             Some(timeout) => compiler_output_timeout(cmd, disable_exceptions, timeout),
@@ -217,6 +235,10 @@ impl Executor {
                 "fail to compile {programs:?}\n, {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+        if let Some(custom) = custom {
+            let remaining = timeout.map(|t| t.saturating_sub(started.elapsed()));
+            custom.finish(self, remaining)?;
         }
         Ok(())
     }

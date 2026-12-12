@@ -6,7 +6,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use eyre::Result;
 use prompt_fuzz::agentgen::{
-    analysis::LoadedTargetState,
+    analysis::{CoverageEvidenceQuery, LoadedTargetState},
     mcp::{serve_stdio_loop, TargetMcpBackend},
     verify::{verify_driver_source_with_mode, VerificationMode},
 };
@@ -38,6 +38,9 @@ enum Commands {
     },
     /// Paper Action: IdentifyBottleneckBranches — list ranked bottleneck candidates.
     IdentifyBottlenecks {
+        /// Include historical covered and unknown targets.
+        #[arg(long, default_value_t = false)]
+        include_covered: bool,
         #[arg(long)]
         target: String,
         #[arg(long)]
@@ -84,6 +87,30 @@ enum Commands {
         #[arg(long)]
         target: String,
     },
+    /// Read static and dynamic evidence at a function, jump or source location.
+    GetCoverageEvidence {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        func_index: Option<usize>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        jump_id: Option<usize>,
+        #[arg(long)]
+        file_path: Option<String>,
+        #[arg(long)]
+        line: Option<u64>,
+        #[arg(long)]
+        col: Option<u64>,
+        #[arg(long, allow_hyphen_values = true)]
+        direction: Option<i64>,
+    },
+    /// Report protocol versions, capabilities and snapshot diagnostics.
+    GetInstrumentationStatus {
+        #[arg(long)]
+        target: String,
+    },
     /// Paper Action: VerifyDriverUsability — run staged compile/execute/fuzz/coverage verification on a driver file.
     VerifyDriver {
         #[arg(long)]
@@ -116,12 +143,17 @@ fn main() -> Result<()> {
             serve_stdio_loop(BufReader::new(stdin.lock()), stdout.lock(), &backend)?;
         }
         Commands::IdentifyBottlenecks {
+            include_covered,
             target,
             max_remaining_jumps,
             limit,
         } => {
             let state = LoadedTargetState::load(&target)?;
-            let items = state.identify_bottlenecks(max_remaining_jumps, limit)?;
+            let items = state.identify_bottlenecks_with_options(
+                max_remaining_jumps,
+                limit,
+                include_covered,
+            )?;
             println!("{}", serde_json::to_string_pretty(&items)?);
         }
         Commands::FindNearestPath {
@@ -158,6 +190,35 @@ fn main() -> Result<()> {
             let state = LoadedTargetState::load(&target)?;
             let summary = state.coverage_summary();
             println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::GetCoverageEvidence {
+            target,
+            func_index,
+            query,
+            jump_id,
+            file_path,
+            line,
+            col,
+            direction,
+        } => {
+            let state = LoadedTargetState::load(&target)?;
+            let evidence = state.get_coverage_evidence(&CoverageEvidenceQuery {
+                func_index,
+                query,
+                jump_id,
+                file_path,
+                line,
+                col,
+                direction,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&evidence)?);
+        }
+        Commands::GetInstrumentationStatus { target } => {
+            let state = LoadedTargetState::load(&target)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&state.get_instrumentation_status())?
+            );
         }
         Commands::VerifyDriver {
             target,

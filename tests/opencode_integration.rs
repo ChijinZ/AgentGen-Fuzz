@@ -415,7 +415,11 @@ fn test_mcp_stdio_protocol_roundtrip() {
 
     assert_eq!(lines[1]["id"], 2);
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().any(|t| t["name"] == "get_coverage_evidence"));
+    assert!(tools
+        .iter()
+        .any(|t| t["name"] == "get_instrumentation_status"));
     assert!(tools.iter().any(|t| t["name"] == "verify_driver_usability"));
 
     assert_eq!(lines[2]["id"], 3);
@@ -729,4 +733,168 @@ fn legacy_branch_views_recover_raw_boolean_and_switch_directions() {
         assert_eq!(view.direction_confidence, "ir_raw");
         assert!(view.observed_directions.is_empty());
     }
+}
+
+#[test]
+fn persisted_candidates_are_rechecked_and_evidence_uses_the_same_snapshot() {
+    use prompt_fuzz::agentgen::analysis::{CoverageEvidenceQuery, LoadedTargetState, TargetStatus};
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, DynamicJumpInfo, MyInstrumentationMonitor,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name": "fixture", "misc_dir": root.path(), "shm_tmp_dir": root.path(),
+        "static_info": fixture["static_info"], "dynamic_info": fixture["dynamic_info"]
+    }))
+    .unwrap();
+    let mut targets = find_intraprocedural_branch_bottlenecks(
+        &monitor.static_info.lock().unwrap(),
+        &monitor.dynamic_info.lock().unwrap(),
+    );
+    let mut bottlenecks = vec![];
+    while let Some(b) = targets.pop_min() {
+        bottlenecks.push(b);
+    }
+    let target = bottlenecks[0].clone();
+    let required = &target.most_relevant_path[0];
+    let mut function_target = target.clone();
+    function_target.function = monitor.static_info.lock().unwrap().funcs[3].clone();
+    bottlenecks.push(function_target.clone());
+    let state = LoadedTargetState {
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks,
+        observer: None,
+    };
+    let original = state.identify_bottlenecks(None, 50).unwrap();
+    assert_eq!(original.len(), 4);
+    assert!(original
+        .iter()
+        .all(|v| v.target_status == TargetStatus::CurrentlyUncovered));
+    let original_snapshot = original[0].snapshot_id.clone();
+    {
+        let mut dynamic = state.monitor.as_ref().unwrap().dynamic_info.lock().unwrap();
+        dynamic
+            .traces_for_function
+            .entry(target.function.func_index)
+            .or_default()
+            .insert(
+                &vec![DynamicJumpInfo {
+                    jump_id: required.jump_id,
+                    jump_true_count: u64::from(required.jump_direction == 1),
+                    jump_false_count: u64::from(required.jump_direction == 0),
+                    ..Default::default()
+                }],
+                999,
+                target.most_relevant_api_id,
+            );
+        dynamic
+            .traces_for_function
+            .entry(3)
+            .or_default()
+            .insert(&vec![], 999, 1);
+    }
+    let current = state.identify_bottlenecks(None, 50).unwrap();
+    assert_eq!(current.len(), 2);
+    let historical = state
+        .identify_bottlenecks_with_options(None, 50, true)
+        .unwrap();
+    assert_eq!(
+        historical
+            .iter()
+            .filter(|v| v.target_status == TargetStatus::Covered)
+            .count(),
+        2
+    );
+    let context = state
+        .find_nearest_path_for_jump(
+            Some(target.function.func_index),
+            None,
+            Some(required.jump_id),
+        )
+        .unwrap();
+    assert_eq!(context.target_status, TargetStatus::Covered);
+    assert_ne!(context.snapshot_id, original_snapshot);
+    assert_eq!(context.snapshot_id, current[0].snapshot_id);
+    assert!(context.uncovered_branch_conditions[0]
+        .observed_directions
+        .contains(&required.jump_direction));
+    assert_eq!(context.measurement_quality.measurement_complete, None);
+    let evidence = state
+        .get_coverage_evidence(&CoverageEvidenceQuery {
+            jump_id: Some(required.jump_id),
+            direction: Some(required.jump_direction),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(evidence["snapshot_id"], context.snapshot_id);
+    assert_eq!(
+        evidence["matches"][0]["jumps"][0]["target_status"],
+        "covered"
+    );
+    let status = state.get_instrumentation_status();
+    assert_eq!(status["snapshot_id"], context.snapshot_id);
+    assert_eq!(status["protocol_status"], "legacy_unversioned");
+    assert!(!status["missing_data_diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Empty dynamic observations are unknown, and never actionable misses.
+    *state.monitor.as_ref().unwrap().dynamic_info.lock().unwrap() =
+        DynamicInfoForAnalysis::default();
+    assert!(state.identify_bottlenecks(None, 50).unwrap().is_empty());
+    assert!(state
+        .identify_bottlenecks_with_options(None, 50, true)
+        .unwrap()
+        .iter()
+        .all(|v| v.target_status == TargetStatus::Unknown));
+    let evidence = state
+        .get_coverage_evidence(&CoverageEvidenceQuery {
+            func_index: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(evidence["matches"][0]["function_hit"], Value::Null);
+    assert_eq!(evidence["matches"][0]["target_status"], "unknown");
+    assert_eq!(
+        state.get_instrumentation_status()["snapshot_status"],
+        "no_dynamic_observations"
+    );
+}
+
+#[test]
+fn snapshot_identity_survives_legacy_reload_and_owner_set_order() {
+    use prompt_fuzz::agentgen::analysis::evidence_snapshot_id;
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    let mut dynamic: DynamicInfoForAnalysis =
+        serde_json::from_value(fixture["dynamic_info"].clone()).unwrap();
+    dynamic
+        .traces_for_function
+        .entry(3)
+        .or_default()
+        .insert(&vec![], 500, 1);
+    dynamic
+        .traces_for_function
+        .entry(3)
+        .or_default()
+        .insert(&vec![], 200, 1);
+    let reloaded: DynamicInfoForAnalysis =
+        serde_json::from_slice(&serde_json::to_vec(&dynamic).unwrap()).unwrap();
+    assert_eq!(
+        evidence_snapshot_id(&dynamic),
+        evidence_snapshot_id(&reloaded)
+    );
+    dynamic
+        .traces_for_function
+        .entry(3)
+        .or_default()
+        .insert(&vec![], 201, 1);
+    assert_ne!(
+        evidence_snapshot_id(&dynamic),
+        evidence_snapshot_id(&reloaded)
+    );
 }

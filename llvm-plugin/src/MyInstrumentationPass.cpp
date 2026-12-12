@@ -13,6 +13,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MD5.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
@@ -503,6 +504,26 @@ public:
 
   void dumpResult() {
     json::Object Res;
+    Res["schema_version"] = 1;
+    Res["runtime_abi_version"] = 1;
+    Res["pass_version"] = "1.0.0";
+    Res["llvm_version"] = LLVM_VERSION_STRING;
+    const char *BuildID = getenv("AGENTGEN_INSTRUMENTATION_BUILD_ID");
+    // Standalone opt users get a content identity; Executor supplies a unique
+    // link identity to detect stale files even when the module is unchanged.
+    SmallVector<char, 0> Bytes;
+    raw_svector_ostream Bitcode(Bytes);
+    WriteBitcodeToFile(*M, Bitcode);
+    MD5 Hash;
+    Hash.update(StringRef(Bytes.data(), Bytes.size()));
+    MD5::MD5Result Digest;
+    Hash.final(Digest);
+    SmallString<32> Hex;
+    MD5::stringifyResult(Digest, Hex);
+    Res["build_id"] = BuildID && *BuildID ? std::string(BuildID) : Hex.str().str();
+    Res["capabilities"] = json::Array{
+        "function_hits", "branch_directions", "api_slots", "invoke_apis",
+        "ir_condition", "call_graph", "switch_static"};
     json::Array APIArray;
 
     std::string Path = ClangOutputFileName + ".staticinfo.json";
@@ -1043,9 +1064,11 @@ private:
 };
 
 void setGlobalSettingsFromEnv() {
-  EnableMyInstrumentationFlag =
-      getenv("ENABLE_MY_INSTRUMENTATION") != NULL &&
-      strcmp(getenv("ENABLE_MY_INSTRUMENTATION"), "true") == 0;
+  const char *PluginEnable = getenv("AGENTGEN_PLUGIN_ENABLE");
+  EnableMyInstrumentationFlag = PluginEnable
+      ? (strcmp(PluginEnable, "1") == 0 || strcmp(PluginEnable, "true") == 0)
+      : (getenv("ENABLE_MY_INSTRUMENTATION") != nullptr &&
+         strcmp(getenv("ENABLE_MY_INSTRUMENTATION"), "true") == 0);
   EnableDebugInfoFlag = getenv("ENABLE_DEBUG_INFO") != NULL &&
                         strcmp(getenv("ENABLE_DEBUG_INFO"), "true") == 0;
 
@@ -1065,6 +1088,29 @@ PreservedAnalyses AgentGenInstrumentation::run(Module &M, ModuleAnalysisManager 
   auto ReturnedPA = PreservedAnalyses::all();
 
   if (EnableMyInstrumentationFlag) {
+    // A second pipeline invocation (or bitcode built with the legacy pass)
+    // must never acquire a second set of IDs/callbacks. Ignore declarations and
+    // user markers in the middle of functions, which are used by ABI fixtures.
+    bool AlreadyInstrumented = M.getNamedMetadata("agentgen.instrumented") != nullptr;
+    for (const Function &F : M) {
+      if (F.empty()) continue;
+      for (const Instruction &I : F.getEntryBlock()) {
+        if (isa<AllocaInst>(I) || isa<DbgInfoIntrinsic>(I)) continue;
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && Callee->getName() == "__my_instr_function_enter")
+            AlreadyInstrumented = true;
+        }
+        break;
+      }
+    }
+    if (AlreadyInstrumented) {
+      errs() << "[AgentGen] module already instrumented; skipping duplicate pass\n";
+      outs().resetColor();
+      return ReturnedPA;
+    }
+    M.getOrInsertNamedMetadata("agentgen.instrumented")->addOperand(
+        MDNode::get(M.getContext(), MDString::get(M.getContext(), "1")));
     Instrumentor FullI(M, MA);
 
     FullI.dumpIR("before_instr");

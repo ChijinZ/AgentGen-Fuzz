@@ -23,6 +23,97 @@ class InstrumentationProtocol(unittest.TestCase):
                                  before, "-o", after], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_lto_plugin_versioned_protocol_and_zero_duplicates_on_llvm17(self):
+        version = subprocess.run([args.llvm_bin / "clang", "--version"],
+                                 check=True, capture_output=True, text=True).stdout
+        self.assertIn("version 17.", version)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, binary = root / "fixture.c", root / "fixture"
+            source.write_text(r"""
+#include <stddef.h>
+__attribute__((noinline)) int leaf(void) { return 1; }
+__attribute__((noinline)) int api(unsigned char x) {
+    if (x == 7) return leaf();
+    return 0;
+}
+int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    return size ? api(data[0]) : 0;
+}
+int main(void) {
+    unsigned char input = 7;
+    LLVMFuzzerTestOneInput(&input, 1);
+    return 0;
+}
+""")
+            # Poison the inherited legacy setting. The production wrapper must
+            # override it while loading the standalone Full LTO plugin.
+            env = dict(os.environ, ENABLE_MY_INSTRUMENTATION="true",
+                       AGENTGEN_REAL_CLANG=str(args.llvm_bin / "clang"),
+                       AGENTGEN_LLVM_PLUGIN_PATH=str(args.plugin.resolve()),
+                       INSTRUMENTATION_RUNTIME_LIB_PATH=str(args.runtime.resolve()),
+                       AGENTGEN_INSTRUMENTATION_BUILD_ID="protocol-lto-test")
+            wrapper = Path(__file__).resolve().parents[2] / "tools" / "agentgen-clang"
+            result = subprocess.run([wrapper, "-O0", "-g", source, "-o", binary],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
+            self.assertEqual(static["schema_version"], 1)
+            self.assertEqual(static["runtime_abi_version"], 1)
+            self.assertEqual(static["pass_version"], "1.0.0")
+            self.assertTrue(static["llvm_version"].startswith("17."))
+            self.assertEqual(static["build_id"], "protocol-lto-test")
+            self.assertTrue({"invoke_apis", "ir_condition", "branch_directions"}
+                            .issubset(static["capabilities"]))
+            after = Path(str(binary) + ".after_instr.bc")
+            ir = subprocess.run([args.llvm_bin / "llvm-dis", after, "-o", "-"],
+                                check=True, capture_output=True, text=True).stdout
+            functions = {f["name"]: f["func_index"] for f in static["Funcs"] if f}
+            # The legacy pass omits this entry from metadata. Together with the
+            # unique IDs and counters this proves which pass actually ran.
+            self.assertIn("LLVMFuzzerTestOneInput", functions)
+            for name in ("api", "leaf"):
+                body = ir.split(f"@{name}(", 1)[1].split("\n}", 1)[0]
+                entries = re.findall(r"call void @__my_instr_function_enter\(i64 (\d+)\)", body)
+                self.assertEqual(entries, [str(functions[name])])
+            shm = root / "bitmap"
+            subprocess.run([binary], env=dict(env, MY_DYNAMIC_INFO_FILE=str(shm)),
+                           check=True, capture_output=True)
+            with shm.open("rb") as counters:
+                for name in ("api", "leaf"):
+                    counters.seek(128 * (1 << 19) * 2 + (1 << 20) + functions[name])
+                    self.assertEqual(counters.read(1), b"\x01", name)
+            # Loading the pass twice must not insert callbacks or overwrite the
+            # existing metadata, even with the dedicated switch enabled.
+            repeat = root / "repeat.bc"
+            metadata = Path(str(binary) + ".staticinfo.json")
+            original_metadata = metadata.read_bytes()
+            self.instrument(after, repeat, dict(env, ENABLE_MY_INSTRUMENTATION="false",
+                                               AGENTGEN_PLUGIN_ENABLE="1",
+                                               MY_OUTPUT_FILE_NAME=str(binary)))
+            repeated_ir = subprocess.run([args.llvm_bin / "llvm-dis", repeat, "-o", "-"],
+                                         check=True, capture_output=True, text=True).stdout
+            self.assertEqual(repeated_ir.count("call void @__my_instr_"),
+                             ir.count("call void @__my_instr_"))
+            self.assertEqual(metadata.read_bytes(), original_metadata)
+            # Old builtin-instrumented bitcode has no module marker: the entry
+            # callback guard must still prevent a second pass.
+            legacy = root / "legacy"
+            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-flto", "-fuse-ld=lld",
+                            source, args.runtime, "-o", legacy],
+                           env=dict(env, ENABLE_MY_INSTRUMENTATION="true", AGENTGEN_PLUGIN_ENABLE="0",
+                                    MY_OUTPUT_FILE_NAME=str(legacy)), check=True, capture_output=True)
+            old_bc = Path(str(legacy) + ".after_instr.bc")
+            old_ir = subprocess.run([args.llvm_bin / "llvm-dis", old_bc, "-o", "-"],
+                                    check=True, capture_output=True, text=True).stdout
+            guarded = root / "legacy-guarded.bc"
+            self.instrument(old_bc, guarded, dict(env, ENABLE_MY_INSTRUMENTATION="false",
+                                                  AGENTGEN_PLUGIN_ENABLE="1"))
+            guarded_ir = subprocess.run([args.llvm_bin / "llvm-dis", guarded, "-o", "-"],
+                                       check=True, capture_output=True, text=True).stdout
+            self.assertEqual(guarded_ir.count("call void @__my_instr_"),
+                             old_ir.count("call void @__my_instr_"))
+
     def test_invoke_windows_funclet_ir(self):
         # No Windows SDK or runtime is needed to verify EH IR and funclet bundles.
         with tempfile.TemporaryDirectory() as directory:

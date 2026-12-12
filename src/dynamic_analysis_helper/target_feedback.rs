@@ -3,6 +3,11 @@ use super::*;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TargetFeedback {
+    pub inputs_attempted: usize,
+    pub inputs_measured: usize,
+    pub measurement_complete: bool,
+    pub unsupported_observations: Vec<String>,
+    pub snapshot_id: String,
     pub function_hit: Option<bool>,
     pub direction_hit: Option<bool>,
     pub matched_prefix: Option<usize>,
@@ -25,6 +30,30 @@ impl TargetFeedback {
     }
 
     pub fn from_dynamic(
+        target: &BottleneckFunction,
+        dynamic: &DynamicInfoForAnalysis,
+        driver: usize,
+    ) -> Self {
+        // This convenience API infers one observation only when the driver
+        // owns evidence. An empty dynamic map cannot prove a measured miss.
+        if !dynamic.traces_for_function.values().any(|traces| {
+            traces
+                .inner_map
+                .values()
+                .flatten()
+                .any(|(id, _)| *id == driver)
+        }) {
+            return Self::default();
+        }
+        let mut feedback = Self::from_measured_dynamic(target, dynamic, driver);
+        feedback.inputs_attempted = 1;
+        feedback.inputs_measured = 1;
+        feedback.measurement_complete = feedback.unsupported_observations.is_empty();
+        feedback.snapshot_id = crate::agentgen::analysis::evidence_snapshot_id(dynamic);
+        feedback
+    }
+
+    fn from_measured_dynamic(
         target: &BottleneckFunction,
         dynamic: &DynamicInfoForAnalysis,
         driver: usize,
@@ -71,7 +100,14 @@ impl TargetFeedback {
             function_hit: Some(
                 dynamic.is_function_covered_by_driver(target.function.func_index, driver),
             ),
-            direction_hit: if target.is_intraprocedural() {
+            unsupported_observations: if path.iter().any(|j| j.jump_type == "switch") {
+                vec!["switch directions are unsupported by runtime ABI 1".into()]
+            } else {
+                vec![]
+            },
+            direction_hit: if path.iter().any(|j| j.jump_type == "switch") {
+                None
+            } else if target.is_intraprocedural() {
                 Some(target.is_covered_by_driver(dynamic, driver))
             } else if !path.is_empty() && path.iter().all(|j| j.jump_type != "switch") {
                 Some(matched_prefix == path.len())
@@ -94,7 +130,12 @@ pub fn measure_target(
     executor: &Executor,
     deopt: &Deopt,
 ) -> TargetFeedback {
-    let result = (|| -> eyre::Result<TargetFeedback> {
+    let mut feedback = TargetFeedback {
+        snapshot_id: crate::refiner::state::new_run_id(),
+        ..Default::default()
+    };
+    let mut dynamic = DynamicInfoForAnalysis::default();
+    let result = (|| -> eyre::Result<()> {
         eyre::ensure!(
             std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH").is_some(),
             "target measurement: INSTRUMENTATION_RUNTIME_LIB_PATH is missing"
@@ -132,14 +173,7 @@ pub fn measure_target(
             vec![&source],
             &binary,
             crate::execution::Compile::CUSTOM,
-            [
-                ("ENABLE_MY_INSTRUMENTATION".into(), "true".into()),
-                (
-                    "MY_OUTPUT_FILE_NAME".into(),
-                    binary.to_string_lossy().into_owned(),
-                ),
-            ]
-            .into(),
+            config::instrumentation_envs(&binary),
             remaining()?,
         )?;
         let local: StaticInfoFromInstrumentation = serde_json::from_slice(&std::fs::read(
@@ -173,50 +207,78 @@ pub fn measure_target(
             inputs.push(input);
         }
         deopt.copy_library_init_file(scratch.path())?;
-        let mut dynamic = DynamicInfoForAnalysis::default();
         for (i, input) in inputs.iter().enumerate() {
             let bitmap = scratch.path().join(format!("bitmap_{i}"));
-            let child = executor.try_spawn(
-                &binary,
-                vec![
-                    "-runs=1",
-                    input
-                        .to_str()
-                        .ok_or_else(|| eyre::eyre!("invalid input path"))?,
-                ],
-                vec![("MY_DYNAMIC_INFO_FILE", bitmap.to_str().unwrap())],
-                Some(scratch.path().to_path_buf()),
-                None,
-                false,
-            )?;
-            let output = crate::execution::process::wait_with_output_timeout(
-                child,
-                remaining()?.min(Duration::from_secs(3)),
-            )?;
-            eyre::ensure!(
-                !output.timed_out && output.output.status.success(),
-                "target measurement execution failed (timeout={}): {}",
-                output.timed_out,
-                String::from_utf8_lossy(&output.output.stderr)
-            );
-            if bitmap.exists() {
+            feedback.inputs_attempted += 1;
+            let measured = (|| -> eyre::Result<()> {
+                let child = executor.try_spawn(
+                    &binary,
+                    vec![
+                        "-runs=1",
+                        input
+                            .to_str()
+                            .ok_or_else(|| eyre::eyre!("invalid input path"))?,
+                    ],
+                    vec![("MY_DYNAMIC_INFO_FILE", bitmap.to_str().unwrap())],
+                    Some(scratch.path().to_path_buf()),
+                    None,
+                    false,
+                )?;
+                let output = crate::execution::process::wait_with_output_timeout(
+                    child,
+                    remaining()?.min(Duration::from_secs(3)),
+                )?;
                 eyre::ensure!(
-                    std::fs::metadata(&bitmap)?.len() == SHM_SIZE as u64,
-                    "incomplete target bitmap"
+                    !output.timed_out && output.output.status.success(),
+                    "target measurement execution failed (timeout={}): {}",
+                    output.timed_out,
+                    String::from_utf8_lossy(&output.output.stderr)
                 );
-                let info = MyInstrumentationMonitor::try_read_dynamic_info_from_file(&bitmap)?
-                    .resolve_api_slots(&local.apis)?;
-                dynamic.update_from_dynamic_info(info, &global, &func_map, &jump_map, program.id);
-                std::fs::remove_file(bitmap)?;
+                if bitmap.exists() {
+                    eyre::ensure!(
+                        std::fs::metadata(&bitmap)?.len() == SHM_SIZE as u64,
+                        "incomplete target bitmap"
+                    );
+                    let info = MyInstrumentationMonitor::try_read_dynamic_info_from_file(&bitmap)?
+                        .resolve_api_slots(&local.apis)?;
+                    dynamic
+                        .update_from_dynamic_info(info, &global, &func_map, &jump_map, program.id);
+                    feedback.inputs_measured += 1;
+                    std::fs::remove_file(bitmap)?;
+                } else {
+                    feedback
+                        .unsupported_observations
+                        .push(format!("input {i}: no dynamic bitmap emitted"));
+                }
+                Ok(())
+            })();
+            if let Err(error) = measured {
+                feedback.measurement_error = Some(format!("{error:#}"));
             }
         }
         remaining()?;
-        Ok(TargetFeedback::from_dynamic(target, &dynamic, program.id))
+        feedback.measurement_complete = feedback.inputs_attempted == inputs.len()
+            && feedback.inputs_measured == feedback.inputs_attempted
+            && feedback.measurement_error.is_none()
+            && feedback.unsupported_observations.is_empty();
+        Ok(())
     })();
-    result.unwrap_or_else(|error| TargetFeedback {
-        measurement_error: Some(format!("{error:#}")),
-        ..Default::default()
-    })
+    if let Err(error) = result {
+        feedback.measurement_error = Some(format!("{error:#}"));
+        feedback.measurement_complete = false;
+    }
+    if feedback.inputs_measured > 0 {
+        let evidence = TargetFeedback::from_measured_dynamic(target, &dynamic, program.id);
+        feedback.function_hit = evidence.function_hit;
+        feedback.direction_hit = evidence.direction_hit;
+        feedback.matched_prefix = evidence.matched_prefix;
+        feedback.observed_directions = evidence.observed_directions;
+        feedback
+            .unsupported_observations
+            .extend(evidence.unsupported_observations);
+    }
+    feedback.measurement_complete &= feedback.unsupported_observations.is_empty();
+    feedback
 }
 
 #[cfg(test)]
