@@ -603,6 +603,11 @@ impl<'a> Run<'a> {
     fn bottlenecks(&mut self) -> Result<MinBinaryHeap<BottleneckFunction>> {
         let path = self.storage.bottleneck_path();
         let start = stage_begin("bottleneck_discovery");
+        self.monitor
+            .static_info
+            .lock()
+            .unwrap()
+            .refresh_arm_gains(Some(&self.observer.source_coverage));
         let queue = find_bottleneck_functions_excluding_with_cap(
             &self.inspector,
             &self.monitor,

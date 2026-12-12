@@ -59,6 +59,9 @@ enum Commands {
         /// Select the exact branch within a function with multiple frontiers.
         #[arg(long)]
         jump_id: Option<usize>,
+        /// Select a typed switch arm (case/default) within the jump.
+        #[arg(long)]
+        arm_id: Option<u32>,
     },
     /// Inspect static callers, callees, dynamic coverage, and source snippet of an instrumented function.
     QueryCallContext {
@@ -97,6 +100,9 @@ enum Commands {
         query: Option<String>,
         #[arg(long)]
         jump_id: Option<usize>,
+        /// Select a typed switch arm (case/default) within the jump.
+        #[arg(long)]
+        arm_id: Option<u32>,
         #[arg(long)]
         file_path: Option<String>,
         #[arg(long)]
@@ -161,9 +167,11 @@ fn main() -> Result<()> {
             func_index,
             query,
             jump_id,
+            arm_id,
         } => {
             let state = LoadedTargetState::load(&target)?;
-            let ctx = state.find_nearest_path_for_jump(func_index, query.as_deref(), jump_id)?;
+            let ctx =
+                state.find_nearest_path_for_arm(func_index, query.as_deref(), jump_id, arm_id)?;
             println!("{}", serde_json::to_string_pretty(&ctx)?);
         }
         Commands::QueryCallContext {
@@ -196,6 +204,7 @@ fn main() -> Result<()> {
             func_index,
             query,
             jump_id,
+            arm_id,
             file_path,
             line,
             col,
@@ -206,6 +215,7 @@ fn main() -> Result<()> {
                 func_index,
                 query,
                 jump_id,
+                arm_id,
                 file_path,
                 line,
                 col,

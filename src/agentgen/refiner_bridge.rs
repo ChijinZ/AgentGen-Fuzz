@@ -37,7 +37,7 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
         .iter()
         .map(|b| {
             format!(
-                "- jump_id={} file={} line={} ({}): {}\nLLVM IR condition: {}\nSource context (±10 lines):\n```cpp\n{}\n```",
+                "- jump_id={} file={} line={} ({}): {}\nLLVM IR condition: {}\nStructured IR facts and successor arms: {}\nRequired arm: {}\nSource context (±10 lines):\n```cpp\n{}\n```",
                 b.jump_id,
                 b.file_path,
                 b.line,
@@ -54,6 +54,8 @@ fn format_branch_conditions(ctx: &super::analysis::NearestPathContext) -> String
                     b.source_line.as_str()
                 },
                 if b.ir_condition.is_empty() { "<unavailable in legacy metadata>" } else { b.ir_condition.as_str() },
+                serde_json::to_string(&b.branch_metadata).unwrap(),
+                serde_json::to_string(&b.required_arm).unwrap(),
                 b.source_context,
             )
         })

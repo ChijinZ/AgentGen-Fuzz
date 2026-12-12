@@ -70,22 +70,7 @@ impl TargetFeedback {
                     .filter(|(_, owners)| owners.iter().any(|(id, _)| *id == driver))
                     .map(|(trace, _)| {
                         path.iter()
-                            .take_while(|required| {
-                                trace.iter().any(|hit| {
-                                    hit.jump_id == required.jump_id
-                                        && if required.jump_type == "switch" {
-                                            hit.switch_jump_count
-                                                .get(&required.jump_direction)
-                                                .copied()
-                                                .unwrap_or(0)
-                                                > 0
-                                        } else if required.jump_direction == 1 {
-                                            hit.jump_true_count > 0
-                                        } else {
-                                            hit.jump_false_count > 0
-                                        }
-                                })
-                            })
+                            .take_while(|required| trace.iter().any(|hit| hit.hits(required)))
                             .count()
                     })
                     .max()
@@ -100,16 +85,27 @@ impl TargetFeedback {
             function_hit: Some(
                 dynamic.is_function_covered_by_driver(target.function.func_index, driver),
             ),
-            unsupported_observations: if path.iter().any(|j| j.jump_type == "switch") {
-                vec!["switch directions are unsupported by runtime ABI 1".into()]
+            unsupported_observations: if path.iter().any(|j| {
+                j.is_switch()
+                    && (j.arm_id.is_none() || dynamic.switch_measurement_complete != Some(true))
+            }) {
+                vec!["switch arm measurement is unavailable, incomplete, or legacy path is ambiguous".into()]
             } else {
                 vec![]
             },
-            direction_hit: if path.iter().any(|j| j.jump_type == "switch") {
+            direction_hit: if (target.is_intraprocedural()
+                && target.is_covered_by_driver(dynamic, driver))
+                || (!path.is_empty() && matched_prefix == path.len())
+            {
+                Some(true)
+            } else if path.iter().any(|j| {
+                j.is_switch()
+                    && (j.arm_id.is_none() || dynamic.switch_measurement_complete != Some(true))
+            }) {
                 None
             } else if target.is_intraprocedural() {
                 Some(target.is_covered_by_driver(dynamic, driver))
-            } else if !path.is_empty() && path.iter().all(|j| j.jump_type != "switch") {
+            } else if !path.is_empty() {
                 Some(matched_prefix == path.len())
             } else {
                 None
@@ -236,11 +232,13 @@ pub fn measure_target(
                 );
                 if bitmap.exists() {
                     eyre::ensure!(
-                        std::fs::metadata(&bitmap)?.len() == SHM_SIZE as u64,
+                        std::fs::metadata(&bitmap)?.len() >= SHM_SIZE as u64,
                         "incomplete target bitmap"
                     );
-                    let info = MyInstrumentationMonitor::try_read_dynamic_info_from_file(&bitmap)?
-                        .resolve_api_slots(&local.apis)?;
+                    let mut info =
+                        MyInstrumentationMonitor::try_read_dynamic_info_from_file(&bitmap)?
+                            .resolve_api_slots(&local.apis)?;
+                    local.normalize_switch_observations(&mut info);
                     dynamic
                         .update_from_dynamic_info(info, &global, &func_map, &jump_map, program.id);
                     feedback.inputs_measured += 1;
@@ -309,6 +307,7 @@ mod tests {
             function,
             most_relevant_driver_id: 1,
             most_relevant_path: vec![ConditionalJump {
+                arm_id: None,
                 jump_id: jump.jump_id,
                 jump_direction: 0,
                 jump_type: "br".into(),

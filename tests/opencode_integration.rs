@@ -137,11 +137,13 @@ fn make_sample_static_and_bottlenecks(
         most_relevant_caller_id: 1,
         most_relevant_path: vec![
             ConditionalJump {
+                arm_id: None,
                 jump_id: 0,
                 jump_direction: 1,
                 jump_type: "if".to_string(),
             },
             ConditionalJump {
+                arm_id: None,
                 jump_id: 1,
                 jump_direction: 0,
                 jump_type: "if".to_string(),
@@ -896,5 +898,145 @@ fn snapshot_identity_survives_legacy_reload_and_owner_set_order() {
     assert_ne!(
         evidence_snapshot_id(&dynamic),
         evidence_snapshot_id(&reloaded)
+    );
+}
+
+#[test]
+fn typed_switch_mcp_views_keep_negative_case_default_gain_and_confidence_separate() {
+    use prompt_fuzz::agentgen::analysis::{CoverageEvidenceQuery, LoadedTargetState, TargetStatus};
+    use prompt_fuzz::dynamic_analysis_helper::{
+        find_intraprocedural_branch_bottlenecks, MyInstrumentationMonitor,
+    };
+    use prompt_fuzz::feedback::clang_coverage::SourceCoverage;
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/cjson_intra_frontier.json")).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let monitor: MyInstrumentationMonitor = serde_json::from_value(json!({
+        "project_name":"fixture", "misc_dir":root.path(), "shm_tmp_dir":root.path(),
+        "static_info":fixture["static_info"], "dynamic_info":{"traces_for_function": {}}
+    }))
+    .unwrap();
+    let (func_id, jump_id, file) = {
+        let mut info = monitor.static_info.lock().unwrap();
+        let jump = &mut info.jumps[1];
+        jump.jump_type = "switch".into();
+        let func_id = jump.func_index;
+        let jump_id = jump.jump_id;
+        let file = info.funcs[func_id].file_path.clone();
+        info.jumps[1].branch_metadata = serde_json::from_value(json!({
+            "condition_kind":"switch", "condition_bitwidth":32, "ir_confidence":"ir_exact",
+            "source_mapping":"source_unknown", "arms":[
+                {"arm_id":0,"arm_kind":"default","raw_direction":0,"edge_dominated_blocks":1,
+                    "reachable_blocks":4,"exclusive_source_lines":[{"file":file,"line":3}]},
+                {"arm_id":1,"arm_kind":"case","raw_direction":1,"case_bitwidth":32,"case_value":"0xffffffff",
+                    "edge_dominated_blocks":3,"reachable_blocks":8,"exclusive_source_lines":[{"file":file,"line":4},{"file":file,"line":5}]},
+                {"arm_id":2,"arm_kind":"case","raw_direction":2,"case_bitwidth":32,"case_value":"0x00000007"}
+            ]
+        })).unwrap();
+        let measured = SourceCoverage {
+            measured_files: HashSet::from([file.clone()]),
+            ..Default::default()
+        };
+        info.refresh_arm_gains(Some(&measured));
+        (func_id, jump_id, file)
+    };
+    {
+        let mut dynamic = monitor.dynamic_info.lock().unwrap();
+        dynamic.switch_measurement_complete = Some(true);
+        let hit = prompt_fuzz::dynamic_analysis_helper::DynamicJumpInfo {
+            jump_id,
+            switch_arm_counts: HashMap::from([(2, 1)]),
+            ..Default::default()
+        };
+        dynamic
+            .traces_for_function
+            .entry(func_id)
+            .or_default()
+            .insert(&vec![hit], 8, func_id);
+    }
+    let mut heap = find_intraprocedural_branch_bottlenecks(
+        &monitor.static_info.lock().unwrap(),
+        &monitor.dynamic_info.lock().unwrap(),
+    );
+    let mut bottlenecks = vec![];
+    while let Some(target) = heap.pop_min() {
+        bottlenecks.push(target);
+    }
+    assert_eq!(bottlenecks.len(), 2);
+    let state = LoadedTargetState {
+        deopt: Default::default(),
+        misc_dir: root.path().into(),
+        monitor: Some(monitor),
+        bottlenecks,
+        observer: None,
+    };
+    let ranked = state.identify_bottlenecks(None, 10).unwrap();
+    assert_eq!(ranked[0].exclusive_uncovered_lines, Some(2));
+    assert_eq!(ranked[0].gain_basis, "exclusive_uncovered_source_lines");
+    assert_eq!(ranked[0].reachable_blocks, Some(8));
+    let context = state
+        .find_nearest_path_for_arm(Some(func_id), None, Some(jump_id), Some(1))
+        .unwrap();
+    let condition = &context.uncovered_branch_conditions[0];
+    assert_eq!(
+        condition
+            .required_arm
+            .as_ref()
+            .unwrap()
+            .case_value
+            .as_deref(),
+        Some("0xffffffff")
+    );
+    assert_eq!(condition.branch_metadata.ir_confidence, "ir_exact");
+    assert_eq!(condition.branch_metadata.source_mapping, "source_unknown");
+    assert_eq!(condition.source_direction, None);
+    assert_eq!(context.target_status, TargetStatus::CurrentlyUncovered);
+    let prompt = prompt_fuzz::agentgen::analysis::build_nearest_path_context(
+        &state.bottlenecks[0],
+        &state.monitor.as_ref().unwrap().static_info.lock().unwrap(),
+        None,
+        None,
+    );
+    let serialized = serde_json::to_value(&prompt).unwrap();
+    assert!(!serialized["uncovered_branch_conditions"][0]["arms"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    for arm in [0, 1, 2] {
+        let evidence = state
+            .get_coverage_evidence(&CoverageEvidenceQuery {
+                jump_id: Some(jump_id),
+                arm_id: Some(arm),
+                file_path: Some(file.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            evidence["matches"][0]["jumps"][0]["target_status"],
+            if arm == 2 {
+                "covered"
+            } else {
+                "currently_uncovered"
+            }
+        );
+    }
+    state
+        .monitor
+        .as_ref()
+        .unwrap()
+        .dynamic_info
+        .lock()
+        .unwrap()
+        .switch_measurement_complete = Some(false);
+    let evidence = state
+        .get_coverage_evidence(&CoverageEvidenceQuery {
+            jump_id: Some(jump_id),
+            arm_id: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        evidence["matches"][0]["jumps"][0]["target_status"],
+        "unknown"
     );
 }

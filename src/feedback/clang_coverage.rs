@@ -20,11 +20,35 @@ pub struct CodeCoverage {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct CovObject {
+    #[serde(default)]
+    files: Vec<CovFile>,
     #[serde(skip_deserializing)]
     pub fuzzer_lines: Vec<CovLine>,
     #[serde(default)]
     pub functions: Vec<CovFunction>,
     totals: CovSummary,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct CovFile {
+    filename: String,
+    #[serde(default)]
+    segments: Option<Vec<(u64, u64, u64, bool, bool, bool)>>,
+}
+
+/// Only files with segment data were actually measured. Summary-only exports
+/// cannot establish a covered or uncovered source-line set.
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+pub struct SourceCoverage {
+    pub covered_lines: HashSet<crate::dynamic_analysis_helper::SourceLine>,
+    pub measured_files: HashSet<String>,
+}
+
+impl SourceCoverage {
+    pub fn merge(&mut self, other: Self) {
+        self.covered_lines.extend(other.covered_lines);
+        self.measured_files.extend(other.measured_files);
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -176,6 +200,39 @@ impl BranchCount for CovBranch {
 type CovLine = [usize; 2];
 
 impl CodeCoverage {
+    pub fn source_coverage(&self) -> SourceCoverage {
+        use crate::dynamic_analysis_helper::SourceLine;
+        let mut result = SourceCoverage::default();
+        for file in self.data.iter().flat_map(|data| &data.files) {
+            let Some(segments) = &file.segments else {
+                continue;
+            };
+            result.measured_files.insert(file.filename.clone());
+            // Segments describe half-open source intervals, not individual
+            // lines. Do not count gap regions or an end at next-line column 1.
+            for (i, &(line, col, count, has_count, _, gap)) in segments.iter().enumerate() {
+                if !has_count || gap || count == 0 || line == 0 {
+                    continue;
+                }
+                let end = if let Some(next) = segments.get(i + 1) {
+                    if (next.0, next.1) <= (line, col) {
+                        continue;
+                    }
+                    next.0.saturating_sub(u64::from(next.1 == 1))
+                } else {
+                    line
+                };
+                for covered in line..=end {
+                    result.covered_lines.insert(SourceLine {
+                        file: file.filename.clone(),
+                        line: covered,
+                    });
+                }
+            }
+        }
+        result
+    }
+
     pub fn new(file: &Path) -> Result<Self> {
         let file = File::open(file)?;
         let reader = BufReader::new(file);
@@ -620,14 +677,19 @@ pub mod utils {
         deopt: &Deopt,
         coverage: &CodeCoverage,
     ) -> Result<bool> {
-        let ast =
-            match Executor::extract_func_ast(fuzzer_path, vec![], deopt, "LLVMFuzzerTestOneInput", true) {
-                Ok(ast) => ast,
-                Err(e) => {
-                    log::error!("failed to extract fuzzer ast: {e:?}");
-                    return Ok(false);
-                }
-            };
+        let ast = match Executor::extract_func_ast(
+            fuzzer_path,
+            vec![],
+            deopt,
+            "LLVMFuzzerTestOneInput",
+            true,
+        ) {
+            Ok(ast) => ast,
+            Err(e) => {
+                log::error!("failed to extract fuzzer ast: {e:?}");
+                return Ok(false);
+            }
+        };
         let cfg = CFGBuilder::build_cfg(ast)?;
         //cfg.dump_to_file(&fuzzer_path.with_extension("png"), false)?;
         let max_callee_paths = cfg.visit_max_caller_path()?;

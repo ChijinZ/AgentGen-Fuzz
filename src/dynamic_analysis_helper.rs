@@ -1,3 +1,5 @@
+mod branch_metadata;
+pub use branch_metadata::{BranchArm, BranchMetadata, BranchOperand, SourceLine};
 mod branch_value;
 use branch_value::classify_branch_value;
 pub use branch_value::BranchValue;
@@ -1274,9 +1276,15 @@ fn collect_branch_bottlenecks(
                     most_relevant_caller_id: caller.clone(),
                     most_relevant_driver_id: relevant_driver_id,
                     most_relevant_api_id: relevant_api_id,
-                    most_relevant_path: most_feasible_conditional_path,
+                    most_relevant_path: most_feasible_conditional_path.clone(),
                     number_of_uncover_jumps_along_the_path: least_uncvoered_jump_count,
-                    number_of_lines_this_func_will_increase: line_of_code,
+                    number_of_lines_this_func_will_increase: static_info
+                        .arm_gain(
+                            &most_feasible_conditional_path[most_feasible_conditional_path
+                                .len()
+                                .saturating_sub(least_uncvoered_jump_count as usize)..],
+                        )
+                        .unwrap_or(line_of_code),
                     thought_of_cover_it: None,
                     distance_to_main_entry: distance_from_main_entry,
                     path_from_main_entry: path_from_entry,
@@ -1326,7 +1334,10 @@ pub fn find_intraprocedural_branch_bottlenecks(
     let mut result = MinBinaryHeap::new();
     let mut jumps_by_function: HashMap<usize, Vec<&InstrumentedJump>> = HashMap::new();
     for jump in &static_info.jumps {
-        if matches!(jump.jump_type.as_str(), "if" | "br" | "branch" | "bool") {
+        if matches!(
+            jump.jump_type.as_str(),
+            "if" | "br" | "branch" | "bool" | "switch"
+        ) {
             jumps_by_function
                 .entry(jump.func_index)
                 .or_default()
@@ -1343,40 +1354,43 @@ pub fn find_intraprocedural_branch_bottlenecks(
         let Some(jumps) = jumps_by_function.get(&function.func_index) else {
             continue;
         };
-        // jump -> (true observed, false observed, deterministic reference driver/API)
-        let mut observed: HashMap<usize, (bool, bool, (usize, usize))> = HashMap::new();
+        let mut observed: HashMap<usize, (std::collections::BTreeSet<i64>, (usize, usize))> =
+            HashMap::new();
         for (trace, owners) in &traces.inner_map {
             let Some(owner) = owners.iter().min().copied() else {
                 continue;
             };
             for hit in trace {
-                if hit.jump_true_count == 0 && hit.jump_false_count == 0 {
+                let mut directions = hit.directions().peekable();
+                if directions.peek().is_none() {
                     continue;
                 }
-                let entry = observed.entry(hit.jump_id).or_insert((false, false, owner));
-                entry.0 |= hit.jump_true_count > 0;
-                entry.1 |= hit.jump_false_count > 0;
-                entry.2 = entry.2.min(owner);
+                let entry = observed
+                    .entry(hit.jump_id)
+                    .or_insert_with(|| (Default::default(), owner));
+                entry.0.extend(directions);
+                entry.1 = entry.1.min(owner);
             }
         }
-        let never_observed = jumps
-            .iter()
-            .filter(|jump| !observed.contains_key(&jump.jump_id))
-            .count();
-        let one_sided = observed.values().filter(|(yes, no, _)| yes != no).count();
-        trace!(
-            "branch frontier func={} never_observed={} one_sided={}",
-            function.func_index,
-            never_observed,
-            one_sided
-        );
-        let frontier: Vec<_> = jumps
-            .iter()
-            .filter_map(|jump| {
-                let &(hit_true, hit_false, owner) = observed.get(&jump.jump_id)?;
-                (hit_true != hit_false).then_some((*jump, i64::from(!hit_true), owner))
-            })
-            .collect();
+        let mut frontier = Vec::new();
+        for jump in jumps {
+            let Some((seen, owner)) = observed.get(&jump.jump_id) else {
+                continue;
+            };
+            let owner = *owner;
+            if jump.jump_type == "switch" {
+                if dynamic_info.switch_measurement_complete != Some(true) {
+                    continue;
+                }
+                for arm in &jump.branch_metadata.arms {
+                    if !seen.contains(&i64::from(arm.arm_id)) {
+                        frontier.push((*jump, i64::from(arm.arm_id), Some(arm.arm_id), owner));
+                    }
+                }
+            } else if seen.len() == 1 {
+                frontier.push((*jump, 1 - *seen.first().unwrap(), None, owner));
+            }
+        }
         if frontier.is_empty() {
             continue;
         }
@@ -1395,7 +1409,7 @@ pub fn find_intraprocedural_branch_bottlenecks(
             .min(size)
             .max(1);
         let source_text = std::fs::read_to_string(&function.file_path).unwrap_or_default();
-        for (jump, required_direction, (driver_id, api_id)) in frontier {
+        for (jump, required_direction, arm_id, (driver_id, api_id)) in frontier {
             let (distance, chain, source) = get_distance_from_main_entry(
                 function.func_index,
                 static_info,
@@ -1414,12 +1428,20 @@ pub fn find_intraprocedural_branch_bottlenecks(
                 most_relevant_api_id: api_id,
                 most_relevant_caller_id: function.func_index,
                 most_relevant_path: vec![ConditionalJump {
+                    arm_id,
                     jump_id: jump.jump_id,
                     jump_type: jump.jump_type.clone(),
                     jump_direction: required_direction,
                 }],
                 number_of_uncover_jumps_along_the_path: 1,
-                number_of_lines_this_func_will_increase: gain,
+                number_of_lines_this_func_will_increase: static_info
+                    .arm_gain(&[ConditionalJump {
+                        jump_id: jump.jump_id,
+                        jump_type: jump.jump_type.clone(),
+                        jump_direction: required_direction,
+                        arm_id,
+                    }])
+                    .unwrap_or(gain),
                 thought_of_cover_it: None,
                 distance_to_main_entry: distance,
                 path_from_main_entry: chain.clone(),
@@ -2089,7 +2111,8 @@ impl MyInstrumentationMonitor {
             global_static.validate_protocol_compatibility(&static_info)?;
             let (func_map, jump_map) = global_static.calibrate_and_update_from(&static_info);
             for info in collected.into_iter().flatten() {
-                let info = info.resolve_api_slots(&static_info.apis)?;
+                let mut info = info.resolve_api_slots(&static_info.apis)?;
+                static_info.normalize_switch_observations(&mut info);
                 global_dynamic.update_from_dynamic_info(
                     info,
                     &global_static,
@@ -2307,6 +2330,7 @@ impl MyInstrumentationMonitor {
             *count_in_this_func += count as u64;
         }
 
+        branch_metadata::decode_switch_extension(&mmap, &mut dynamic_info)?;
         return Ok(dynamic_info);
     }
 }
@@ -2327,6 +2351,8 @@ fn get_available_space<P: AsRef<std::path::Path>>(path: P) -> io::Result<u64> {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct DynamicInfoFromInstrumentation {
+    #[serde(default)]
+    pub switch_measurement_complete: Option<bool>,
     // api function id -> {jump id -> jump info}
     pub jumps_within_api_execution: HashMap<usize, HashMap<usize, DynamicJumpInfo>>,
     // api function id -> {func id -> execution count}
@@ -2341,7 +2367,10 @@ impl DynamicInfoFromInstrumentation {
                 .copied()
                 .ok_or_else(|| eyre::eyre!("invalid instrumentation API slot {}", slot))
         };
-        let mut result = Self::default();
+        let mut result = Self {
+            switch_measurement_complete: self.switch_measurement_complete,
+            ..Default::default()
+        };
         for (slot, jumps) in self.jumps_within_api_execution {
             let api = resolve(slot)?;
             let mut part = Self::default();
@@ -2359,6 +2388,10 @@ impl DynamicInfoFromInstrumentation {
     }
 
     pub fn merge(&mut self, other: &DynamicInfoFromInstrumentation) {
+        if let Some(complete) = other.switch_measurement_complete {
+            self.switch_measurement_complete =
+                Some(self.switch_measurement_complete.unwrap_or(true) && complete);
+        }
         for (api_id, jump_map) in other.jumps_within_api_execution.iter() {
             let self_jump_map: &mut HashMap<usize, DynamicJumpInfo> = self
                 .jumps_within_api_execution
@@ -2397,8 +2430,10 @@ impl DynamicInfoFromInstrumentation {
         old_new_func_id_map: &HashMap<usize, usize>,
         old_new_jump_id_map: &HashMap<usize, usize>,
     ) -> DynamicInfoFromInstrumentation {
-        let mut new_dynamic_info: DynamicInfoFromInstrumentation =
-            DynamicInfoFromInstrumentation::default();
+        let mut new_dynamic_info: DynamicInfoFromInstrumentation = DynamicInfoFromInstrumentation {
+            switch_measurement_complete: self.switch_measurement_complete,
+            ..Default::default()
+        };
         for (api_id, jump_map) in self.jumps_within_api_execution.iter() {
             let new_api_id = *old_new_func_id_map.get(api_id).unwrap();
             let new_jump_map: HashMap<usize, DynamicJumpInfo> = jump_map
@@ -2435,6 +2470,11 @@ impl DynamicInfoFromInstrumentation {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DynamicJumpInfo {
+    #[serde(default)]
+    pub switch_arm_counts: HashMap<u32, u64>,
+    /// Raw legacy callback operands, never interpreted as default sentinels.
+    #[serde(default)]
+    pub switch_operand_counts: HashMap<u64, u64>,
     pub jump_id: usize,
     pub jump_true_count: u64,
     pub jump_false_count: u64,
@@ -2444,6 +2484,12 @@ pub struct DynamicJumpInfo {
 impl DynamicJumpInfo {
     pub fn merge(&mut self, other: &DynamicJumpInfo) {
         assert_eq!(self.jump_id, other.jump_id);
+        for (bits, count) in &other.switch_operand_counts {
+            *self.switch_operand_counts.entry(*bits).or_default() += count;
+        }
+        for (arm, count) in &other.switch_arm_counts {
+            *self.switch_arm_counts.entry(*arm).or_default() += count;
+        }
         self.jump_true_count += other.jump_true_count;
         self.jump_false_count += other.jump_false_count;
         for (key, value) in other.switch_jump_count.iter() {
@@ -2458,12 +2504,22 @@ impl Hash for DynamicJumpInfo {
         self.jump_id.hash(state);
         self.jump_true_count.hash(state);
         self.jump_false_count.hash(state);
-        // ignore switch_jump_count
+        let mut operands: Vec<_> = self.switch_operand_counts.iter().collect();
+        operands.sort();
+        operands.hash(state);
+        let mut arms: Vec<_> = self.switch_arm_counts.iter().collect();
+        arms.sort();
+        arms.hash(state);
+        let mut values: Vec<_> = self.switch_jump_count.iter().collect();
+        values.sort();
+        values.hash(state);
     }
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct DynamicInfoForAnalysis {
+    #[serde(default)]
+    pub switch_measurement_complete: Option<bool>,
     #[serde(
         serialize_with = "serialize_usize",
         deserialize_with = "deserialize_usize"
@@ -2531,12 +2587,7 @@ impl DynamicInfoForAnalysis {
                     continue;
                 }
                 for hit in trace.iter().filter(|h| h.jump_id == jump_id) {
-                    if hit.jump_false_count > 0 {
-                        observed.insert(0);
-                    }
-                    if hit.jump_true_count > 0 {
-                        observed.insert(1);
-                    }
+                    observed.extend(hit.directions());
                 }
             }
         }
@@ -2551,6 +2602,16 @@ impl DynamicInfoForAnalysis {
         old_new_jump_id_map: &HashMap<usize, usize>,
         driver_id: usize,
     ) {
+        let had_observations = !self.traces_for_function.is_empty();
+        self.switch_measurement_complete = match (
+            self.switch_measurement_complete,
+            dynamic_info.switch_measurement_complete,
+        ) {
+            (None, None) => None,
+            (previous, incoming) => {
+                Some(previous.unwrap_or(!had_observations) && incoming.unwrap_or(false))
+            }
+        };
         let calibrated_dynamic_info: DynamicInfoFromInstrumentation =
             dynamic_info.transform_func_id_and_jump_id(old_new_func_id_map, old_new_jump_id_map);
 
@@ -2661,6 +2722,12 @@ impl JumpSetMappingToDriver {
                 } else {
                     0
                 };
+                for count in new_jump_info.switch_operand_counts.values_mut() {
+                    *count = u64::from(*count > 0);
+                }
+                for count in new_jump_info.switch_arm_counts.values_mut() {
+                    *count = u64::from(*count > 0);
+                }
                 for count in new_jump_info.switch_jump_count.values_mut() {
                     *count = u64::from(*count > 0);
                 }
@@ -2755,12 +2822,10 @@ impl JumpSetMappingToDriver {
             let mut min_uncovered_jump_hit_count: u64 = u64::MAX;
             let mut min_dynamic_path: Vec<DynamicJumpInfo> = Vec::new();
             let mut min_driver_id_set: HashSet<(usize, usize)> = HashSet::new();
-            for (dynamic_path, hit_status_tmp) in hit_status.iter() {
+            for (dynamic_path, _) in hit_status.iter() {
                 let mut jump_hit_count: u64 = 0;
                 for jump in static_path.iter() {
-                    let jump_id: usize = jump.jump_id;
-                    let jump_direction: i64 = jump.jump_direction;
-                    if hit_status_tmp.contains(&(jump_id, jump_direction)) {
+                    if dynamic_path.iter().any(|hit| hit.hits(jump)) {
                         jump_hit_count += 1;
                     } else {
                         break;
@@ -2813,6 +2878,11 @@ impl JumpSetMappingToDriver {
             let mut new_key: Vec<DynamicJumpInfo> = key.clone();
             let mut this_hit_status: HashSet<(usize, i64)> = HashSet::new();
             for jump in new_key.iter_mut() {
+                for (arm, count) in &jump.switch_arm_counts {
+                    if *count > 0 {
+                        this_hit_status.insert((jump.jump_id, i64::from(*arm)));
+                    }
+                }
                 for (value, count) in &jump.switch_jump_count {
                     if *count > 0 {
                         this_hit_status.insert((jump.jump_id, *value));
@@ -2833,6 +2903,8 @@ impl JumpSetMappingToDriver {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct ConditionalJump {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_id: Option<u32>,
     pub jump_direction: i64,
     pub jump_id: usize,
     pub jump_type: String,
@@ -2989,6 +3061,24 @@ impl StaticInfoFromInstrumentation {
                     "incompatible instrumentation for {}",
                     function.signature
                 );
+                for (ours, theirs) in self
+                    .jumps
+                    .iter()
+                    .filter(|j| j.func_index == existing.func_index)
+                    .zip(
+                        other
+                            .jumps
+                            .iter()
+                            .filter(|j| j.func_index == function.func_index),
+                    )
+                {
+                    eyre::ensure!(
+                        ours.branch_metadata
+                            .compatible_arms(&theirs.branch_metadata),
+                        "incompatible branch predicates or switch arm IDs for {}",
+                        function.signature
+                    );
+                }
             }
         }
         Ok(())
@@ -3236,7 +3326,10 @@ impl StaticInfoFromInstrumentation {
                         other.jumps[*old_jump_id].line == self.jumps[*new_jump_id].line
                             && other.jumps[*old_jump_id].col == self.jumps[*new_jump_id].col
                             && other.jumps[*old_jump_id].jump_type
-                                == self.jumps[*new_jump_id].jump_type,
+                                == self.jumps[*new_jump_id].jump_type
+                            && other.jumps[*old_jump_id]
+                                .branch_metadata
+                                .compatible_arms(&self.jumps[*new_jump_id].branch_metadata),
                         "old: {:?}, new: {:?}, old_jump_info: {:?}, new_jump_info: {:?}",
                         old_jump_id,
                         new_jump_id,
@@ -3269,6 +3362,7 @@ impl StaticInfoFromInstrumentation {
                                 let new_jump_id: usize =
                                     *old_new_jump_id_map.get(&old_jump.jump_id).unwrap();
                                 let new_jump: ConditionalJump = ConditionalJump {
+                                    arm_id: old_jump.arm_id,
                                     jump_direction: old_jump.jump_direction,
                                     jump_id: new_jump_id,
                                     jump_type: old_jump.jump_type.clone(),
@@ -3349,6 +3443,12 @@ pub struct InstrumentedJump {
     /// Never infer this from a source line, which may contain several predicates.
     #[serde(default)]
     pub source_true_direction: Option<bool>,
+    #[serde(default, flatten)]
+    pub branch_metadata: BranchMetadata,
+    #[serde(default)]
+    pub direction_confidence: String,
+    #[serde(default)]
+    pub cases: Vec<i64>,
     #[serde(default)]
     pub ir_condition: String,
     #[serde(default)]
@@ -3441,15 +3541,7 @@ impl BottleneckFunction {
             .get(&self.function.func_index)
             .is_some_and(|traces| {
                 traces.inner_map.iter().any(|(trace, owners)| {
-                    !owners.is_empty()
-                        && trace.iter().any(|hit| {
-                            hit.jump_id == required.jump_id
-                                && if required.jump_direction == 1 {
-                                    hit.jump_true_count > 0
-                                } else {
-                                    hit.jump_false_count > 0
-                                }
-                        })
+                    !owners.is_empty() && trace.iter().any(|hit| hit.hits(required))
                 })
             })
     }
@@ -3467,14 +3559,7 @@ impl BottleneckFunction {
             .map(|traces| {
                 traces.inner_map.iter().any(|(trace, owners)| {
                     owners.iter().any(|(driver, _)| *driver == driver_id)
-                        && trace.iter().any(|hit| {
-                            hit.jump_id == required.jump_id
-                                && if required.jump_direction == 1 {
-                                    hit.jump_true_count > 0
-                                } else {
-                                    hit.jump_false_count > 0
-                                }
-                        })
+                        && trace.iter().any(|hit| hit.hits(required))
                 })
             })
             .unwrap_or(false)
@@ -3497,8 +3582,8 @@ impl BottleneckFunction {
 /// we should first cmp by the distance_to_main_entry,
 /// then by number_of_uncover_jumps_along_the_path,
 /// and then by number_of_lines_this_func_contains.
-impl Ord for BottleneckFunction {
-    fn cmp(&self, other: &Self) -> Ordering {
+impl BottleneckFunction {
+    pub(crate) fn cmp_with_gain(&self, other: &Self, self_gain: u64, other_gain: u64) -> Ordering {
         self.distance_to_main_entry
             .cmp(&other.distance_to_main_entry)
             .then_with(|| {
@@ -3506,22 +3591,21 @@ impl Ord for BottleneckFunction {
                     .cmp(&other.number_of_uncover_jumps_along_the_path)
             })
             .then_with(|| {
-                let score = |b: &Self| {
-                    u128::from(b.number_of_lines_this_func_will_increase)
-                        * u128::from(b.branch_value.weight_percent())
+                let score = |b: &Self, gain: u64| {
+                    u128::from(gain) * u128::from(b.branch_value.weight_percent())
                 };
-                score(other).cmp(&score(self))
+                score(other, other_gain).cmp(&score(self, self_gain))
             })
             .then_with(|| self.function.func_index.cmp(&other.function.func_index))
             .then_with(|| {
                 self.most_relevant_path
                     .iter()
-                    .map(|j| (j.jump_id, j.jump_direction))
+                    .map(|j| (j.jump_id, j.arm_id, j.jump_direction))
                     .cmp(
                         other
                             .most_relevant_path
                             .iter()
-                            .map(|j| (j.jump_id, j.jump_direction)),
+                            .map(|j| (j.jump_id, j.arm_id, j.jump_direction)),
                     )
             })
             .then_with(|| {
@@ -3539,6 +3623,16 @@ impl Ord for BottleneckFunction {
 /// we should first cmp by the distance_to_main_entry,
 /// then by number_of_uncover_jumps_along_the_path,
 /// and then by number_of_lines_this_func_contains.
+impl Ord for BottleneckFunction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_with_gain(
+            other,
+            self.number_of_lines_this_func_will_increase,
+            other.number_of_lines_this_func_will_increase,
+        )
+    }
+}
+
 impl PartialOrd for BottleneckFunction {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -3547,6 +3641,7 @@ impl PartialOrd for BottleneckFunction {
 
 #[cfg(test)]
 mod tests {
+    include!("dynamic_analysis_helper/batch2_tests.rs");
     use super::*;
     #[test]
     fn protocol_defaults_and_deterministic_compatible_baseline_merge() {
@@ -3710,6 +3805,7 @@ mod tests {
         let mut functional = make_bottleneck(3, 1, 1, 100);
         functional.most_relevant_caller_id = 3;
         functional.most_relevant_path = vec![ConditionalJump {
+            arm_id: None,
             jump_id: 8,
             jump_direction: 1,
             jump_type: "br".into(),
@@ -3820,11 +3916,13 @@ mod tests {
         let mut s = fixture();
         let path = vec![
             ConditionalJump {
+                arm_id: None,
                 jump_id: 1,
                 jump_direction: 1,
                 jump_type: "br".into(),
             },
             ConditionalJump {
+                arm_id: None,
                 jump_id: 2,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -3890,6 +3988,7 @@ mod tests {
             ..Default::default()
         });
         let required = vec![ConditionalJump {
+            arm_id: None,
             jump_id: 1,
             jump_direction: 1,
             jump_type: "br".into(),
@@ -3901,6 +4000,7 @@ mod tests {
         s.call_graph.entry(2).or_default().insert(
             3,
             HashSet::from([vec![ConditionalJump {
+                arm_id: None,
                 jump_id: 2,
                 jump_direction: 0,
                 jump_type: "br".into(),
@@ -4079,6 +4179,7 @@ mod tests {
         target.most_relevant_path = [1, 2]
             .into_iter()
             .map(|jump_id| ConditionalJump {
+                arm_id: None,
                 jump_id,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -4337,6 +4438,7 @@ mod tests {
                 HashMap::from([(
                     3,
                     HashSet::from([vec![ConditionalJump {
+                        arm_id: None,
                         jump_id: 1,
                         jump_direction: 1,
                         jump_type: "br".into(),
@@ -4355,6 +4457,7 @@ mod tests {
         assert_eq!(funcs[&2], 2);
         assert_eq!(funcs[&3], 3); // used to collapse onto 2
         let raw = DynamicInfoFromInstrumentation {
+            switch_measurement_complete: None,
             funcs_within_api_execution: HashMap::from([(1, HashMap::from([(3, 1)]))]),
             ..Default::default()
         };
@@ -4399,6 +4502,7 @@ mod tests {
             .get_mut(&3)
             .unwrap()
             .insert(vec![ConditionalJump {
+                arm_id: None,
                 jump_id: 1,
                 jump_direction: 0,
                 jump_type: "br".into(),
@@ -4418,6 +4522,7 @@ mod tests {
         assert_eq!(funcs[&3], 4);
         assert_eq!(global.call_graph[&2][&4].len(), 2);
         let raw = DynamicInfoFromInstrumentation {
+            switch_measurement_complete: None,
             jumps_within_api_execution: HashMap::from([(
                 1,
                 HashMap::from([(
@@ -4519,6 +4624,7 @@ mod tests {
         let path: Vec<_> = [1, 2]
             .into_iter()
             .map(|id| ConditionalJump {
+                arm_id: None,
                 jump_id: id,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -4531,6 +4637,7 @@ mod tests {
         assert!(origins.contains(&(4, 90)));
         assert_eq!(traces.find_the_most_feasible_path(&[path], 0).3, u64::MAX);
         let opposite = vec![ConditionalJump {
+            arm_id: None,
             jump_id: 1,
             jump_direction: 0,
             jump_type: "br".into(),
@@ -4582,6 +4689,7 @@ mod tests {
         traces.insert(&vec![], 7, 9);
         let paths = vec![(1..=6)
             .map(|jump_id| ConditionalJump {
+                arm_id: None,
                 jump_id,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -4630,6 +4738,7 @@ mod tests {
         let mut s = fixture();
         let path: Vec<_> = (1..=6)
             .map(|jump_id| ConditionalJump {
+                arm_id: None,
                 jump_id,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -4665,6 +4774,7 @@ mod tests {
         s.call_graph.get_mut(&1).unwrap().insert(
             3,
             HashSet::from([vec![ConditionalJump {
+                arm_id: None,
                 jump_id: 1,
                 jump_direction: 1,
                 jump_type: "br".into(),
@@ -4692,6 +4802,7 @@ mod tests {
         );
         let path = |direction| {
             vec![ConditionalJump {
+                arm_id: None,
                 jump_id: 469,
                 jump_direction: direction,
                 jump_type: "switch".into(),
@@ -4858,6 +4969,7 @@ mod tests {
         assert_eq!(
             third.most_relevant_path,
             vec![ConditionalJump {
+                arm_id: None,
                 jump_id: 1,
                 jump_type: "br".into(),
                 jump_direction: 0,

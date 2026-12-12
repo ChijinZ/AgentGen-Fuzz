@@ -5,18 +5,18 @@ This builds AgentGen's existing LLVM instrumentation as an out-of-tree New Pass 
 ## Build
 
 ```sh
-cmake -S llvm-plugin -B build/llvm-plugin \
+cmake -S llvm-plugin -B llvm-plugin/build \
   -DLLVM_DIR=/path/to/llvm-17/lib/cmake/llvm \
   -DCMAKE_CXX_COMPILER=/path/to/llvm-17/bin/clang++
-cmake --build build/llvm-plugin --config Release
+cmake --build llvm-plugin/build --config Release
 ```
 
-The output is `build/llvm-plugin/libAgentGenInstrumentation.so`.
+The output is `llvm-plugin/build/libAgentGenInstrumentation.so`.
 
 ## Compile with instrumentation
 
 ```sh
-export AGENTGEN_PASS_PLUGIN="$PWD/build/llvm-plugin/libAgentGenInstrumentation.so"
+export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/llvm-plugin/build/libAgentGenInstrumentation.so"
 export AGENTGEN_REAL_CLANG=/path/to/llvm-17/bin/clang
 export AGENTGEN_REAL_CLANGXX=/path/to/llvm-17/bin/clang++
 export INSTRUMENTATION_RUNTIME_LIB_PATH=/path/to/libinstrument_runtime.so
@@ -32,13 +32,42 @@ The plugin uses LLVM's C++ API and must be built against the same LLVM version a
 
 ## Refiner executor toolchain
 
-The Rust `Executor` used by `refiner` and `naive_prompt_exp` invokes `clang++`
-from `PATH` directly. It does not automatically select `tools/agentgen-clang++`
-or consume `AGENTGEN_PASS_PLUGIN`. Its `CUSTOM` compilation mode expects the
-instrumentation toolchain configured by the project build scripts. To use the
-standalone wrapper with this executor, configure the compiler invocation in that
-environment explicitly and verify the resulting `.staticinfo.json` and runtime
-output. Building the plugin alone does not verify an end-to-end Refiner run.
+`Compile::CUSTOM` selects `AGENTGEN_INSTRUMENTATION_MODE` independently of
+`openai`, `dmx`, or `opencode`:
+
+- `lto_plugin`: Full LTO (`-flto=full`, `-fuse-ld=lld`) with LLD's
+  `--load-pass-plugin=<absolute path>`. This is the default if the plugin exists
+  at `llvm-plugin/build/libAgentGenInstrumentation.so` (also supports the former
+  `build/llvm-plugin/` location), or a plugin path is configured.
+- `legacy_builtin`: use the installed customized LLVM pass. This is the fallback
+  when no standalone plugin is found and preserves `ENABLE_MY_INSTRUMENTATION`.
+- `explicit_opt`: emit linked bitcode, run `opt` with the explicit
+  `agentgen-instrumentation,verify` pipeline, then link the executable. Intended
+  for protocol/IR diagnostics with the same LLVM-17 compiler and `opt`.
+
+Set `AGENTGEN_LLVM_PLUGIN_PATH` to select a plugin; the historical wrapper
+variable `AGENTGEN_PASS_PLUGIN` remains supported. `clang`/`clang++` and LLD
+continue to come from `PATH`. Set `INSTRUMENTATION_RUNTIME_LIB_PATH` as before.
+The standalone modes override the legacy pass switch to `false`, enable only
+`AGENTGEN_PLUGIN_ENABLE=1`, and reject missing/stale metadata after linking.
+The plugin also recognizes already-instrumented modules and skips a second pass.
+
+Both collection paths set `MY_OUTPUT_FILE_NAME` to the binary path. New metadata
+contains schema version 1, runtime ABI 1, pass/LLVM versions, a per-link build ID,
+and actual capabilities. ABI 1 supports function/boolean-direction evidence in
+API scopes; switch metadata is static only. Legacy JSON remains readable with
+unknown version fields. Calibration rejects incompatible declared protocols;
+use `legacy_builtin` for a legacy run or rebuild its baselines for the new pass.
+Baseline files are processed in lexical path order and only compatible branch
+tables/protocols are merged. Contributing build IDs are retained by the monitor.
+
+The read-only tools `get_coverage_evidence` and `get_instrumentation_status` also
+have `agentgen_tool get-coverage-evidence` / `get-instrumentation-status`
+subcommands. `identify-bottlenecks` returns only targets currently uncovered in
+the loaded dynamic snapshot; `--include-covered` includes historical covered
+and unknown targets. MCP uses the equivalent `include_covered` boolean. Snapshot
+IDs are derived from the loaded static/dynamic evidence. Legacy completeness
+and unsupported observations are reported as unknown, not measured misses.
 
 ## Protocol regression test
 
@@ -56,6 +85,9 @@ pipeline to test entry call edges, one-based API slots, function IDs and both
 branch directions. The C++ exception fixture also verifies invoke instrumentation,
 shared normal destinations with PHIs, shared landingpads (including unrelated
 throwing calls), and API context cleanup after both returns and exceptions.
+The regression also links through Full LTO on the customized LLVM-17, checks
+versioned metadata, verifies exactly one function callback/counter per event,
+and exercises repeated-pass and legacy-bitcode guards.
 The plugin uses private implementation symbols and a distinct pass class to
 avoid binding to an older built-in pass in a customized LLVM installation.
 

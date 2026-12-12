@@ -10,8 +10,9 @@ use crate::{
     config,
     deopt::Deopt,
     dynamic_analysis_helper::{
-        get_code_between_lines, BottleneckFunction, DynamicInfoForAnalysis, InstrumentedFunction,
-        MinBinaryHeap, MiscStorage, MyInstrumentationMonitor, StaticInfoFromInstrumentation,
+        get_code_between_lines, BottleneckFunction, BranchArm, BranchMetadata,
+        DynamicInfoForAnalysis, InstrumentedFunction, MinBinaryHeap, MiscStorage,
+        MyInstrumentationMonitor, StaticInfoFromInstrumentation,
     },
     feedback::observer::Observer,
     program::gadget::get_func_gadgets,
@@ -106,9 +107,11 @@ pub fn current_target_status(
             return TargetStatus::Unknown;
         };
         if jump.func_index != target.function.func_index
-            || required.jump_type == "switch"
-            || jump.jump_type == "switch"
-            || !matches!(required.jump_direction, 0 | 1)
+            || if required.is_switch() {
+                required.arm_id.is_none() || jump.arm(required).is_none()
+            } else {
+                !matches!(required.jump_direction, 0 | 1)
+            }
         {
             return TargetStatus::Unknown;
         }
@@ -120,6 +123,10 @@ pub fn current_target_status(
     };
     if covered {
         TargetStatus::Covered
+    } else if target.most_relevant_path.iter().any(|j| j.is_switch())
+        && dynamic.switch_measurement_complete != Some(true)
+    {
+        TargetStatus::Unknown
     } else if has_observations(dynamic) {
         TargetStatus::CurrentlyUncovered
     } else {
@@ -133,8 +140,13 @@ fn measurement_quality(
 ) -> MeasurementQuality {
     let mut diagnostics = vec![
         "Aggregate coverage is scoped to instrumented API executions; legacy monitor data does not record attempted/measured input counts or completeness.".into(),
-        "Legacy/ABI 1 runtime does not declare support for switch arm observations.".into(),
+
     ];
+    if dynamic.switch_measurement_complete != Some(true) {
+        diagnostics.push(
+            "Switch extension unavailable or incomplete; absent switch arms are unknown.".into(),
+        );
+    }
     if static_info.is_legacy_protocol() {
         diagnostics
             .push("Legacy staticinfo has no schema/ABI/pass/capability declarations.".into());
@@ -164,6 +176,10 @@ fn ir_raw_confidence() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "BranchConditionRecord")]
 pub struct BranchConditionView {
+    #[serde(default, flatten)]
+    pub branch_metadata: BranchMetadata,
+    #[serde(default)]
+    pub required_arm: Option<BranchArm>,
     #[serde(default)]
     pub file_path: String,
     #[serde(default)]
@@ -189,6 +205,10 @@ pub struct BranchConditionView {
 // rather than defaulting legacy true/case directions to false.
 #[derive(Deserialize)]
 struct BranchConditionRecord {
+    #[serde(default, flatten)]
+    branch_metadata: BranchMetadata,
+    #[serde(default)]
+    required_arm: Option<BranchArm>,
     #[serde(default)]
     file_path: String,
     #[serde(default)]
@@ -224,6 +244,8 @@ impl From<BranchConditionRecord> for BranchConditionView {
                         .unwrap_or(0),
                 });
         Self {
+            branch_metadata: record.branch_metadata,
+            required_arm: record.required_arm,
             file_path: record.file_path,
             source_context: record.source_context,
             ir_condition: record.ir_condition,
@@ -242,6 +264,12 @@ impl From<BranchConditionRecord> for BranchConditionView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckCandidateView {
+    #[serde(default)]
+    pub exclusive_uncovered_lines: Option<u64>,
+    #[serde(default)]
+    pub reachable_blocks: Option<u64>,
+    #[serde(default)]
+    pub gain_basis: String,
     #[serde(default)]
     pub target_status: TargetStatus,
     #[serde(default)]
@@ -396,7 +424,16 @@ pub fn extract_uncovered_branch_conditions(
             } else {
                 String::new()
             };
+            let mut metadata = jinfo.branch_metadata.clone();
+            metadata.source_mapping = if jinfo.source_true_direction.is_some() {
+                "source_verified"
+            } else {
+                "source_unknown"
+            }
+            .into();
             out.push(BranchConditionView {
+                branch_metadata: metadata,
+                required_arm: jinfo.arm(jump).cloned(),
                 file_path: file_for_line.to_string(),
                 source_context: source_excerpt(
                     file_for_line,
@@ -407,7 +444,21 @@ pub fn extract_uncovered_branch_conditions(
                 jump_id: jump.jump_id,
                 line: jinfo.line,
                 col: jinfo.col,
-                required_direction: if jump.jump_type == "switch" {
+                required_direction: if let Some(arm) = jinfo
+                    .arm(jump)
+                    .filter(|_| jump.is_switch() && jump.arm_id.is_some())
+                {
+                    if arm.arm_kind == "default" {
+                        "default".into()
+                    } else {
+                        format!(
+                            "case {} (i{}, arm {})",
+                            arm.case_value.as_deref().unwrap_or("?"),
+                            arm.case_bitwidth.unwrap_or(0),
+                            arm.arm_id
+                        )
+                    }
+                } else if jump.jump_type == "switch" {
                     if jump.jump_direction == -1 {
                         "default".to_string()
                     } else {
@@ -432,7 +483,9 @@ pub fn extract_uncovered_branch_conditions(
                 direction_confidence: if jinfo.source_true_direction.is_some()
                     && jump.jump_type != "switch"
                 {
-                    "calibrated"
+                    "source_verified"
+                } else if jinfo.branch_metadata.ir_confidence == "ir_exact" {
+                    "ir_exact"
                 } else {
                     "ir_raw"
                 }
@@ -458,7 +511,20 @@ pub fn bottleneck_to_view(
         .funcs
         .get(b.most_relevant_api_id)
         .map(|f| f.signature.clone());
+    let conditions = extract_uncovered_branch_conditions(b, static_info);
+    let arm = conditions.first().and_then(|c| c.required_arm.as_ref());
+    let exclusive_uncovered_lines = arm.and_then(|a| a.exclusive_uncovered_lines);
     BottleneckCandidateView {
+        exclusive_uncovered_lines,
+        reachable_blocks: arm.and_then(|a| a.reachable_blocks),
+        gain_basis: if exclusive_uncovered_lines.is_some() {
+            "exclusive_uncovered_source_lines"
+        } else if arm.is_some_and(|a| a.exclusive_source_lines.is_some()) {
+            "static_exclusive_source_lines_unmeasured"
+        } else {
+            "legacy_function_estimate"
+        }
+        .into(),
         target_status: TargetStatus::Unknown,
         snapshot_id: String::new(),
         target_kind: b.target_kind().to_string(),
@@ -470,7 +536,14 @@ pub fn bottleneck_to_view(
         end_line: b.function.end_line,
         entry_distance: b.distance_to_main_entry,
         remaining_jumps: b.number_of_uncover_jumps_along_the_path,
-        coverage_gain_lines: b.number_of_lines_this_func_will_increase,
+        coverage_gain_lines: static_info
+            .arm_gain(
+                &b.most_relevant_path[b
+                    .most_relevant_path
+                    .len()
+                    .saturating_sub(b.number_of_uncover_jumps_along_the_path as usize)..],
+            )
+            .unwrap_or(b.number_of_lines_this_func_will_increase),
         most_relevant_driver_id: b.most_relevant_driver_id,
         most_relevant_caller_id: b.most_relevant_caller_id,
         most_relevant_caller_signature: caller_sig,
@@ -518,7 +591,18 @@ fn ranked_bottlenecks<'a>(
         })
         .collect();
 
-    filtered.sort_by(|a, b| a.cmp(b));
+    filtered.sort_by(|a, b| {
+        let gain = |target: &BottleneckFunction| {
+            let start = target
+                .most_relevant_path
+                .len()
+                .saturating_sub(target.number_of_uncover_jumps_along_the_path as usize);
+            static_info
+                .arm_gain(&target.most_relevant_path[start..])
+                .unwrap_or(target.number_of_lines_this_func_will_increase)
+        };
+        a.cmp_with_gain(b, gain(a), gain(b))
+    });
 
     filtered
 }
@@ -705,6 +789,7 @@ pub struct CoverageEvidenceQuery {
     pub line: Option<u64>,
     pub col: Option<u64>,
     pub direction: Option<i64>,
+    pub arm_id: Option<u32>,
 }
 
 /// Loaded target artifacts from `output/<target>/misc/`.
@@ -777,6 +862,11 @@ impl LoadedTargetState {
         };
         if let Some(monitor) = &monitor {
             monitor.initialize_source_scope();
+            monitor
+                .static_info
+                .lock()
+                .unwrap()
+                .refresh_arm_gains(observer.as_ref().map(|o| &o.source_coverage));
         }
         let bottleneck_path = checkpoint
             .as_ref()
@@ -862,6 +952,16 @@ impl LoadedTargetState {
         query: Option<&str>,
         jump_id: Option<usize>,
     ) -> Result<NearestPathContext> {
+        self.find_nearest_path_for_arm(func_index, query, jump_id, None)
+    }
+
+    pub fn find_nearest_path_for_arm(
+        &self,
+        func_index: Option<usize>,
+        query: Option<&str>,
+        jump_id: Option<usize>,
+        arm_id: Option<u32>,
+    ) -> Result<NearestPathContext> {
         let monitor = self
             .monitor
             .as_ref()
@@ -883,6 +983,13 @@ impl LoadedTargetState {
                         b.most_relevant_caller_id,
                         &static_info,
                     )
+            })
+            .filter(|b| {
+                arm_id.is_none_or(|arm| {
+                    b.most_relevant_path
+                        .iter()
+                        .any(|j| j.arm_id == Some(arm) && jump_id.is_none_or(|id| j.jump_id == id))
+                })
             })
             .filter(|b| {
                 jump_id
@@ -967,6 +1074,7 @@ impl LoadedTargetState {
             "pass_version": static_info.pass_version, "llvm_version": static_info.llvm_version,
             "build_id": static_info.build_id, "build_ids": static_info.build_ids,
             "capabilities": static_info.capabilities,
+            "switch_measurement_complete": dynamic.switch_measurement_complete,
             "observation_scope": "aggregate_instrumented_api_executions_all_drivers",
             "measurement_quality": quality, "missing_data_diagnostics": diagnostics,
         })
@@ -1022,7 +1130,8 @@ impl LoadedTargetState {
             let jump_query = query.jump_id.is_some()
                 || query.line.is_some()
                 || query.col.is_some()
-                || query.direction.is_some();
+                || query.direction.is_some()
+                || query.arm_id.is_some();
             let jumps: Vec<_> = static_info
                 .jumps
                 .iter()
@@ -1045,22 +1154,37 @@ impl LoadedTargetState {
                 continue;
             }
             let jump_evidence: Vec<_> = jumps.into_iter().map(|jump| {
-                let measured = known && jump.jump_type != "switch";
-                let covered = query.direction.map(|d| jump.observed_directions.contains(&d))
+                let switch = jump.jump_type == "switch";
+                let arm = query.arm_id.and_then(|id| jump.branch_metadata.arms.iter().find(|a| a.arm_id == id));
+                let required = query.arm_id.map(i64::from).or(query.direction);
+                let valid = if switch {
+                    query.arm_id.is_none_or(|_| arm.is_some()) && query.direction.is_none_or(|d|
+                        jump.branch_metadata.arms.iter().any(|a| a.raw_direction == d))
+                } else { query.arm_id.is_none() && query.direction.is_none_or(|d| matches!(d, 0 | 1)) };
+                let covered = required.map(|d| jump.observed_directions.contains(&d))
                     .unwrap_or(!jump.observed_directions.is_empty());
-                let status = if !measured || query.direction.is_some_and(|d| !matches!(d, 0 | 1)) {
-                    TargetStatus::Unknown
-                } else if covered { TargetStatus::Covered } else { TargetStatus::CurrentlyUncovered };
+                let measured = known && (!switch || (!jump.branch_metadata.arms.is_empty() && dynamic.switch_measurement_complete == Some(true)));
+                let status = if !valid { TargetStatus::Unknown }
+                    else if covered { TargetStatus::Covered }
+                    else if measured { TargetStatus::CurrentlyUncovered } else { TargetStatus::Unknown };
                 let mut owners: Vec<_> = dynamic.traces_for_function.get(&function.func_index)
                     .into_iter().flat_map(|t| t.inner_map.iter())
-                    .filter(|(trace, _)| trace.iter().any(|hit| hit.jump_id == jump.jump_id
-                        && (hit.jump_true_count > 0 || hit.jump_false_count > 0)))
+                    .filter(|(trace, _)| trace.iter().any(|hit| hit.jump_id == jump.jump_id &&
+                        if switch { hit.switch_arm_counts.iter().any(|(a,n)| *n > 0 && required.is_none_or(|d| d == i64::from(*a))) }
+                        else { required.map_or(hit.jump_true_count > 0 || hit.jump_false_count > 0,
+                            |d| if d == 1 { hit.jump_true_count > 0 } else { hit.jump_false_count > 0 }) }))
                     .flat_map(|(_, owners)| owners.iter().copied()).collect();
                 owners.sort(); owners.dedup();
-                json!({"static": jump, "required_direction": query.direction,
-                    "observed_directions": jump.observed_directions, "target_status": status,
-                    "driver_api_owners": owners, "source_mapping": if jump.source_true_direction.is_some() {
-                        "calibrated" } else { "ir_raw_source_polarity_unknown" }})
+                let arms: Vec<_> = jump.branch_metadata.arms.iter().map(|a| {
+                    let hit = jump.observed_directions.contains(&a.raw_direction);
+                    json!({"arm": a, "observed": hit, "target_status": if hit { TargetStatus::Covered }
+                        else if measured { TargetStatus::CurrentlyUncovered } else { TargetStatus::Unknown }})
+                }).collect();
+                json!({"static": jump, "required_direction": query.direction, "required_arm_id": query.arm_id,
+                    "arms": arms, "observed_directions": jump.observed_directions, "target_status": status,
+                    "switch_measurement_complete": dynamic.switch_measurement_complete,
+                    "driver_api_owners": owners, "ir_confidence": jump.branch_metadata.ir_confidence,
+                    "source_mapping": if jump.source_true_direction.is_some() { "source_verified" } else { "source_unknown" }})
             }).collect();
             matches.push(json!({"function": function, "target_status": function_status(function),
                 "source_line_hit": null,

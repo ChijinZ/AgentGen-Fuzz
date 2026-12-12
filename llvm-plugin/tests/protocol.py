@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
 
@@ -60,7 +61,7 @@ int main(void) {
             static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
             self.assertEqual(static["schema_version"], 1)
             self.assertEqual(static["runtime_abi_version"], 1)
-            self.assertEqual(static["pass_version"], "1.0.0")
+            self.assertEqual(static["pass_version"], "1.1.0")
             self.assertTrue(static["llvm_version"].startswith("17."))
             self.assertEqual(static["build_id"], "protocol-lto-test")
             self.assertTrue({"invoke_apis", "ir_condition", "branch_directions"}
@@ -113,6 +114,168 @@ int main(void) {
                                        check=True, capture_output=True, text=True).stdout
             self.assertEqual(guarded_ir.count("call void @__my_instr_"),
                              old_ir.count("call void @__my_instr_"))
+
+    def read_switch_extension(self, path):
+        with path.open("rb") as data:
+            data.seek(1 << 28)
+            header = data.read(64)
+            self.assertEqual(header[:8], b"AGSW0001")
+            version, record_size, capacity = struct.unpack_from("<III", header, 8)
+            self.assertEqual((version, record_size, capacity), (1, 48, 65536))
+            self.assertEqual(struct.unpack_from("<Q", header, 24)[0], 0)
+            records = []
+            for _ in range(capacity):
+                record = struct.unpack("<IIIIIIQQQ", data.read(record_size))
+                if record[7]:
+                    records.append(record)
+            return records
+
+    def test_structured_predicates_switch_arms_and_exclusive_gain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "fixture.c"
+            source.write_text(r"""
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+volatile int sink;
+__attribute__((noinline)) int negative(void) { sink += 1; return 11; }
+__attribute__((noinline)) int positive(void) { sink += 2; return 22; }
+__attribute__((noinline)) int fallback(void) { sink += 3; return 33; }
+__attribute__((noinline)) int sw32(int x) {
+    switch (x) {
+    case -1: return negative();
+    case 7: return positive();
+    case 5:
+    case 6: return positive() + 1;
+    default: return fallback();
+    }
+}
+__attribute__((noinline)) int sw64(uint64_t x) {
+    switch (x) {
+    case UINT64_MAX: return negative();
+    case 7: return positive();
+    case UINT64_C(9223372036854775809): return positive() + 2;
+    default: return fallback();
+    }
+}
+__attribute__((noinline)) int signed_cmp(int x) {
+    if (x < -7) { sink += 10; sink += 20; return negative(); }
+    return fallback();
+}
+__attribute__((noinline)) int unsigned_cmp(unsigned x) {
+    if (x < 7U) return positive();
+    return fallback();
+}
+__attribute__((noinline)) int ordered_cmp(float x) {
+    if (x < 1.5f) return positive();
+    return fallback();
+}
+__attribute__((noinline)) int unordered_cmp(double x) {
+    if (x != 0.0) return positive();
+    return fallback();
+}
+int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    uint64_t value = *(const uint64_t *)data;
+    sw32((int)value); sw64(value);
+    signed_cmp((int)value); unsigned_cmp((unsigned)value);
+    ordered_cmp((float)value); unordered_cmp((double)value);
+    return 0;
+}
+int main(int argc, char **argv) {
+    uint64_t value = strtoull(argv[1], 0, 0);
+    LLVMFuzzerTestOneInput((const unsigned char *)&value, sizeof(value));
+    return 0;
+}
+""")
+            raw, before, after, binary = (root / name for name in ("raw.bc", "before.bc", "after.bc", "fixture"))
+            env = dict(os.environ, ENABLE_MY_INSTRUMENTATION="false", AGENTGEN_PLUGIN_ENABLE="0")
+            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-Xclang", "-disable-O0-optnone",
+                            "-emit-llvm", "-c", source, "-o", raw], env=env, check=True, capture_output=True)
+            subprocess.run([args.llvm_bin / "opt", "-passes=mem2reg", raw, "-o", before],
+                           env=env, check=True, capture_output=True)
+            instrument_env = dict(env, AGENTGEN_PLUGIN_ENABLE="1", MY_OUTPUT_FILE_NAME=str(binary))
+            self.instrument(before, after, instrument_env)
+            subprocess.run([args.llvm_bin / "clang", after, args.runtime, "-o", binary],
+                           env=env, check=True, capture_output=True)
+            static = json.loads(Path(str(binary) + ".staticinfo.json").read_text())
+            functions = {f["name"]: f["func_index"] for f in static["Funcs"] if f}
+            jumps = {name: next(j for j in static["Jumps"] if j.get("func_index") == functions[name])
+                     for name in ("sw32", "sw64", "signed_cmp", "unsigned_cmp", "ordered_cmp", "unordered_cmp")}
+            for name, predicate, kind in (("signed_cmp", "slt", "icmp"), ("unsigned_cmp", "ult", "icmp"),
+                                           ("ordered_cmp", "olt", "fcmp"), ("unordered_cmp", "une", "fcmp")):
+                jump = jumps[name]
+                self.assertEqual((jump["condition_kind"], jump["predicate"]), (kind, predicate))
+                self.assertEqual(jump["ir_confidence"], "ir_exact")
+                self.assertEqual(jump["source_mapping"], "source_unknown")
+                self.assertEqual(jump["operands"][0]["argument_index"], 0)
+                arms = {a["arm_kind"]: a for a in jump["arms"]}
+                self.assertEqual(arms["true"]["raw_direction"], 1)
+                self.assertEqual(arms["false"]["raw_direction"], 0)
+                for arm in arms.values():
+                    self.assertGreater(arm["edge_dominated_blocks"], 0)
+                    self.assertGreaterEqual(arm["reachable_blocks"], arm["edge_dominated_blocks"])
+                    self.assertTrue(arm["exclusive_source_lines"])
+                    self.assertTrue(all(l["file"] == str(source) for l in arm["exclusive_source_lines"]))
+                    self.assertIn("target_block_id", arm)
+                    self.assertIn("target_source", arm)
+                    self.assertTrue(arm["direct_callees"])
+            self.assertEqual(jumps["signed_cmp"]["operands"][1]["constant_bits"].lower(), "0xfffffff9")
+            self.assertEqual(jumps["ordered_cmp"]["operands"][1]["constant_bits"].lower(), "0x3fc00000")
+            self.assertEqual(jumps["ordered_cmp"]["operands"][1]["bitwidth"], 32)
+            # Shared successor edges are not individually dominating, even if
+            # that successor block dominates its descendants.
+            shared = [a for a in jumps["sw32"]["arms"] if a.get("case_value", "").lower() in ("0x00000005", "0x00000006")]
+            self.assertEqual(len(shared), 2)
+            self.assertEqual(shared[0]["target_block_id"], shared[1]["target_block_id"])
+            self.assertTrue(all(a["edge_dominated_blocks"] == 0 and not a["exclusive_source_lines"] for a in shared))
+            for value in ("-1", "7", "0", "9223372036854775809"):
+                shm = root / ("shm" + value)
+                subprocess.run([binary, value], env=dict(env, MY_DYNAMIC_INFO_FILE=str(shm)), check=True, capture_output=True)
+                records = self.read_switch_extension(shm)
+                for name, width in (("sw32", 32), ("sw64", 64)):
+                    jump = jumps[name]
+                    bits = int(value) & ((1 << width) - 1)
+                    expected = next((a for a in jump["arms"] if a["arm_kind"] == "case" and int(a["case_value"], 16) == bits),
+                                    next(a for a in jump["arms"] if a["arm_kind"] == "default"))
+                    slot = static["APIs"].index(functions[name]) + 1
+                    hits = [r for r in records if r[0] == slot and r[1] == jump["jump_id"]]
+                    self.assertEqual(len(hits), 1)
+                    self.assertEqual((hits[0][2], hits[0][3], hits[0][4], hits[0][6], hits[0][7]),
+                                     (expected["arm_id"], 1, width, bits, 1))
+                    # Legacy boolean counters for this switch remain untouched.
+                    with shm.open("rb") as data:
+                        data.seek(slot * (1 << 19) * 2 + jump["jump_id"] * 2)
+                        self.assertEqual(data.read(2), b"\0\0")
+            # Static call paths use typed arm IDs, including default vs case -1.
+            for name in ("sw32", "sw64"):
+                paths = static["CallGraph"][str(functions[name])]
+                neg = paths[str(functions["negative"])][0][0]
+                default = paths[str(functions["fallback"])][0][0]
+                self.assertNotEqual(neg["arm_id"], default["arm_id"])
+                self.assertEqual(default["arm_id"], 0)
+
+    def test_inline_foreign_file_does_not_inflate_function_range_or_arm_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "fixture.c"
+            header = root / "foreign.h"
+            header.write_text('#line 9000 "foreign.h"\nstatic __attribute__((always_inline)) inline int helper(int x) { volatile int v=x; return v+1; }\n')
+            source.write_text('#include "foreign.h"\n#include <stddef.h>\n'
+                              '__attribute__((noinline)) int api(int x) { if (x) return helper(x); return 0; }\n'
+                              'int LLVMFuzzerTestOneInput(const unsigned char *p, size_t n) { return api(*p); }\n')
+            before, after = root / "before.bc", root / "after.bc"
+            env = dict(os.environ, ENABLE_MY_INSTRUMENTATION="false", AGENTGEN_PLUGIN_ENABLE="0")
+            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-emit-llvm", "-c", source, "-o", before],
+                           env=env, check=True, capture_output=True)
+            self.instrument(before, after, dict(env, AGENTGEN_PLUGIN_ENABLE="1", MY_OUTPUT_FILE_NAME=str(root / "fixture")))
+            static = json.loads((root / "fixture.staticinfo.json").read_text())
+            api = next(f for f in static["Funcs"] if f.get("name") == "api")
+            self.assertLess(api["end_line"], 9000)
+            jumps = [j for j in static["Jumps"] if j.get("func_index") == api["func_index"]]
+            self.assertTrue(jumps)
+            self.assertTrue(all(l["file"] == str(source) and l["line"] < 9000
+                                for j in jumps for a in j["arms"] for l in a["exclusive_source_lines"]))
 
     def test_invoke_windows_funclet_ir(self):
         # No Windows SDK or runtime is needed to verify EH IR and funclet bundles.

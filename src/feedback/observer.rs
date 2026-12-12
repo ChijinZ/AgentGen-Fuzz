@@ -22,6 +22,8 @@ use super::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Observer {
+    #[serde(default)]
+    pub source_coverage: super::clang_coverage::SourceCoverage,
     pub adg: ADG,
     deopt: Deopt,
     branches: GlobalBranches,
@@ -30,25 +32,49 @@ pub struct Observer {
 
 impl Observer {
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let dump_str = if path.extension().and_then(|s| s.to_str()) == Some("json") { serde_json::to_string(self)? } else { serde_yaml::to_string(self)? };
+        let dump_str = if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            serde_json::to_string(self)?
+        } else {
+            serde_yaml::to_string(self)?
+        };
         crate::refiner::state::atomic_write(path, dump_str.as_bytes())?;
         Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let dump_str = std::fs::read_to_string(path).map_err(|err| eyre::eyre!("Cannot read Observer snapshot {}: {}", path.display(), err))?;
-        if dump_str.trim().is_empty() { eyre::bail!("Observer snapshot is empty: {}", path.display()); }
+        let dump_str = std::fs::read_to_string(path).map_err(|err| {
+            eyre::eyre!("Cannot read Observer snapshot {}: {}", path.display(), err)
+        })?;
+        if dump_str.trim().is_empty() {
+            eyre::bail!("Observer snapshot is empty: {}", path.display());
+        }
         // Legacy observer_final.json contained YAML; JSON is also valid YAML.
-        let observer: Self = serde_yaml::from_str(&dump_str).map_err(|err| eyre::eyre!("Cannot parse Observer snapshot {}: {}", path.display(), err))?;
-        if observer.branches.is_empty() { log::info!("Observer snapshot loaded with empty branch state: {}", path.display()); }
+        let observer: Self = serde_yaml::from_str(&dump_str).map_err(|err| {
+            eyre::eyre!("Cannot parse Observer snapshot {}: {}", path.display(), err)
+        })?;
+        if observer.branches.is_empty() {
+            log::info!(
+                "Observer snapshot loaded with empty branch state: {}",
+                path.display()
+            );
+        }
         Ok(observer)
     }
 
-    pub fn final_snapshot_path(misc: &Path) -> PathBuf { misc.join("observer_final.json") }
+    pub fn final_snapshot_path(misc: &Path) -> PathBuf {
+        misc.join("observer_final.json")
+    }
 
     pub fn find_snapshot(misc: &Path) -> Option<PathBuf> {
-        [Self::final_snapshot_path(misc), misc.join("observer_final.yaml"), misc.join("observer.yaml"), misc.join("observer"), misc.parent()?.join("adgs/observer.yaml")]
-            .into_iter().find(|path| path.is_file())
+        [
+            Self::final_snapshot_path(misc),
+            misc.join("observer_final.yaml"),
+            misc.join("observer.yaml"),
+            misc.join("observer"),
+            misc.parent()?.join("adgs/observer.yaml"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
     }
 
     pub fn get_observer_path(&self) -> Result<PathBuf> {
@@ -59,6 +85,7 @@ impl Observer {
 
     pub fn new(deopt: &Deopt) -> Self {
         Self {
+            source_coverage: Default::default(),
             adg: ADG::default(),
             deopt: deopt.clone(),
             branches: GlobalBranches::new(),
@@ -72,6 +99,7 @@ impl Observer {
 
     pub fn clear_global_branches(&mut self) {
         self.branches.clear();
+        self.source_coverage = Default::default();
     }
 
     pub fn get_adg(&self) -> &ADG {
@@ -120,6 +148,7 @@ impl Observer {
 
     // New branch is the branch triggers a new bucket bitmap of this branch.
     pub fn has_new_branch(&mut self, coverage: &CodeCoverage) -> HashMap<String, Vec<BranchState>> {
+        self.source_coverage.merge(coverage.source_coverage());
         self.branches.has_new(coverage)
     }
 
@@ -201,14 +230,11 @@ impl Observer {
         (minimal_api.to_string(), minimal_cov)
     }
 
-
     pub fn get_api_covered_status(&self) -> HashMap<String, bool> {
         let mut flags: HashMap<String, bool> = HashMap::new();
         for gadget in get_func_gadgets() {
             let func = gadget.get_func_name();
-            let (covered, _total) = self
-                .get_global_branches()
-                .compute_func_branch_status(func);
+            let (covered, _total) = self.get_global_branches().compute_func_branch_status(func);
             flags.insert(gadget.gen_signature(), covered > 0);
         }
         flags

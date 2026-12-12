@@ -19,6 +19,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 #include <sstream>
+#include "llvm/ADT/SmallString.h"
 #include <variant>
 
 using namespace llvm;
@@ -34,8 +35,7 @@ const std::string FuzzEntryFuncName = "LLVMFuzzerTestOneInput";
 using ConditionalJumpInst = std::variant<BranchInst *, SwitchInst *>;
 
 // for branch instruction, the second element is 1 for true, 0 for false
-// for switch instruction, the second element is the case value, and -1 for
-// default case
+// For switches, the second element is the successor/arm index (default = 0).
 using ConditionalInstAndDirection = std::pair<ConditionalJumpInst, int>;
 using ConditionalJumpPath = std::vector<ConditionalInstAndDirection>;
 
@@ -216,12 +216,25 @@ bool canReach(CallGraph &CG, Function *Src, Function *Dst) {
 }
 
 // get maximum line number of the function
+std::string debugFilePath(const DIFile *File) {
+  if (!File) return "";
+  SmallString<256> Path(File->getFilename());
+  if (!sys::path::is_absolute(Path)) {
+    Path = File->getDirectory();
+    sys::path::append(Path, File->getFilename());
+  }
+  sys::path::remove_dots(Path, true);
+  return Path.str().str();
+}
+
 unsigned getMaximumLine(Function &F) {
   unsigned EndLine = 0;
 
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       if (DILocation *Loc = I.getDebugLoc()) {
+        if (debugFilePath(Loc->getFile()) != debugFilePath(F.getSubprogram()->getFile()))
+          continue;
         unsigned Line = Loc->getLine();
         // update
         if (Line > EndLine) {
@@ -299,35 +312,15 @@ void tracePaths(
             TheActualJumpInst = Tmp;
           } else if (std::holds_alternative<SwitchInst *>(TheJumpInst)) {
             SwitchInst *Tmp = std::get<SwitchInst *>(TheJumpInst);
-            if (Direction == -1) {
-              // default case
-              SuccessorOfTheJumpInst =
-                  Tmp->getDefaultDest(); // the default successor
-            } else {
-              // find the successor of the case
-              bool Found = false;
-              for (auto Case : Tmp->cases()) {
-                BasicBlock *CaseBB = Case.getCaseSuccessor();
-                int CaseValue = Case.getCaseValue()
-                                    ->getSExtValue(); // Get case integer value
-                if (CaseValue == Direction) {
-                  SuccessorOfTheJumpInst = CaseBB;
-                  Found = true;
-                  break;
-                }
-              }
-              if (!Found) {
-                // If the case value is not found, we can skip this jump
-                continue;
-              }
-            }
+            SuccessorOfTheJumpInst = Tmp->getSuccessor(Direction);
 
             TheActualJumpInst = Tmp;
           } else {
             llvm_unreachable("Unknown jump instruction type");
           }
           // only record the jumps that dominate the current block
-          if (DT.dominates(SuccessorOfTheJumpInst, BB)) {
+          if (DT.dominates(BasicBlockEdge(TheActualJumpInst->getParent(),
+                                          SuccessorOfTheJumpInst), BB)) {
             NewJumpStack.push_back(Pair);
           }
         }
@@ -366,10 +359,11 @@ void tracePaths(
       if (SI->getDebugLoc()) {
         BasicBlock *DefaultBB = SI->getDefaultDest();
 
+        unsigned ArmID = 0;
         for (auto Case : SI->cases()) {
+          ++ArmID;
           BasicBlock *CaseBB = Case.getCaseSuccessor();
-          int CaseValue =
-              Case.getCaseValue()->getSExtValue(); // Get case integer value
+          int CaseValue = ArmID;
 
           ConditionalJumpPath CasePath = JumpStack;
           if (SI->getDebugLoc().getLine() != 0) {
@@ -384,7 +378,7 @@ void tracePaths(
         ConditionalJumpPath DefaultPath = JumpStack;
         if (SI->getDebugLoc().getLine() != 0) {
           DefaultPath.emplace_back(
-              std::make_pair(SI, -1)); // -1 represents default case
+              std::make_pair(SI, 0)); // arm 0 is default
           tracePaths(DefaultBB, DefaultPath, CallToJumps, Visited, DT);
         } else {
           tracePaths(DefaultBB, DefaultPath, CallToJumps, Visited, DT);
@@ -453,8 +447,9 @@ public:
 
     // void __my_instr_switch_operand(i64 switch_id, i64 value);
     SwitchCallBack =
-        M->getOrInsertFunction("__my_instr_switch_operand", IRB.getVoidTy(),
-                               IRB.getInt64Ty(), IRB.getInt64Ty());
+        M->getOrInsertFunction("__my_instr_switch_arm_v1", IRB.getVoidTy(),
+                               IRB.getInt64Ty(), IRB.getInt32Ty(),
+                               IRB.getInt32Ty(), IRB.getInt64Ty());
 
     // void __my_instr_unknown_condition(i64 branch_id, i8 true_or_false);
     UnknownConditionCallBack =
@@ -469,6 +464,114 @@ public:
     ClangOutputFileName = Tmp != NULL ? Tmp : M->getName().str();
 
     setSortedFunctionsOfTheModule();
+  }
+
+  // Snapshot all facts before API invoke splitting or any callbacks modify CFG.
+  void prepareOriginalCFG() {
+    for (Function *F : SortedFunctionsOfTheModule)
+      if (isInstrumentedFunc(F)) RecordedFunctions.insert(F);
+    for (Function *F : SortedFunctionsOfTheModule) {
+      if (!isInstrumentedFunc(F) || isDriverFunction(F)) continue;
+      DominatorTree DT(*F);
+      DenseMap<BasicBlock *, unsigned> BlockIDs;
+      unsigned Next = 0;
+      for (BasicBlock &BB : *F) BlockIDs[&BB] = Next++;
+      for (BasicBlock &BB : *F) {
+        Instruction *Term = BB.getTerminator();
+        auto *BI = dyn_cast<BranchInst>(Term);
+        auto *SI = dyn_cast<SwitchInst>(Term);
+        if (!SI && (!BI || !BI->isConditional())) continue;
+        RecordedConditionalJumps.insert(Term);
+        Value *Cond = SI ? SI->getCondition() : BI->getCondition();
+        json::Object Info;
+        std::string Kind = "other";
+        if (SI) Kind = "switch";
+        else if (isa<ICmpInst>(Cond)) Kind = "icmp";
+        else if (isa<FCmpInst>(Cond)) Kind = "fcmp";
+        else if (isa<PHINode>(Cond)) Kind = "phi";
+        else if (auto *BO = dyn_cast<BinaryOperator>(Cond)) {
+          if (BO->getOpcode() == Instruction::And || BO->getOpcode() == Instruction::Or ||
+              BO->getOpcode() == Instruction::Xor) Kind = BO->getOpcodeName();
+        }
+        std::string ConditionText;
+        raw_string_ostream ConditionOS(ConditionText);
+        Cond->print(ConditionOS);
+        Info["ir_condition"] = ConditionOS.str();
+        Info["direction_confidence"] = "ir_raw";
+        Info["condition_kind"] = Kind;
+        Info["predicate"] = isa<CmpInst>(Cond)
+            ? CmpInst::getPredicateName(cast<CmpInst>(Cond)->getPredicate()).str() : "";
+        Info["condition_bitwidth"] = Cond->getType()->getScalarSizeInBits();
+        Info["ir_confidence"] = "ir_exact";
+        Info["source_mapping"] = "source_unknown";
+        json::Array Operands;
+        if (!SI && isa<Instruction>(Cond)) {
+          for (Value *Op : cast<Instruction>(Cond)->operands())
+            if (!isa<BasicBlock>(Op)) Operands.push_back(operandSummary(Op));
+        } else Operands.push_back(operandSummary(Cond));
+        Info["operands"] = std::move(Operands);
+        json::Array Arms;
+        for (unsigned S = 0; S < Term->getNumSuccessors(); ++S) {
+          BasicBlock *Succ = Term->getSuccessor(S);
+          unsigned ArmID = SI ? S : (S == 0 ? 1 : 0);
+          json::Object Arm{{"arm_id", ArmID},
+              {"arm_kind", SI ? (S == 0 ? "default" : "case") : (S == 0 ? "true" : "false")},
+              {"raw_direction", ArmID}, {"target_block_id", BlockIDs[Succ]}};
+          if (SI && S) {
+            auto Case = SI->case_begin() + (S - 1);
+            Arm["case_bitwidth"] = Case->getCaseValue()->getBitWidth();
+            Arm["case_value"] = bitPattern(Case->getCaseValue()->getValue());
+          }
+          json::Array Callees;
+          bool HasLocation = false;
+          for (Instruction &I : *Succ) {
+            if (!HasLocation && I.getDebugLoc() && I.getDebugLoc().getLine()) {
+              Arm["target_source"] = json::Object{
+                  {"file", debugFilePath(I.getDebugLoc()->getFile())},
+                  {"line", I.getDebugLoc().getLine()}, {"col", I.getDebugLoc().getCol()}};
+              HasLocation = true;
+            }
+            if (auto *CB = dyn_cast<CallBase>(&I))
+              if (auto *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts()))
+                if (!isIntrinsicFuncName(Callee->getName())) Callees.push_back(Callee->getName().str());
+          }
+          Arm["direct_callees"] = std::move(Callees);
+          std::set<BasicBlock *> Reachable;
+          SmallVector<BasicBlock *, 16> Work{Succ};
+          while (!Work.empty()) {
+            BasicBlock *Current = Work.pop_back_val();
+            if (!Reachable.insert(Current).second) continue;
+            for (auto *Dest : successors(Current)) Work.push_back(Dest);
+          }
+          Arm["reachable_blocks"] = (int64_t)Reachable.size();
+          unsigned Dominated = 0;
+          std::set<std::pair<std::string, unsigned>> Lines;
+          BasicBlockEdge Edge(&BB, Succ);
+          for (BasicBlock &Candidate : *F) {
+            if (!DT.dominates(Edge, &Candidate)) continue;
+            ++Dominated;
+            for (Instruction &I : Candidate) {
+              auto Loc = I.getDebugLoc();
+              if (!Loc || !Loc.getLine()) continue;
+              std::string File = debugFilePath(Loc->getFile());
+              // External inline instructions do not inflate this function's gain.
+              if (File == debugFilePath(F->getSubprogram()->getFile()))
+                Lines.insert({File, Loc.getLine()});
+            }
+          }
+          Arm["edge_dominated_blocks"] = Dominated;
+          json::Array SourceLines;
+          for (const auto &L : Lines)
+            SourceLines.push_back(json::Object{{"file", L.first}, {"line", L.second}});
+          Arm["exclusive_source_lines"] = std::move(SourceLines);
+          Arms.push_back(std::move(Arm));
+        }
+        Info["arms"] = std::move(Arms);
+        OriginalBranchMetadata[Term] = std::move(Info);
+      }
+    }
+    std::unique_ptr<json::Object> Graph(getCallGraphWithConditionalJump());
+    OriginalCallGraph = std::move(*Graph);
   }
 
   void performAPIInvocationInstrumentation() {
@@ -506,7 +609,7 @@ public:
     json::Object Res;
     Res["schema_version"] = 1;
     Res["runtime_abi_version"] = 1;
-    Res["pass_version"] = "1.0.0";
+    Res["pass_version"] = "1.1.0";
     Res["llvm_version"] = LLVM_VERSION_STRING;
     const char *BuildID = getenv("AGENTGEN_INSTRUMENTATION_BUILD_ID");
     // Standalone opt users get a content identity; Executor supplies a unique
@@ -523,7 +626,8 @@ public:
     Res["build_id"] = BuildID && *BuildID ? std::string(BuildID) : Hex.str().str();
     Res["capabilities"] = json::Array{
         "function_hits", "branch_directions", "api_slots", "invoke_apis",
-        "ir_condition", "call_graph", "switch_static"};
+        "ir_condition", "call_graph", "switch_static", "structured_branches",
+        "switch_arms_v1", "edge_exclusive_lines"};
     json::Array APIArray;
 
     std::string Path = ClangOutputFileName + ".staticinfo.json";
@@ -552,7 +656,7 @@ public:
         << "start generating call graph with conditional jump\n";
     clock_t Start = clock();
     json::Object *CallGraphWithConditionalJump =
-        getCallGraphWithConditionalJump();
+        new json::Object(std::move(OriginalCallGraph));
     outs()
         << "[MyPass] "
         << "finish generating call graph with conditional jump, elapsed time: "
@@ -596,6 +700,9 @@ private:
   FunctionCallee UnknownConditionCallBack; // record for unknown condition
   FunctionCallee SwitchCallBack; // record for switch instruction's operands
 
+  std::map<Instruction *, json::Object> OriginalBranchMetadata;
+  json::Object OriginalCallGraph;
+
   UniqueVector<Function *> InvokedAPIFunctions;
   UniqueVector<Instruction *> RecordedConditionalJumps;
   UniqueVector<Function *> RecordedFunctions;
@@ -603,6 +710,29 @@ private:
   UniqueVector<Function *> SortedFunctionsOfTheModule; // sorted functions of
   // the module, used for
   // deterministic output
+
+  static std::string bitPattern(const APInt &Bits) {
+    SmallString<64> Hex;
+    Bits.toString(Hex, 16, false);
+    // Fixed width hex, including leading zeros and non-byte-sized integers.
+    return "0x" + std::string((Bits.getBitWidth() + 3) / 4 - Hex.size(), '0') + Hex.str().str();
+  }
+
+  json::Object operandSummary(Value *V) {
+    Type *Ty = V->getType();
+    json::Object Op{{"type", getTypeString(Ty)},
+                    {"bitwidth", Ty->getScalarSizeInBits()}};
+    if (V->hasName()) Op["debug_name"] = V->getName().str();
+    if (auto *Arg = dyn_cast<Argument>(V)) Op["argument_index"] = Arg->getArgNo();
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      Op["constant_kind"] = "integer";
+      Op["constant_bits"] = bitPattern(CI->getValue());
+    } else if (auto *CF = dyn_cast<ConstantFP>(V)) {
+      Op["constant_kind"] = "float";
+      Op["constant_bits"] = bitPattern(CF->getValueAPF().bitcastToAPInt());
+    }
+    return Op;
+  }
 
   // check if the demangled function name starts with LLVMFuzzerTestOneInput
   bool isDriverFunction(Function *F) {
@@ -722,7 +852,9 @@ private:
                                  unsigned BranchID) {
     // Cast the condition to i8
     Value *TrueOrFalse = IRB.CreateZExtOrBitCast(Condition, IRB.getInt8Ty());
-    if (BinaryOperator *BO = dyn_cast<BinaryOperator>(Condition)) {
+    if (auto *BO = dyn_cast<BinaryOperator>(Condition); BO &&
+        (BO->getOpcode() == Instruction::And || BO->getOpcode() == Instruction::Or ||
+         BO->getOpcode() == Instruction::Xor)) {
       // by recording the opcode, we can know recursively recording the whole
       // operation tree of the condition
 
@@ -735,8 +867,8 @@ private:
       Value *Op1 = BO->getOperand(0);
       Value *Op2 = BO->getOperand(1);
 
-      Value *Op1Value = IRB.CreateZExtOrBitCast(Op1, IRB.getInt64Ty());
-      Value *Op2Value = IRB.CreateZExtOrBitCast(Op2, IRB.getInt64Ty());
+      Value *Op1Value = IRB.CreateZExtOrTrunc(Op1, IRB.getInt64Ty());
+      Value *Op2Value = IRB.CreateZExtOrTrunc(Op2, IRB.getInt64Ty());
 
       // get operand types
       Type *Op1Type = Op1->getType();
@@ -772,8 +904,8 @@ private:
           Op2Value = IRB.CreatePtrToInt(Op2, IRB.getInt64Ty());
         } else {
           // convert operands to i64 with ZExtOrBitCast
-          Op1Value = IRB.CreateZExtOrBitCast(Op1, IRB.getInt64Ty());
-          Op2Value = IRB.CreateZExtOrBitCast(Op2, IRB.getInt64Ty());
+          Op1Value = IRB.CreateZExtOrTrunc(Op1, IRB.getInt64Ty());
+          Op2Value = IRB.CreateZExtOrTrunc(Op2, IRB.getInt64Ty());
         }
 
         // insert callback
@@ -841,22 +973,29 @@ private:
         for (Instruction &I : BB) {
           if (BranchInst *BI = dyn_cast<BranchInst>(&I)) {
             // is a conditional branch and has debug info
-            if (BI->isConditional() && BI->getDebugLoc() &&
-                BI->getDebugLoc().getLine() != 0) {
+            if (BI->isConditional()) {
               unsigned ID = RecordedConditionalJumps.insert(BI);
               IRBuilder<> IRB(BI);
               instrumentBranchCondition(IRB, BI->getCondition(), ID);
             }
           } else if (SwitchInst *SI = dyn_cast<SwitchInst>(&I)) {
             // is a switch instruction and has debug info
-            if (SI->getDebugLoc() && SI->getDebugLoc().getLine() != 0) {
+            if (SI) {
               unsigned ID = RecordedConditionalJumps.insert(SI);
               IRBuilder<> IRB(SI);
               Value *Condition = SI->getCondition(); // get the value of switch
-              Value *ConditionValue = IRB.CreateZExtOrBitCast(
-                  Condition, IRB.getInt64Ty()); // cast the condition to i64
-              IRB.CreateCall(SwitchCallBack,
-                             {IRB.getInt64(ID), ConditionValue});
+              // Compare at the original condition width; the callback records an
+              // unambiguous arm even for i128 switches. Value is diagnostic low bits.
+              Value *Arm = IRB.getInt32(0);
+              unsigned ArmID = 0;
+              for (auto Case : SI->cases()) {
+                ++ArmID;
+                Arm = IRB.CreateSelect(IRB.CreateICmpEQ(Condition, Case.getCaseValue()),
+                                       IRB.getInt32(ArmID), Arm);
+              }
+              Value *Bits = IRB.CreateZExtOrTrunc(Condition, IRB.getInt64Ty());
+              IRB.CreateCall(SwitchCallBack, {IRB.getInt64(ID), Arm,
+                  IRB.getInt32(Condition->getType()->getIntegerBitWidth()), Bits});
             }
           }
         }
@@ -894,10 +1033,10 @@ private:
       assert((isa<BranchInst>(JumpI) || isa<SwitchInst>(JumpI)) &&
           "Recorded conditional jump is not a branch or switch instruction");
 
-      json::Object JumpInfo;
+      json::Object JumpInfo = std::move(OriginalBranchMetadata.at(JumpI));
 
-      unsigned Line = JumpI->getDebugLoc().getLine();
-      unsigned Col = JumpI->getDebugLoc().getCol();
+      unsigned Line = JumpI->getDebugLoc() ? JumpI->getDebugLoc().getLine() : 0;
+      unsigned Col = JumpI->getDebugLoc() ? JumpI->getDebugLoc().getCol() : 0;
 
       Function *ParentFunc = JumpI->getFunction();
       JumpInfo["line"] = Line;
@@ -921,7 +1060,8 @@ private:
         // record the cases of this switch
         json::Array Cases;
         for (auto Case : SI->cases()) {
-          Cases.push_back(Case.getCaseValue()->getSExtValue());
+          if (Case.getCaseValue()->getBitWidth() <= 64)
+            Cases.push_back(Case.getCaseValue()->getSExtValue());
         }
         JumpInfo["cases"] = std::move(Cases);
       }
@@ -1048,6 +1188,7 @@ private:
               SwitchInfo["jump_id"] = ID;
               SwitchInfo["jump_type"] = "switch";
               SwitchInfo["jump_direction"] = Direction;
+              SwitchInfo["arm_id"] = Direction;
               OnePathArray.push_back(std::move(SwitchInfo));
             }
           }
@@ -1113,6 +1254,7 @@ PreservedAnalyses AgentGenInstrumentation::run(Module &M, ModuleAnalysisManager 
         MDNode::get(M.getContext(), MDString::get(M.getContext(), "1")));
     Instrumentor FullI(M, MA);
 
+    FullI.prepareOriginalCFG();
     FullI.dumpIR("before_instr");
     FullI.performAPIInvocationInstrumentation();
     FullI.performFunctionInstrumentation();

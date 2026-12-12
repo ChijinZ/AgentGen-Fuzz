@@ -74,7 +74,12 @@ impl McpToolBackend for TargetMcpBackend {
                     .get("jump_id")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize);
-                let ctx = state.find_nearest_path_for_jump(func_index, query, jump_id)?;
+                let arm_id = args
+                    .get("arm_id")
+                    .and_then(|v| v.as_u64())
+                    .map(u32::try_from)
+                    .transpose()?;
+                let ctx = state.find_nearest_path_for_arm(func_index, query, jump_id, arm_id)?;
                 Ok(serde_json::to_value(ctx)?)
             }
             "query_call_context" => {
@@ -181,6 +186,7 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
                         "type": "integer",
                         "description": "Optional exact branch ID when a function has several frontier targets."
                     },
+                    "arm_id": {"type": "integer", "minimum": 0, "description": "Select a typed switch case/default arm within jump_id."},
                     "query": {
                         "type": "string",
                         "description": "Function name or signature substring if func_index is unknown."
@@ -243,7 +249,8 @@ pub fn list_tools_schema(allow_verify: bool) -> Vec<Value> {
                     "file_path": {"type": "string", "description": "Exact source path from staticinfo."},
                     "line": {"type": "integer"},
                     "col": {"type": "integer"},
-                    "direction": {"type": "integer", "description": "Optional raw LLVM IR direction, 0 or 1; unsupported arms remain unknown."}
+                    "arm_id": {"type": "integer", "minimum": 0, "description": "Per-jump typed arm ID, including switch case/default."},
+                    "direction": {"type": "integer", "description": "Raw LLVM direction; for typed switches use arm_id to distinguish case -1 from default."}
                 }
             }
         }),

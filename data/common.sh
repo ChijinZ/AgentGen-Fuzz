@@ -5,6 +5,9 @@ NC='\033[0m' # No Color
 set -Eeo pipefail
 set -x
 
+# Capture before build functions change the working directory.
+AGENTGEN_BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
 #export MY_LLVM_BIN="/home/jin/disk/llvm/llvm-17/release/INSTALL/bin"
 #export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
 
@@ -237,7 +240,45 @@ function build_custom_fuzzer() {
 
     echo $INSTRUMENTATION_RUNTIME_LIB_PATH
 
+    local agentgen_plugin=${AGENTGEN_LLVM_PLUGIN_PATH:-${AGENTGEN_PASS_PLUGIN:-}}
+    local agentgen_repo=$AGENTGEN_BUILD_REPO
+    local agentgen_candidate
+    if [[ -z "$agentgen_plugin" ]]; then
+        for agentgen_candidate in "$agentgen_repo/llvm-plugin/build/libAgentGenInstrumentation.so" \
+                                  "$agentgen_repo/build/llvm-plugin/libAgentGenInstrumentation.so"; do
+            if [[ -f "$agentgen_candidate" ]]; then
+                agentgen_plugin=$agentgen_candidate
+                break
+            fi
+        done
+    fi
+    local agentgen_mode=${AGENTGEN_INSTRUMENTATION_MODE:-}
+    if [[ -z "$agentgen_mode" ]]; then
+        if [[ -n "$agentgen_plugin" ]]; then agentgen_mode=lto_plugin; else agentgen_mode=legacy_builtin; fi
+    fi
     export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,$INSTRUMENTATION_RUNTIME_LIB_PATH"
+    case "$agentgen_mode" in
+        lto_plugin)
+            [[ -f "$agentgen_plugin" ]] || { echo "Missing AGENTGEN_LLVM_PLUGIN_PATH: $agentgen_plugin" >&2; return 1; }
+            agentgen_plugin=$(realpath "$agentgen_plugin")
+            # Wrappers supply a per-link MY_OUTPUT_FILE_NAME and disable the builtin pass.
+            export AGENTGEN_LLVM_PLUGIN_PATH=$agentgen_plugin
+            export CC="$agentgen_repo/tools/agentgen-clang"
+            export CXX="$agentgen_repo/tools/agentgen-clang++"
+            export ENABLE_MY_INSTRUMENTATION=false
+            export AGENTGEN_PLUGIN_ENABLE=1
+            ;;
+        legacy_builtin)
+            export ENABLE_MY_INSTRUMENTATION=true
+            export AGENTGEN_PLUGIN_ENABLE=0
+            ;;
+        explicit_opt)
+            # Library builds must leave uninstrumented LTO bitcode for Executor's opt pipeline.
+            export ENABLE_MY_INSTRUMENTATION=false
+            export AGENTGEN_PLUGIN_ENABLE=0
+            ;;
+        *) echo "Invalid AGENTGEN_INSTRUMENTATION_MODE: $agentgen_mode" >&2; return 1 ;;
+    esac
     export AR="llvm-ar"
     export RANLIB="llvm-ranlib"
 
@@ -247,7 +288,6 @@ function build_custom_fuzzer() {
     echo $CFLAGS
     echo $CXXFLAGS
 
-    export ENABLE_MY_INSTRUMENTATION="true"
     export ENABLE_DEBUG_INFO="true"
 
     blue_echo $(which ld.lld)
@@ -262,10 +302,14 @@ function build_custom_fuzzer() {
     copy_lib custom
 
     unset ENABLE_BRANCH_INSTRUMENTATION
+    unset ENABLE_MY_INSTRUMENTATION
+    unset AGENTGEN_PLUGIN_ENABLE
     unset ENABLE_DEBUG_INFO
     unset ENABLE_FUNCTION_INSTRUMENTATION
     unset AR
     unset RANLIB
+    export CC=clang
+    export CXX=clang++
 }
 
 function build_aflpp_fuzzer() {
