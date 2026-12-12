@@ -308,17 +308,13 @@ pub fn init_opencode_env() {
     let _ = MODEL_FOR_API_GEN.set(model_for_api_gen);
 }
 
-pub fn init_openai_env() {
+pub fn init_openai_env() -> eyre::Result<()> {
     // Support both the current and historical env var names
     // - OPENAI_MODEL_NAME (preferred)
     // - OPENAI_MODEL (legacy)
     let model = std::env::var("OPENAI_MODEL_NAME")
         .or_else(|_| std::env::var("OPENAI_MODEL"))
-        .unwrap_or_else(|_| {
-            panic!(
-                "OPENAI_MODEL_NAME not set (or legacy OPENAI_MODEL). Either set those env vars, or set PROVIDER=dmx."
-            )
-        });
+        .map_err(|_| eyre::eyre!("set OPENAI_MODEL_NAME or OPENAI_MODEL"))?;
 
     // If not explicitly provided, default API-generation model to the main model.
     let model_for_api_gen = std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| model.clone());
@@ -339,17 +335,29 @@ pub fn init_openai_env() {
         .ok()
         .and_then(|s| s.parse::<String>().ok());
 
-    OPENAI_MODEL_NAME.set(model).unwrap();
-    OPENAI_INPUT_PRICE.set(input_price).unwrap();
-    OPENAI_OUTPUT_PRICE.set(output_price).unwrap();
-    OPENAI_CONTEXT_LIMIT.set(context_limit).unwrap();
-    OPENAI_PROXY_BASE.set(proxy_base).unwrap();
-    MODEL_FOR_API_GEN.set(model_for_api_gen).unwrap();
+    OPENAI_MODEL_NAME
+        .set(model)
+        .map_err(|_| eyre::eyre!("OPENAI_MODEL_NAME already initialized"))?;
+    OPENAI_INPUT_PRICE
+        .set(input_price)
+        .map_err(|_| eyre::eyre!("OPENAI_INPUT_PRICE already initialized"))?;
+    OPENAI_OUTPUT_PRICE
+        .set(output_price)
+        .map_err(|_| eyre::eyre!("OPENAI_OUTPUT_PRICE already initialized"))?;
+    OPENAI_CONTEXT_LIMIT
+        .set(context_limit)
+        .map_err(|_| eyre::eyre!("OPENAI_CONTEXT_LIMIT already initialized"))?;
+    OPENAI_PROXY_BASE
+        .set(proxy_base)
+        .map_err(|_| eyre::eyre!("OPENAI_PROXY_BASE already initialized"))?;
+    MODEL_FOR_API_GEN
+        .set(model_for_api_gen)
+        .map_err(|_| eyre::eyre!("MODEL_FOR_API_GEN already initialized"))?;
+    Ok(())
 }
 
-pub fn init_dmx_env() {
-    let model =
-        std::env::var("DMX_MODEL_NAME").unwrap_or_else(|_| panic!("DMX_MODEL_NAME not set"));
+pub fn init_dmx_env() -> eyre::Result<()> {
+    let model = std::env::var("DMX_MODEL_NAME").map_err(|_| eyre::eyre!("set DMX_MODEL_NAME"))?;
 
     let input_price = std::env::var("DMX_INPUT_PRICE")
         .ok()
@@ -363,20 +371,31 @@ pub fn init_dmx_env() {
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
 
-    DMX_MODEL_NAME.set(model).unwrap();
-    DMX_INPUT_PRICE.set(input_price).unwrap();
-    DMX_OUTPUT_PRICE.set(output_price).unwrap();
-    DMX_CONTEXT_LIMIT.set(context_limit).unwrap();
+    DMX_MODEL_NAME
+        .set(model)
+        .map_err(|_| eyre::eyre!("DMX_MODEL_NAME already initialized"))?;
+    DMX_INPUT_PRICE
+        .set(input_price)
+        .map_err(|_| eyre::eyre!("DMX_INPUT_PRICE already initialized"))?;
+    DMX_OUTPUT_PRICE
+        .set(output_price)
+        .map_err(|_| eyre::eyre!("DMX_OUTPUT_PRICE already initialized"))?;
+    DMX_CONTEXT_LIMIT
+        .set(context_limit)
+        .map_err(|_| eyre::eyre!("DMX_CONTEXT_LIMIT already initialized"))?;
 
     // DMX runs also use MODEL_FOR_API_GEN; default it to the DMX model unless provided.
     let model_for_api_gen =
         std::env::var("MODEL_FOR_API_GEN").unwrap_or_else(|_| get_dmx_model_name());
-    let _ = MODEL_FOR_API_GEN.set(model_for_api_gen);
+    MODEL_FOR_API_GEN
+        .set(model_for_api_gen)
+        .map_err(|_| eyre::eyre!("MODEL_FOR_API_GEN already initialized"))?;
+    Ok(())
 }
 
 /// Initialize LLM provider environment based on PROVIDER environment variable
 /// Defaults to "openai" if PROVIDER is not set
-pub fn init_llm_env() {
+pub fn init_llm_env() -> eyre::Result<()> {
     // Read provider selection from environment.
     //
     // If PROVIDER is not set, prefer DMX when its env is present; otherwise fall back to OpenAI.
@@ -395,16 +414,18 @@ pub fn init_llm_env() {
     };
 
     log::info!("Initializing LLM provider: {}", provider);
-    LLM_PROVIDER.set(provider.clone()).unwrap();
+    LLM_PROVIDER
+        .set(provider.clone())
+        .map_err(|_| eyre::eyre!("LLM_PROVIDER already initialized"))?;
 
     // Initialize the selected provider
     match provider.to_lowercase().as_str() {
         "dmx" => {
-            init_dmx_env();
+            init_dmx_env()?;
             log::info!("DMX provider initialized");
         }
         "openai" => {
-            init_openai_env();
+            init_openai_env()?;
             log::info!("OpenAI provider initialized");
         }
         "opencode" => {
@@ -412,16 +433,12 @@ pub fn init_llm_env() {
             log::info!("OpenCode provider initialized");
         }
         _ => {
-            log::error!(
-                "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
-                provider
-            );
-            panic!(
-                "Unknown provider: {}. Supported: 'openai', 'dmx', 'opencode'",
-                provider
+            eyre::bail!(
+                "Unknown provider: {provider}. Supported providers are openai, dmx and opencode"
             );
         }
     }
+    Ok(())
 }
 
 pub fn get_config() -> RwLockReadGuard<'static, Config> {
@@ -449,19 +466,34 @@ pub fn get_minimize_compile_flag() -> &'static str {
     })
 }
 pub fn parse_config() -> eyre::Result<()> {
-    let config = Config::parse();
-    CONFIG_INSTANCE.set(RwLock::new(config)).unwrap();
+    install_config(Config::parse())
+}
+
+pub(crate) fn parse_refiner_config() -> eyre::Result<()> {
+    use clap::{CommandFactory, FromArgMatches};
+    let matches = Config::command()
+        .name("refiner")
+        .about("Refine existing C/C++ drivers and resume committed stages")
+        .mut_arg("refine_drivers_dir", |arg| arg.required(true))
+        .get_matches();
+    install_config(Config::from_arg_matches(&matches)?)
+}
+
+fn install_config(config: Config) -> eyre::Result<()> {
+    CONFIG_INSTANCE
+        .set(RwLock::new(config))
+        .map_err(|_| eyre::eyre!("configuration already initialized"))?;
     let deopt = Deopt::new(get_library_name())?;
     let data = deopt.get_library_data_dir()?;
     if !data.exists() {
-        eyre::bail!(
-            "Cannot find the entry {} in `data` dir, please prepare it in anvance.",
-            deopt.config.project_name
-        );
+        eyre::bail!("Missing data directory for {}.", deopt.config.project_name);
     }
     let lib = deopt.get_library_build_lib_path()?;
     if !lib.exists() {
-        eyre::bail!("Cannot find the build library {} in `output/build` dir, please build it by build.sh in anvance.", deopt.config.project_name);
+        eyre::bail!(
+            "Missing build library for {}. Run build.sh first.",
+            deopt.config.project_name
+        );
     }
     Ok(())
 }
@@ -470,7 +502,7 @@ use clap::Parser;
 
 use crate::Deopt;
 /// Simple program to greet a person
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, serde::Serialize)]
 #[command(author="Anonymous", name = "LLMFuzzer", version, about="A LLM based Fuzer", long_about = None)]
 pub struct Config {
     /// The target project you decide to fuzz. Available: ["cJSON", "c-ares", "libvpx", "libaom", "libpng", "cre2", "curl", "lcms", "libjpeg-turbo", "libmagic", "libtiff", "sqlite3", "zlib", "libpcap"]
@@ -490,7 +522,7 @@ pub struct Config {
     /// How number of round without new coverage is considered as converge.
     #[arg(long = "fc", default_value = "10")]
     pub fuzz_converge_round: usize,
-    /// The budget of token quota of this execution, default is $5.00.
+    /// Fuzzer token quota budget in USD (default $5). Refiner uses AGENTGEN stage/iteration limits; this flag does not cap Refiner provider spending.
     #[arg(short, long, default_value = "5.00")]
     pub query_budget: f32,
     /// number of cores used to parallely run the fuzzers.
@@ -507,8 +539,8 @@ pub struct Config {
     /// Run condensed fuzzers after the fuzz loop
     #[arg(long, default_value = "false")]
     pub fuzzer_run: bool,
-    /// The path to the directory of refined drivers. Defaultly set to None, meaning disabled. Only used in the refinement phase.
-    #[arg(long, default_value = "None")]
+    /// Input directory, required by refiner.
+    #[arg(long)]
     pub refine_drivers_dir: Option<PathBuf>,
 }
 

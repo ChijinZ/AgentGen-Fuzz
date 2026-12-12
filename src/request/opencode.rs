@@ -253,7 +253,7 @@ pub fn parse_opencode_events(stdout: &str, expect_tool_free: bool) -> Result<Ope
         }
     }
 
-    if replies.is_empty() {
+    if replies.is_empty() && !saw_step_finish {
         return Err(eyre!("OpenCode produced no text reply"));
     }
     if !saw_step_finish {

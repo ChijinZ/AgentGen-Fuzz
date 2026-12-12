@@ -5,7 +5,6 @@ use std::{
 
 use crate::{
     analysis::{adg::ADG, cfg::CFGBuilder},
-    config::CONFIG_INSTANCE,
     deopt::utils::read_sort_dir,
     program::{
         gadget::{get_func_gadgets, FuncGadget},
@@ -21,7 +20,7 @@ use super::{
     clang_coverage::CodeCoverage,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Observer {
     pub adg: ADG,
     deopt: Deopt,
@@ -31,19 +30,29 @@ pub struct Observer {
 
 impl Observer {
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let dump_str = serde_yaml::to_string(self)?;
-        std::fs::write(path, dump_str)?;
+        let dump_str = if path.extension().and_then(|s| s.to_str()) == Some("json") { serde_json::to_string(self)? } else { serde_yaml::to_string(self)? };
+        crate::refiner::state::atomic_write(path, dump_str.as_bytes())?;
         Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let dump_str = std::fs::read_to_string(path)?;
-        let observer: Self = serde_yaml::from_str(&dump_str)?;
+        let dump_str = std::fs::read_to_string(path).map_err(|err| eyre::eyre!("Cannot read Observer snapshot {}: {}", path.display(), err))?;
+        if dump_str.trim().is_empty() { eyre::bail!("Observer snapshot is empty: {}", path.display()); }
+        // Legacy observer_final.json contained YAML; JSON is also valid YAML.
+        let observer: Self = serde_yaml::from_str(&dump_str).map_err(|err| eyre::eyre!("Cannot parse Observer snapshot {}: {}", path.display(), err))?;
+        if observer.branches.is_empty() { log::info!("Observer snapshot loaded with empty branch state: {}", path.display()); }
         Ok(observer)
     }
 
+    pub fn final_snapshot_path(misc: &Path) -> PathBuf { misc.join("observer_final.json") }
+
+    pub fn find_snapshot(misc: &Path) -> Option<PathBuf> {
+        [Self::final_snapshot_path(misc), misc.join("observer_final.yaml"), misc.join("observer.yaml"), misc.join("observer"), misc.parent()?.join("adgs/observer.yaml")]
+            .into_iter().find(|path| path.is_file())
+    }
+
     pub fn get_observer_path(&self) -> Result<PathBuf> {
-        let mut path = PathBuf::from(&self.deopt.get_library_adg_dir()?);
+        let mut path = self.deopt.get_library_misc_dir()?;
         path.push("observer.yaml");
         Ok(path)
     }
@@ -116,13 +125,7 @@ impl Observer {
 
     // Unique branch is the branch that have not been triggered before.
     pub fn has_unique_branch(&mut self, coverage: &CodeCoverage) -> HashMap<String, Vec<Branch>> {
-        let mut config = CONFIG_INSTANCE.get().unwrap().write().unwrap();
-        config.exponent_branch = false;
-        drop(config);
-        let unique_branche_states = self.branches.has_new(coverage);
-        let mut config = CONFIG_INSTANCE.get().unwrap().write().unwrap();
-        config.exponent_branch = true;
-        drop(config);
+        let unique_branche_states = self.branches.has_new_with_mode(coverage, false);
         let mut unique_branches: HashMap<String, Vec<Branch>> = HashMap::new();
         for (func, branch_states) in unique_branche_states {
             let branches: Vec<Branch> = branch_states

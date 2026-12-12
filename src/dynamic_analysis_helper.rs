@@ -1,6 +1,7 @@
+use std::path::Path;
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    cmp::Ordering,
+    collections::{HashMap, HashSet, VecDeque},
     ffi::CString,
     fmt,
     hash::{Hash, Hasher},
@@ -16,7 +17,6 @@ use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
 use strsim::normalized_levenshtein;
-use wait_timeout::ChildExt;
 
 use crate::{
     config::{self, get_library_name},
@@ -31,7 +31,6 @@ use crate::{
 // use memmap::{Mmap, MmapOptions};
 use rand::{random, seq::IteratorRandom};
 use rayon::prelude::*;
-use std::sync::OnceLock;
 
 // they are the constants from instrumentations, should be
 // consistent with the instrumentation code.
@@ -116,7 +115,11 @@ impl fmt::Display for RefineError {
     }
 }
 
-impl std::error::Error for RefineError {}
+impl std::error::Error for RefineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self { RefineError::Io(err) => Some(err), _ => None }
+    }
+}
 
 impl From<io::Error> for RefineError {
     fn from(e: io::Error) -> Self {
@@ -124,82 +127,14 @@ impl From<io::Error> for RefineError {
     }
 }
 
-// A light-weight min-heap wrapper backed by BinaryHeap<Reverse<T>>
-#[derive(Clone, Default, Debug)]
-pub struct MinBinaryHeap<T: Ord>(BinaryHeap<Reverse<T>>);
-
-impl<T: Ord> MinBinaryHeap<T> {
-    pub fn new() -> Self {
-        Self(BinaryHeap::new())
-    }
-
-    pub fn push(&mut self, item: T) {
-        self.0.push(Reverse(item));
-    }
-
-    pub fn pop_min(&mut self) -> Option<T> {
-        self.0.pop().map(|Reverse(x)| x)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<T> Serialize for MinBinaryHeap<T>
-where
-    T: Serialize + Ord,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in self.0.iter() {
-            seq.serialize_element(&item.0)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de, T> Deserialize<'de> for MinBinaryHeap<T>
-where
-    T: Deserialize<'de> + Ord,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let vec: Vec<T> = Vec::deserialize(deserializer)?;
-        let mut heap: BinaryHeap<Reverse<T>> = BinaryHeap::new();
-        for v in vec {
-            heap.push(Reverse(v));
-        }
-        Ok(MinBinaryHeap(heap))
-    }
-}
+mod heap;
+pub use heap::MinBinaryHeap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BottleneckAndDriver {
     pub bottleneck_function: BottleneckFunction,
     pub driver_id: usize,
     pub thought: String,
-}
-
-static GLOBAL_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-fn get_shared_runtime() -> &'static tokio::runtime::Runtime {
-    GLOBAL_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap_or_else(|_| panic!("Unable to build the shared openai runtime."))
-    })
 }
 
 pub fn extract_useful_error_message(s: &str) -> Option<String> {
@@ -379,7 +314,7 @@ pub async fn generate_driver_for_bottleneck(
         request::create_chat_request(vec![system_msg, user_msg], None, None)
             .map_err(|e| RefineError::OpenAI(format!("failed to create chat request: {:?}", e)))?;
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}]generating driver request:\n{}\n=====\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -391,35 +326,23 @@ pub async fn generate_driver_for_bottleneck(
             ChatCompletionRequestMessage::User(msg) => format!("{:?}", msg.content),
             _ => "No content".to_string(),
         },
-    )
-    .map_err(|e| {
-        error!(
-            "fail to write the prompt to file: {:?}, error: {:?}",
-            prompt_record_file, e
-        )
-    });
+    )?;
 
     let llm_result = request::get_chat_response(req)
         .await
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response: String = llm_result.choices[0]
+    let response: String = llm_result.choices.first().ok_or_else(|| RefineError::OpenAI("empty generation response".into()))?
         .message
         .content
         .clone()
         .unwrap_or_default();
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}]generating driver response:\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         response
-    )
-    .map_err(|e| {
-        error!(
-            "fail to write the response to file: {:?}, error: {:?}",
-            prompt_record_file, e
-        )
-    });
+    )?;
 
     let driver_from_llm = serde_json::from_str::<DriverFromLLM>(&response).map_err(|e| {
         RefineError::Serde(format!(
@@ -434,134 +357,7 @@ pub async fn generate_driver_for_bottleneck(
     })
 }
 
-pub fn save_bottleneck_functions(
-    bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
-    misc_dir_path: &PathBuf,
-) {
-    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
-    let file = std::fs::File::create(file_path).unwrap();
-    let writer = std::io::BufWriter::new(file);
-    serde_json::to_writer(writer, bottleneck_functions).unwrap();
-}
-
-pub fn load_bottleneck_functions(misc_dir_path: &PathBuf) -> MinBinaryHeap<BottleneckFunction> {
-    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
-    let file = std::fs::File::open(file_path).unwrap();
-    let reader = std::io::BufReader::new(file);
-    let bottleneck_functions: MinBinaryHeap<BottleneckFunction> =
-        serde_json::from_reader(reader).unwrap();
-    bottleneck_functions
-}
-
-pub fn save_driver_vec(
-    driver_vec_path: &str,
-    driver_vec: &Vec<BottleneckAndDriver>,
-    misc_dir_path: &PathBuf,
-) {
-    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
-    let file = std::fs::File::create(file_path).unwrap();
-    let writer = std::io::BufWriter::new(file);
-    serde_json::to_writer(writer, driver_vec).unwrap();
-}
-
-pub fn load_driver_vec(driver_vec_path: &str, misc_dir_path: &PathBuf) -> Vec<BottleneckAndDriver> {
-    let file_path = misc_dir_path.join(driver_vec_path.to_string() + ".json");
-    let file = std::fs::File::open(file_path).unwrap();
-    let reader = std::io::BufReader::new(file);
-    let driver_vec: Vec<BottleneckAndDriver> = serde_json::from_reader(reader).unwrap();
-    driver_vec
-}
-
-pub fn get_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join(config::NEW_DRIVERS_VEC.to_string() + ".json");
-    return file_path;
-}
-
-pub fn get_api_based_new_driver_vec_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join(config::API_BASED_NEW_DRIVERS_VEC.to_string() + ".json");
-    return file_path;
-}
-
-pub fn get_api_coverage_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join(config::API_COVERAGE_PATH.to_string() + ".json");
-    return file_path;
-}
-
-pub fn get_bottleneck_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join(config::BOTTLENECK_FUNCTIONS.to_string() + ".json");
-    return file_path;
-}
-
-pub fn get_llm_record_file_path(misc_dir_path: &PathBuf) -> PathBuf {
-    let file_path = misc_dir_path.join("llm_record.txt");
-    return file_path;
-}
-
-// A small helper to unify reading/writing intermediate files under the misc directory.
-#[derive(Clone, Debug)]
-pub struct MiscStorage {
-    pub base: PathBuf,
-}
-
-impl MiscStorage {
-    pub fn new(base: PathBuf) -> Self {
-        Self { base }
-    }
-
-    pub fn bottleneck_path(&self) -> PathBuf {
-        get_bottleneck_file_path(&self.base)
-    }
-
-    pub fn api_based_driver_vec_path(&self) -> PathBuf {
-        get_api_based_new_driver_vec_file_path(&self.base)
-    }
-
-    pub fn driver_vec_path(&self) -> PathBuf {
-        get_new_driver_vec_file_path(&self.base)
-    }
-
-    pub fn api_coverage_path(&self) -> PathBuf {
-        get_api_coverage_file_path(&self.base)
-    }
-
-    pub fn llm_record_path(&self) -> PathBuf {
-        get_llm_record_file_path(&self.base)
-    }
-
-    pub fn open_llm_record_append(&self) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.llm_record_path())
-    }
-
-    pub fn save_bottleneck_functions(
-        &self,
-        bottleneck_functions: &MinBinaryHeap<BottleneckFunction>,
-    ) {
-        save_bottleneck_functions(bottleneck_functions, &self.base)
-    }
-
-    pub fn load_bottleneck_functions(&self) -> MinBinaryHeap<BottleneckFunction> {
-        load_bottleneck_functions(&self.base)
-    }
-
-    pub fn save_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
-        save_driver_vec(config::NEW_DRIVERS_VEC, driver_vec, &self.base)
-    }
-
-    pub fn load_driver_vec(&self) -> Vec<BottleneckAndDriver> {
-        load_driver_vec(config::NEW_DRIVERS_VEC, &self.base)
-    }
-
-    pub fn save_api_based_driver_vec(&self, driver_vec: &Vec<BottleneckAndDriver>) {
-        save_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, driver_vec, &self.base)
-    }
-
-    pub fn load_api_based_driver_vec(&self) -> Vec<BottleneckAndDriver> {
-        load_driver_vec(config::API_BASED_NEW_DRIVERS_VEC, &self.base)
-    }
-}
+pub use crate::refiner::storage::MiscStorage;
 
 static FILE_OPEN_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -815,7 +611,7 @@ fn is_easy_to_cover_via_llm(
             bottleneck_function.most_relevant_driver_id,
             &Some("c".to_string()),
         );
-        let rt = get_shared_runtime();
+        let rt = crate::refiner::runtime()?;
         return rt.block_on(
             crate::agentgen::refiner_bridge::evaluate_bottleneck_feasibility_with_opencode(
                 bottleneck_function,
@@ -936,15 +732,12 @@ fn is_easy_to_cover_via_llm(
         )
     });
 
-    let rt = get_shared_runtime();
+    let rt = crate::refiner::runtime()?;
     let llm_result = rt
         .block_on(request::get_chat_response(req))
         .map_err(|e| RefineError::OpenAI(format!("failed to get chat response: {:?}", e)))?;
-    let response: String = llm_result.choices[0]
-        .message
-        .content
-        .clone()
-        .unwrap_or_default();
+    let response = llm_result.choices.first().and_then(|choice|choice.message.content.clone())
+        .filter(|text|!text.trim().is_empty()).ok_or_else(||RefineError::OpenAI("missing response content".into()))?;
 
     let _ = writeln!(
         prompt_record_file,
@@ -1455,140 +1248,8 @@ fn calculate_edit_distance_rate_of_two_names(name1: &str, name2: &str) -> f64 {
     return normalized_levenshtein(name1, name2);
 }
 
-// ================== from OSS FuzzIntrospector ================
-
-#[derive(Debug, Clone)]
-pub struct FuzzIntrospectorFunction {
-    pub source_file: String,
-    pub source_line: u64,
-    pub function_name: String,
-    pub raw_function_name: String,
-    pub function_signature: String,
-    pub runtime_coverage_percent: f64,
-    pub accummulated_complexity: u64,
-    pub para_len: usize,
-    pub is_public: u64,
-    pub is_private: u64,
-}
-
-// https://introspector.oss-fuzz.com/api-doc v1
-pub struct OSSFuzzIntrospector {
-    project_name: String,
-    misc_dir: PathBuf,
-}
-
-impl OSSFuzzIntrospector {
-    pub fn new(project_name: String, misc_dir: PathBuf) -> Self {
-        let inspector = Self {
-            project_name,
-            misc_dir,
-        };
-
-        inspector.save_project_all_functions_info();
-        return inspector;
-    }
-
-    pub fn get_uncovered_function_info(&self) -> Vec<FuzzIntrospectorFunction> {
-        let all_functions: Vec<FuzzIntrospectorFunction> = self.get_all_functions_info();
-        let mut uncovered_functions: Vec<FuzzIntrospectorFunction> = Vec::new();
-        for function in all_functions {
-            if function.runtime_coverage_percent < 0.1 {
-                uncovered_functions.push(function);
-            }
-        }
-        uncovered_functions
-    }
-
-    pub fn get_all_functions_info(&self) -> Vec<FuzzIntrospectorFunction> {
-        let file_path = self.get_all_functions_info_path();
-        let file = match std::fs::File::open(file_path) {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
-        let reader = std::io::BufReader::new(file);
-        let json: serde_json::Value = match serde_json::from_reader(reader) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-        let functions = match json.get("functions").and_then(|v| v.as_array()) {
-            Some(arr) => arr,
-            None => return Vec::new(),
-        };
-        let mut result = Vec::new();
-        for function in functions {
-            let item = (|| -> Option<FuzzIntrospectorFunction> {
-                let debug_summary = function.get("debug_summary")?;
-                let source = debug_summary.get("source")?;
-                let func_signature_elems = debug_summary.get("func_signature_elems")?;
-                let params = func_signature_elems.get("params")?.as_array()?;
-
-                let source_file = source.get("source_file")?.as_str()?.to_string();
-                let source_line = source.get("source_line")?.as_str()?.parse::<u64>().ok()?;
-                let function_name = function.get("function_name")?.as_str()?.to_string();
-                let raw_function_name = function.get("raw_function_name")?.as_str()?.to_string();
-                let function_signature = function.get("function_signature")?.as_str()?.to_string();
-                let runtime_coverage_percent =
-                    function.get("runtime_coverage_percent")?.as_f64()?;
-                let accummulated_complexity = function.get("accummulated_complexity")?.as_u64()?;
-                let is_public = debug_summary.get("is_public")?.as_u64()?;
-                let is_private = debug_summary.get("is_private")?.as_u64()?;
-                let para_len = params.len();
-
-                Some(FuzzIntrospectorFunction {
-                    source_file,
-                    source_line,
-                    function_name,
-                    raw_function_name,
-                    function_signature,
-                    runtime_coverage_percent,
-                    accummulated_complexity,
-                    para_len,
-                    is_public,
-                    is_private,
-                })
-            })();
-
-            if let Some(f) = item {
-                result.push(f);
-            } else {
-                continue;
-            }
-        }
-        result
-    }
-
-    fn get_all_functions_info_path(&self) -> PathBuf {
-        self.misc_dir.join("introspector_all_functions.json")
-    }
-
-    // get json file from
-    // https://introspector.oss-fuzz.com/api/all-functions?project=
-    fn save_project_all_functions_info(&self) {
-        let file_path = self.get_all_functions_info_path();
-
-        if file_path.exists() {
-            info!("all functions info already exists");
-            return;
-        }
-        let start_time = std::time::Instant::now();
-
-        let url = format!(
-            "https://introspector.oss-fuzz.com/api/all-functions?project={}",
-            self.project_name
-        );
-        let client = reqwest::blocking::Client::new();
-        let resp = client.get(url).send().unwrap();
-        let json: serde_json::Value = resp.json().unwrap();
-        let mut file = std::fs::File::create(file_path).unwrap();
-        file.write_all(serde_json::to_string_pretty(&json).unwrap().as_bytes())
-            .unwrap();
-
-        info!(
-            "all functions info is saved, time: {:?}",
-            start_time.elapsed()
-        );
-    }
-}
+mod introspector;
+pub use introspector::{FuzzIntrospectorFunction, OSSFuzzIntrospector};
 
 // ================== from my LLVM instrumentation ===============
 
@@ -1597,6 +1258,8 @@ pub struct MyInstrumentationMonitor {
     pub project_name: String,
     pub misc_dir: PathBuf,
     pub shm_tmp_dir: PathBuf,
+    #[serde(skip)]
+    owned_shm_dir: Option<tempfile::TempDir>,
     /// Track which drivers we've already processed (by content fingerprint).
     /// Old `monitor.json` files load fine due to serde default.
     #[serde(default)]
@@ -1641,36 +1304,58 @@ where
 impl MyInstrumentationMonitor {
     // save self to a file
     pub fn save_to_file(&self, file_path: &PathBuf) {
-        let file: std::fs::File = std::fs::File::create(file_path).unwrap();
-        let writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(writer, self).unwrap();
+        self.try_save_to_file(file_path).expect("save instrumentation monitor");
+    }
+
+    pub fn try_save_to_file(&self, file_path: &Path) -> eyre::Result<()> {
+        crate::refiner::state::atomic_write(file_path, &serde_json::to_vec(self)?)
     }
 
     pub fn load_from_file(file_path: &PathBuf) -> Self {
-        let file: std::fs::File = std::fs::File::open(file_path).unwrap();
-        let reader = std::io::BufReader::new(file);
-        let instrumention_monitor: MyInstrumentationMonitor =
-            serde_json::from_reader(reader).unwrap();
+        Self::try_load_from_file(file_path).expect("load instrumentation monitor")
+    }
 
-        instrumention_monitor
+    pub fn try_load_from_file(file_path: &Path) -> eyre::Result<Self> {
+        // Loading a snapshot never takes ownership of its serialized shm path.
+        Ok(serde_json::from_slice(&std::fs::read(file_path)?)?)
+    }
+
+    pub fn isolate_shm(&mut self) -> eyre::Result<()> {
+        self.isolate_shm_in(Path::new("/dev/shm"))
+    }
+
+    pub fn isolate_shm_in(&mut self, root: &Path) -> eyre::Result<()> {
+        let project: String = self.project_name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let dir = tempfile::Builder::new().prefix(&format!("my_instrumentation_{}_{}_", project, std::process::id())).tempdir_in(root)?;
+        self.shm_tmp_dir = dir.path().to_path_buf();
+        // TempDir removes only the directory created by this owner, including on Drop.
+        self.owned_shm_dir = Some(dir);
+        Ok(())
     }
 
     pub fn new(project_name: String, misc_dir: PathBuf, project_build_dir: PathBuf) -> Self {
-        let static_info = Mutex::new(Self::get_static_info(project_build_dir).unwrap());
+        Self::try_new(project_name, misc_dir, project_build_dir).expect("create instrumentation monitor")
+    }
+
+    pub fn try_new(project_name: String, misc_dir: PathBuf, project_build_dir: PathBuf) -> eyre::Result<Self> {
+        let static_info = Self::get_static_info(project_build_dir)?;
+        Self::from_static_info(project_name, misc_dir, static_info)
+    }
+
+    pub fn from_static_info(project_name: String, misc_dir: PathBuf, static_info: StaticInfoFromInstrumentation) -> eyre::Result<Self> {
         let dynamic_info = Mutex::new(DynamicInfoForAnalysis::default());
-        let shm_tmp_dir = PathBuf::from("/dev/shm/my_instrumentation");
-        if shm_tmp_dir.exists() {
-            std::fs::remove_dir_all(&shm_tmp_dir).unwrap();
-        }
-        std::fs::create_dir_all(&shm_tmp_dir).unwrap();
-        Self {
+        let static_info = Mutex::new(static_info);
+        let mut monitor = Self {
             project_name,
             misc_dir,
-            shm_tmp_dir,
+            shm_tmp_dir: PathBuf::new(),
+            owned_shm_dir: None,
             known_driver_fingerprints: HashSet::new(),
             static_info,
             dynamic_info,
-        }
+        };
+        monitor.isolate_shm()?;
+        Ok(monitor)
     }
 
     pub fn check_if_a_function_covered(&self, function_id: usize) -> bool {
@@ -1717,18 +1402,12 @@ impl MyInstrumentationMonitor {
 
     fn get_dir_for_monitor(&self) -> PathBuf {
         let dir_path: PathBuf = self.misc_dir.join("monitor_normal_fuzz");
-        if !dir_path.exists() {
-            std::fs::create_dir_all(&dir_path).unwrap();
-        }
-        return dir_path;
+        dir_path
     }
 
     fn get_program_dir_for_monitor(&self, program_id: usize) -> PathBuf {
         let dir_path = self.get_dir_for_monitor().join(program_id.to_string());
-        if !dir_path.exists() {
-            std::fs::create_dir_all(&dir_path).unwrap();
-        }
-        return dir_path;
+        dir_path
     }
 
     pub fn get_driver_file_path_for_monitor(
@@ -1771,12 +1450,10 @@ impl MyInstrumentationMonitor {
         return cov_binary_path;
     }
 
-    fn get_normal_run_corpus_dir(&self, program_id: usize) -> PathBuf {
+    fn get_normal_run_corpus_dir(&self, program_id: usize) -> std::io::Result<PathBuf> {
         let corpus_dir = self.get_program_dir_for_monitor(program_id).join("corpus");
-        if !corpus_dir.exists() {
-            std::fs::create_dir_all(&corpus_dir).unwrap();
-        }
-        return corpus_dir;
+        std::fs::create_dir_all(&corpus_dir)?;
+        Ok(corpus_dir)
     }
 
     fn get_driver_instrumented_binary_path(&self, program_id: usize) -> PathBuf {
@@ -1799,250 +1476,57 @@ impl MyInstrumentationMonitor {
     /// In this way, for each driver, we can collect the dynamic information.
     /// Besides, we also collect the coverage for each driver.
     pub fn run_drivers_and_collect_dynamic_info(
-        &mut self,
-        drivers: &[Program],
-        executor: &Executor,
-        deopt: &Deopt,
-        fuzz_time_out: u64,
-    ) {
-        // parallel processing of driver file preparation
-        let driver_paths: Vec<PathBuf> = drivers
-            .par_iter()
-            .map(|program| {
-                let temp_path: PathBuf =
-                    self.get_driver_file_path_for_monitor(program.id, &program.ext);
+        &mut self, drivers: &[Program], executor: &Executor, deopt: &Deopt, fuzz_time_out: u64,
+    ) -> eyre::Result<()> {
+        if self.owned_shm_dir.is_none() { self.isolate_shm()?; }
+        let driver_paths: eyre::Result<Vec<PathBuf>> = drivers.par_iter().map(|program| {
+            let path = self.get_driver_file_path_for_monitor(program.id, &program.ext);
+            let content = format!("{}{}", crate::deopt::utils::format_library_header_strings(deopt), program.serialize());
+            crate::refiner::state::atomic_write(&path, content.as_bytes())?;
+            let mut transformer = Transformer::new(&path, deopt)?;
+            transformer.add_fd_sanitizer()?;
+            transformer.preprocess()?;
+            Ok(path)
+        }).collect();
+        let driver_paths = driver_paths?;
+        let tasks: Vec<_> = drivers.iter().zip(driver_paths.iter()).collect();
+        tasks.par_iter().try_for_each(|(driver, path)| -> eyre::Result<()> {
+            let binary = self.get_driver_normal_binary_path(driver.id);
+            let cov_binary = self.get_driver_cov_binary_path(driver.id);
+            let corpus = self.get_normal_run_corpus_dir(driver.id)?;
+            executor.compile(vec![path], &binary, crate::execution::Compile::FUZZER)?;
+            executor.compile(vec![path], &cov_binary, crate::execution::Compile::COVERAGE)?;
+            let shared_corpus = deopt.get_library_shared_corpus_dir()?;
+            executor.execute_fuzzer_long_term_with_fork(&binary, vec![&corpus, &shared_corpus], fuzz_time_out)?;
+            executor.collect_code_coverage(Some(path), &cov_binary, vec![&corpus, &shared_corpus])?;
+            let source = self.get_driver_cov_profdata_path(driver.id);
+            let dest = deopt.get_seed_coverage_file(driver.id)?;
+            // Keep the previous profile intact until the replacement is durable.
+            crate::refiner::state::atomic_write(&dest, &std::fs::read(&source)?)?;
+            std::fs::remove_file(&source)?;
+            Ok(())
+        })?;
 
-                let mut content: String = String::new();
-                content.push_str(crate::deopt::utils::format_library_header_strings(&deopt));
-                content.push_str(&program.serialize());
-                std::fs::write(&temp_path, content).unwrap();
-
-                if let Ok(mut transformer) = Transformer::new(&temp_path, &deopt) {
-                    match transformer.add_fd_sanitizer() {
-                        Ok(_) => {}
-                        Err(err) => {
-                            error!("failed to add fd sanitizer: {:?}", err);
-                        }
-                    }
-                    match transformer.preprocess() {
-                        Ok(_) => {}
-                        Err(err) => {
-                            error!("failed to preprocess: {:?}", err);
-                        }
-                    }
-                }
-
-                temp_path
-            })
-            .collect();
-
-        // normal execution for all drivers **in parallel**
-        let normal_execution_tasks: Vec<(&Program, &PathBuf)> =
-            drivers.iter().zip(driver_paths.iter()).collect::<Vec<_>>();
-        normal_execution_tasks
-            .par_iter()
-            .for_each(|(driver, driver_path)| {
-                let fuzzer_binary_path: PathBuf = self.get_driver_normal_binary_path(driver.id);
-                let cov_fuzzer_binary_path: PathBuf = self.get_driver_cov_binary_path(driver.id);
-                let corpus_dir: PathBuf = self.get_normal_run_corpus_dir(driver.id);
-
-                executor
-                    .compile(
-                        vec![driver_path],
-                        &fuzzer_binary_path,
-                        crate::execution::Compile::FUZZER,
-                    )
-                    .unwrap();
-
-                executor
-                    .compile(
-                        vec![driver_path],
-                        &cov_fuzzer_binary_path,
-                        crate::execution::Compile::COVERAGE,
-                    )
-                    .unwrap();
-
-                // execute fuzzer for duration timeout.
-                // let res = executor.execute_fuzzer_until_timeout(
-                //     &fuzzer_binary_path,
-                //     vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
-                //     fuzz_time_out,
-                // );
-                let res = executor.execute_fuzzer_long_term_with_fork(
-                    &fuzzer_binary_path,
-                    vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
-                    fuzz_time_out,
-                );
-                if let Err(err) = res {
-                    info!("id: {}, error: {:?}", driver.id, err);
-                } else {
-                    info!("id: {}, normal run success", driver.id);
-                }
-                // collect coverage for this driver, store it in the profdata file
-                info!("collecting coverage for driver: {:?}", driver.id);
-                let start_time = std::time::Instant::now();
-                let cov_res = executor.collect_code_coverage(
-                    Some(driver_path),
-                    &cov_fuzzer_binary_path,
-                    vec![&corpus_dir, &deopt.get_library_shared_corpus_dir().unwrap()],
-                );
-                // the coverage profile data is stored in the "misc/monitor_normal_fuzz/program_id/default.profdata"
-                // we need to move it to the "work/idxxx/default.profdata", so that deopt.get_seed_coverage can find it,
-                // and update_observer_and_queue_and_its_quality works.
-                let current_cov_profdata_path: PathBuf =
-                    self.get_driver_cov_profdata_path(driver.id);
-                if current_cov_profdata_path.exists() {
-                    let old_cov_profdata_path: PathBuf =
-                        deopt.get_seed_coverage_file(driver.id).unwrap();
-                    if old_cov_profdata_path.exists() {
-                        info!(
-                            "update old coverage profile data from {:?} to {:?}",
-                            old_cov_profdata_path, current_cov_profdata_path
-                        );
-                        std::fs::remove_file(&old_cov_profdata_path).unwrap();
-                    } else {
-                        info!(
-                            "old coverage profile data not found, copy from {:?} to {:?}",
-                            current_cov_profdata_path, old_cov_profdata_path
-                        );
-                    }
-                    std::fs::copy(&current_cov_profdata_path, &old_cov_profdata_path).unwrap();
-                    std::fs::remove_file(&current_cov_profdata_path).unwrap();
-                } else {
-                    warn!(
-                        "coverage profile data not found after running driver over a while: {:?}",
-                        current_cov_profdata_path
-                    );
-                }
-
-                if let Err(err) = cov_res {
-                    info!(
-                        "id: {}, error: {:?}, time: {:?}",
-                        driver.id,
-                        err,
-                        start_time.elapsed()
-                    );
-                } else {
-                    info!("id: {}, time: {:?}", driver.id, start_time.elapsed());
-                }
-            });
-        info!("normal execution has done for all drivers");
-
-        // setup the inputs for dynamic analysis
-        let dynamic_info_tasks: Vec<(&Program, PathBuf, PathBuf)> = normal_execution_tasks
-            .iter()
-            .map(|(driver, driver_path)| {
-                let corpus_path = self.get_normal_run_corpus_dir(driver.id);
-                let driver_path_cloned = (*driver_path).clone();
-                (*driver, driver_path_cloned, corpus_path)
-            })
-            .collect();
-
-        // collect dynamic info for all drivers **in parallel**.
-        // it will update self.static_info and self.dynamic_info.
-        // I try best to make sure the lock of them is as short as possible.
-        dynamic_info_tasks
-            .iter()
-            .for_each(|(driver, driver_path, corpus_path)| {
-                // set ENABLE_MY_INSTRUMENTATION=true, ENABLE_DEBUG_INFO=true
-                let env_vars: HashMap<String, String> = vec![
-                    ("ENABLE_MY_INSTRUMENTATION".to_string(), "true".to_string()),
-                    ("ENABLE_DEBUG_INFO".to_string(), "true".to_string()),
-                ]
-                .into_iter()
-                .collect();
-
-                let instrumented_binary_path: PathBuf =
-                    self.get_driver_instrumented_binary_path(driver.id);
-
-                // compile the driver with LTO and custom instrumentation
-                // assume the compilation is successful
-                executor
-                    .compile_with_envs(
-                        vec![driver_path],
-                        &instrumented_binary_path,
-                        crate::execution::Compile::CUSTOM,
-                        env_vars,
-                    )
-                    .unwrap();
-                debug!("successfully compiled the driver: {:?}", driver_path);
-                let static_info_path: PathBuf = self.get_driver_static_info_path(driver.id);
-                let static_info_of_this_driver: StaticInfoFromInstrumentation =
-                    Self::read_static_info_from_file(&static_info_path);
-
-                let mut accumulated_dynamic_info: DynamicInfoFromInstrumentation =
-                    DynamicInfoFromInstrumentation::default();
-
-                // iterate over the corpus, run the binary with each input
-                let input_paths: Vec<PathBuf> = std::fs::read_dir(corpus_path)
-                    .unwrap()
-                    .filter_map(|entry| {
-                        let entry = entry.unwrap();
-                        if entry.path().is_file() {
-                            Some(entry.path())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let dynamic_info_collection: Vec<Option<DynamicInfoFromInstrumentation>> =
-                    input_paths
-                        .into_par_iter()
-                        .map(|input_path| {
-                            let dynamic_info: Option<DynamicInfoFromInstrumentation> =
-                                Self::run_an_input_to_collect_dynamic_info(
-                                    driver.id,
-                                    executor,
-                                    &instrumented_binary_path,
-                                    &input_path,
-                                    self.get_shm_dir(),
-                                );
-                            // accumulated_dynamic_info.merge(&dynamic_info);
-                            // debug!("dynamic info: {:?}", dynamic_info);
-                            dynamic_info
-                        })
-                        .collect();
-                for dynamic_info in dynamic_info_collection.into_iter() {
-                    if dynamic_info.is_some() {
-                        let dynamic_info = dynamic_info.unwrap();
-                        accumulated_dynamic_info.merge(&dynamic_info);
-                    }
-                }
-
-                // for entry in std::fs::read_dir(corpus_path).unwrap() {
-                //     let entry = entry.unwrap();
-                //     if !entry.path().is_file() {
-                //         continue;
-                //     }
-                //     let input_path: PathBuf = entry.path();
-                //     let dynamic_info: DynamicInfoFromInstrumentation =
-                //         Self::run_an_input_to_collect_dynamic_info(
-                //             driver.id,
-                //             executor,
-                //             &instrumented_binary_path,
-                //             &input_path,
-                //             self.get_shm_dir(),
-                //         );
-                //     accumulated_dynamic_info.merge(&dynamic_info);
-                // }
-
-                let mut global_static_info = self.static_info.lock().unwrap(); // lock it
-                let mut global_dynamic_info = self.dynamic_info.lock().unwrap(); // lock it
-
-                let (old_new_func_id_map, old_new_jump_id_map) =
-                    global_static_info.calibrate_and_update_from(&static_info_of_this_driver);
-
-                global_dynamic_info.update_from_dynamic_info(
-                    accumulated_dynamic_info,
-                    &global_static_info,
-                    &old_new_func_id_map,
-                    &old_new_jump_id_map,
-                    driver.id,
-                );
-
-                drop(global_static_info); // unlock it
-                drop(global_dynamic_info); // unlock it
-            });
+        for (driver, path) in tasks {
+            let envs = [("ENABLE_MY_INSTRUMENTATION".to_string(), "true".to_string()), ("ENABLE_DEBUG_INFO".to_string(), "true".to_string())].into_iter().collect();
+            let binary = self.get_driver_instrumented_binary_path(driver.id);
+            executor.compile_with_envs(vec![path], &binary, crate::execution::Compile::CUSTOM, envs)?;
+            let static_path = self.get_driver_static_info_path(driver.id);
+            let static_info: StaticInfoFromInstrumentation = serde_json::from_slice(&std::fs::read(&static_path)?)?;
+            eyre::ensure!(static_info.jumps.len() < MAX_JUMPS_SIZE && static_info.apis.len() < MAX_API_SIZE && static_info.funcs.len() < MAX_FUNCS_SIZE, "instrumentation exceeds shared memory limits");
+            let corpus = self.get_normal_run_corpus_dir(driver.id)?;
+            let inputs = std::fs::read_dir(&corpus)?.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()?;
+            let collected: eyre::Result<Vec<Option<DynamicInfoFromInstrumentation>>> = inputs.into_par_iter().filter(|p| p.is_file()).map(|input| {
+                Self::run_an_input_to_collect_dynamic_info(driver.id, executor, &binary, &input, self.get_shm_dir())
+            }).collect();
+            let mut accumulated = DynamicInfoFromInstrumentation::default();
+            for info in collected?.into_iter().flatten() { accumulated.merge(&info); }
+            let mut global_static = self.static_info.lock().unwrap();
+            let mut global_dynamic = self.dynamic_info.lock().unwrap();
+            let (func_map, jump_map) = global_static.calibrate_and_update_from(&static_info);
+            global_dynamic.update_from_dynamic_info(accumulated, &global_static, &func_map, &jump_map, driver.id);
+        }
+        Ok(())
     }
 
     fn run_an_input_to_collect_dynamic_info(
@@ -2051,27 +1535,24 @@ impl MyInstrumentationMonitor {
         instrumented_binary_path: &PathBuf,
         input_path: &PathBuf,
         tmp_shm_dir_for_dynamic_info: PathBuf,
-    ) -> Option<DynamicInfoFromInstrumentation> {
-        assert!(
-            instrumented_binary_path.exists(),
-            "instrumented binary not found"
-        );
+    ) -> eyre::Result<Option<DynamicInfoFromInstrumentation>> {
+        eyre::ensure!(instrumented_binary_path.exists(), "instrumented binary not found: {}", instrumented_binary_path.display());
 
         match get_available_space(&tmp_shm_dir_for_dynamic_info) {
             Ok(available_space) => {
                 if available_space < (SHM_SIZE * 2) as u64 {
-                    error!("not enough space for dynamic info: {}", available_space);
+                    eyre::bail!("not enough space for dynamic info: {}", available_space);
                 }
             }
             Err(err) => {
-                error!("failed to get available space: {:?}", err);
+                return Err(err.into());
             }
         }
 
         let random_suffix: u128 = random();
         let dynamic_info_path_buf: PathBuf =
             tmp_shm_dir_for_dynamic_info.join(id.to_string() + "-" + &random_suffix.to_string());
-        let mut child: std::process::Child = executor.spawn(
+        let child: std::process::Child = executor.try_spawn(
             &instrumented_binary_path,
             vec!["-runs=1", &input_path.to_str().unwrap()],
             vec![(
@@ -2081,28 +1562,22 @@ impl MyInstrumentationMonitor {
             None,
             None,
             false,
-        );
-        match child.wait_timeout(Duration::from_secs(60)) {
-            Ok(Some(_status)) => {}
-            Ok(None) => {
-                child.kill().unwrap();
-            }
-            Err(err) => {
-                info!("id: {}, input_path: {:?}, error: {:?}", id, input_path, err);
-            }
-        }
+        )?;
+        let result = crate::execution::process::wait_with_output_timeout(child, Duration::from_secs(60))?;
+        eyre::ensure!(!result.timed_out && result.output.status.success(), "instrumented input {} failed (status {}, timeout {}): {}", id, result.output.status, result.timed_out, String::from_utf8_lossy(&result.output.stderr));
         if !dynamic_info_path_buf.exists() {
-            warn!(
-                "id: {}, input_path: {:?}, dynamic info not found",
-                id, input_path
+            debug!(
+                "id: {}, input path: {} exited cleanly without triggering any instrumented API; skipping dynamic info",
+                id,
+                input_path.display()
             );
-            return None;
+            return Ok(None);
         }
         // assert!(dynamic_info_path_buf.exists(), "dynamic info not found");
 
         let start_time = std::time::Instant::now();
         let dynamic_info: DynamicInfoFromInstrumentation =
-            Self::read_dynamic_info_from_file(&dynamic_info_path_buf);
+            Self::try_read_dynamic_info_from_file(&dynamic_info_path_buf)?;
         debug!(
             "id: {}, input path: {}, dynamic info read time: {:?}",
             id,
@@ -2111,26 +1586,20 @@ impl MyInstrumentationMonitor {
         );
 
         // remove the dynamic info file
-        std::fs::remove_file(&dynamic_info_path_buf).unwrap();
+        std::fs::remove_file(&dynamic_info_path_buf)?;
 
-        return Some(dynamic_info);
+        return Ok(Some(dynamic_info));
     }
 
-    fn get_static_info(project_build_dir: PathBuf) -> Option<StaticInfoFromInstrumentation> {
-        let custom_fuzzer_dir = project_build_dir.join("out").join("custom_fuzzer");
-        for entry in std::fs::read_dir(custom_fuzzer_dir).unwrap() {
-            let entry = entry.unwrap();
-            let path: PathBuf = entry.path();
-            if path.is_file() {
-                let file_name = path.file_name().unwrap().to_str().unwrap();
-                if file_name.ends_with(".staticinfo.json") {
-                    let static_info: StaticInfoFromInstrumentation =
-                        Self::read_static_info_from_file(&path);
-                    return Some(static_info);
-                }
+    fn get_static_info(project_build_dir: PathBuf) -> eyre::Result<StaticInfoFromInstrumentation> {
+        let custom_fuzzer_dir = project_build_dir.join("out/custom_fuzzer");
+        for entry in std::fs::read_dir(&custom_fuzzer_dir)? {
+            let path = entry?.path();
+            if path.is_file() && path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".staticinfo.json")) {
+                return Ok(serde_json::from_slice(&std::fs::read(&path)?)?);
             }
         }
-        return Some(StaticInfoFromInstrumentation::default());
+        Ok(StaticInfoFromInstrumentation::default())
     }
 
     pub fn read_static_info_from_file(file_path: &PathBuf) -> StaticInfoFromInstrumentation {
@@ -2168,15 +1637,17 @@ impl MyInstrumentationMonitor {
     // for the branch jumps: mmap[api_id][jump_id][true/false]
     // for the function calls: mmap[api_id][func_id]
     pub fn read_dynamic_info_from_file(file_path: &PathBuf) -> DynamicInfoFromInstrumentation {
-        let file: std::fs::File = std::fs::File::open(file_path).unwrap();
+        Self::try_read_dynamic_info_from_file(file_path).expect("read dynamic instrumentation data")
+    }
+
+    fn try_read_dynamic_info_from_file(file_path: &Path) -> eyre::Result<DynamicInfoFromInstrumentation> {
+        let file: std::fs::File = std::fs::File::open(file_path)?;
         // let mmap: Mmap = unsafe { MmapOptions::new().map(&file).unwrap() }; // this might trigger SIGBUS if the mmap's backing file is not large enough
 
         // we just use normal read instead of mmap
         let mut mmap: Vec<u8> = Vec::new();
         let mut reader = std::io::BufReader::new(file);
-        reader
-            .read_to_end(&mut mmap)
-            .expect("failed to read dynamic info file");
+        reader.read_to_end(&mut mmap)?;
         let mmap_len: usize = mmap.len();
 
         let mut dynamic_info: DynamicInfoFromInstrumentation = Default::default();
@@ -2229,7 +1700,7 @@ impl MyInstrumentationMonitor {
             *count_in_this_func += count as u64;
         }
 
-        return dynamic_info;
+        return Ok(dynamic_info);
     }
 }
 

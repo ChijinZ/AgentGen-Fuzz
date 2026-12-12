@@ -6,7 +6,7 @@ use prompt_fuzz::{
 };
 
 fn main() -> Result<()> {
-    config::init_llm_env();  // Initialize based on PROVIDER env var
+    config::init_llm_env()?;  // Initialize based on PROVIDER env var
     config::parse_config()?;
     init_logger()?;
     let mut fuzzer = Fuzzer::new()?;

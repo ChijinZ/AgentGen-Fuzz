@@ -95,6 +95,10 @@ pub struct ApiGadgetView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageSummaryView {
     pub project: String,
+    #[serde(default)]
+    pub observer_snapshot_status: String,
+    #[serde(default)]
+    pub monitor_snapshot_status: String,
     pub observer_covered_branches: usize,
     pub observer_total_branches: usize,
     pub api_total: usize,
@@ -401,40 +405,31 @@ impl LoadedTargetState {
             let _ = config::CONFIG_INSTANCE.set(std::sync::RwLock::new(cfg));
         }
 
-        let deopt = Deopt::new(target.to_string())?;
+        let mut deopt = Deopt::new(target.to_string())?;
         let misc_dir = deopt.get_library_misc_dir()?;
         let storage = MiscStorage::new(misc_dir.clone());
 
-        let monitor_json = misc_dir.join("monitor.json");
-        let monitor_legacy = misc_dir.join(format!("{}_monitor", target));
-        let monitor = if monitor_json.exists() {
-            Some(MyInstrumentationMonitor::load_from_file(&monitor_json))
-        } else if monitor_legacy.exists() {
-            Some(MyInstrumentationMonitor::load_from_file(&monitor_legacy))
+        let checkpoint = crate::refiner::state::Checkpoint::load_validated(&misc_dir)?;
+        let (monitor, observer) = if let Some(checkpoint) = &checkpoint {
+            let (restored_deopt, monitor, observer) = checkpoint.restore(&misc_dir)?;
+            deopt = restored_deopt;
+            (Some(monitor), Some(observer))
         } else {
-            None
+            let monitor_path = [misc_dir.join("monitor.json"), misc_dir.join(format!("{}_monitor", target))].into_iter().find(|p| p.exists());
+            let monitor = monitor_path.map(|path| MyInstrumentationMonitor::try_load_from_file(&path)).transpose()?;
+            let observer = match Observer::find_snapshot(&misc_dir) {
+                Some(path) => Some(Observer::load_from_path(&path)?),
+                None => { log::info!("Observer snapshot missing in {}", misc_dir.display()); None }
+            };
+            if monitor.is_some() && observer.is_some() { log::warn!("Legacy monitor and Observer have no common checkpoint version; snapshot consistency is unknown"); }
+            (monitor, observer)
         };
-
-        let bottlenecks = if storage.bottleneck_path().exists() {
-            let mut heap: MinBinaryHeap<BottleneckFunction> = storage.load_bottleneck_functions();
-            let mut vec = Vec::new();
-            while let Some(b) = heap.pop_min() {
-                vec.push(b);
-            }
-            vec
-        } else {
-            Vec::new()
-        };
-
-        let observer_final = misc_dir.join("observer_final.json");
-        let observer_default = misc_dir.join("observer");
-        let observer = if observer_final.exists() {
-            Observer::load_from_path(&observer_final).ok()
-        } else if observer_default.exists() {
-            Observer::load_from_path(&observer_default).ok()
-        } else {
-            None
-        };
+        let bottleneck_path = checkpoint.as_ref().and_then(|c| c.committed_path(&misc_dir, &storage.bottleneck_path())).or_else(|| if checkpoint.is_none() && storage.bottleneck_path().exists() { Some(storage.bottleneck_path()) } else { None });
+        let mut bottlenecks = Vec::new();
+        if let Some(path) = bottleneck_path {
+            let mut heap: MinBinaryHeap<BottleneckFunction> = serde_json::from_slice(&std::fs::read(&path)?).map_err(|err| eyre!("Cannot parse bottlenecks {}: {}", path.display(), err))?;
+            while let Some(bottleneck) = heap.pop_min() { bottlenecks.push(bottleneck); }
+        }
 
         Ok(Self {
             deopt,
@@ -600,6 +595,8 @@ impl LoadedTargetState {
 
         CoverageSummaryView {
             project: self.deopt.project_name.clone(),
+            observer_snapshot_status: match &self.observer { None => "missing", Some(observer) if observer.get_global_branches().is_empty() => "empty", Some(_) => "loaded" }.to_string(),
+            monitor_snapshot_status: match &self.monitor { None => "missing", Some(monitor) if monitor.static_info.lock().unwrap().funcs.is_empty() => "empty", Some(_) => "loaded" }.to_string(),
             observer_covered_branches,
             observer_total_branches,
             api_total,

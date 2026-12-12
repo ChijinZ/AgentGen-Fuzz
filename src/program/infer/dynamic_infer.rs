@@ -176,7 +176,7 @@ fn infer_constraint_for_func_by_value(
     let corpus = deopt.get_library_shared_corpus_dir()?;
     executor.compile(vec![&program], &binary, crate::execution::Compile::FUZZER)?;
 
-    let has_err = executor.execute_pool(&binary, &corpus);
+    let has_err = executor.execute_pool(&binary, &corpus)?;
     if let Some(err) = has_err {
         if matches!(err, ProgramError::Hang(_)) {
             let constraint = Constraint::LoopCount(arg_pos);

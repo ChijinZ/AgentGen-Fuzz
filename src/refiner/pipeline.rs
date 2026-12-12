@@ -1,0 +1,537 @@
+use crate::dynamic_analysis_helper::{
+    find_bottleneck_functions, get_max_new_driver_for_uncovered_apis, get_max_refine_iteration,
+    get_new_driver_fuzz_timeout_secs, get_normal_fuzz_timeout_secs,
+    get_useful_bottleneck_threshold, BottleneckAndDriver, BottleneckFunction, MinBinaryHeap,
+    MiscStorage, MyInstrumentationMonitor, OSSFuzzIntrospector, BRANCH_DISTANCE_THRESHOLD,
+};
+use crate::execution::logger::{get_driver_check_history, init_driver_check_history};
+use crate::refiner::coverage::*;
+use crate::refiner::generation::*;
+use crate::refiner::state::{
+    atomic_write, check_and_save_and_update_for_programs, new_run_id, scan_next_seed_id,
+    update_observer_and_queue_and_its_quality, Checkpoint,
+};
+use crate::{
+    config::{self, get_library_name},
+    deopt::Deopt,
+    execution::{logger::init_gtl, Executor},
+    feedback::observer::Observer,
+    init_logger,
+    program::Program,
+};
+use eyre::Result;
+use log::{error, info};
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+
+use super::{
+    drivers::*,
+    error::{read_records, recover_pending, TASKS},
+    persistence::*,
+    providers::*,
+    reporting::*,
+    state::{input_fingerprint, lock_output},
+};
+use crate::execution::logger::restore_driver_check_history;
+use eyre::{ensure, WrapErr};
+use serde_json::{json, Value};
+use std::{fs, time::Instant};
+
+fn stage_begin(label: &str) -> std::time::Instant {
+    info!("✅ [{label}] START");
+    std::time::Instant::now()
+}
+
+fn stage_end(label: &str, start: std::time::Instant) {
+    info!("✅ [{}] END ({}s)", label, start.elapsed().as_secs());
+}
+
+pub fn run() -> Result<()> {
+    config::parse_refiner_config()?;
+    let input = config::get_config()
+        .refine_drivers_dir
+        .clone()
+        .ok_or_else(|| eyre::eyre!("missing --refine-drivers-dir"))?;
+    ensure!(
+        input.is_dir(),
+        "driver directory does not exist: {}",
+        input.display()
+    );
+    init_logger()?;
+    let deopt = Deopt::new(get_library_name())?;
+    let misc = deopt.get_library_misc_dir()?;
+    let _lock = lock_output(&misc)?;
+    let mut settings = json!({
+        "input_fingerprint":input_fingerprint(&input)?,
+        "input":fs::canonicalize(&input)?,
+        "target":get_library_name(),
+        "library_config":deopt.config,
+        "cli":serde_json::to_value(&*config::get_config())?,
+        "useful_bottleneck_threshold":get_useful_bottleneck_threshold(),
+        "max_refine_iterations":get_max_refine_iteration(),
+        "max_new_api_drivers":get_max_new_driver_for_uncovered_apis(),
+        "normal_fuzz_timeout_secs":get_normal_fuzz_timeout_secs(),
+        "new_driver_fuzz_timeout_secs":get_new_driver_fuzz_timeout_secs()
+    });
+    let checkpoint = Checkpoint::load_validated(&misc)?;
+    if let Some(saved) = &checkpoint {
+        ensure!(
+            saved.version == 2,
+            "old checkpoint lacks stage history; use a new output directory"
+        );
+        ensure!(
+            settings
+                .as_object()
+                .is_some_and(|fields| fields.iter().all(|(k, v)| saved.config.get(k) == Some(v))),
+            "checkpoint configuration does not match this run"
+        );
+        if saved.has_completed("complete") {
+            saved.restore_outputs(&misc)?;
+            info!(
+                "Run {} already finished. Summary at {}",
+                saved.run_id,
+                misc.join(SUMMARY).display()
+            );
+            return Ok(());
+        }
+    } else {
+        ensure!(
+            !misc.join("monitor.json").try_exists()?,
+            "found output without a checkpoint; use a new output directory"
+        );
+    }
+    let run_id = checkpoint
+        .as_ref()
+        .map(|c| c.run_id.clone())
+        .unwrap_or_else(new_run_id);
+    run_with_status(&misc, &run_id, checkpoint.is_some(), || {
+        config::init_llm_env()?;
+        settings["provider"] = json!(config::get_llm_provider());
+        settings["api_generation_model"] = json!(config::get_model_for_api_gen());
+        settings["opencode_model"] = json!(config::get_opencode_model());
+        settings["model"] = if config::is_provider_openai() {
+            json!(config::OPENAI_MODEL_NAME.get())
+        } else if config::is_provider_dmx() {
+            json!(config::DMX_MODEL_NAME.get())
+        } else {
+            json!(config::get_opencode_model())
+        };
+        if let Some(saved) = &checkpoint {
+            ensure!(
+                settings == saved.config,
+                "provider settings differ from checkpoint"
+            );
+        }
+        init_gtl();
+        init_driver_check_history();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(config::get_config().cores)
+            .build_global()?;
+        let mut run = Run::open(deopt, &misc, &run_id, settings, checkpoint.as_ref())?;
+        connect()?;
+        run.execute(&input)
+    })
+}
+
+pub fn run_with_status(
+    misc: &Path,
+    run_id: &str,
+    resumed: bool,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let path = misc.join(SUMMARY);
+    let mut status =
+        json!({"schema_version":2,"run_id":run_id,"resumed":resumed,"run_status":"running"});
+    atomic_write(&path, &serde_json::to_vec_pretty(&status)?)?;
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+            let detail = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            Err(eyre::eyre!("refiner panicked: {detail}"))
+        });
+    if let Err(err) = &result {
+        if let Err(e) = recover_pending(&misc.join(TASKS), run_id) {
+            error!("recover task journal: {e:#}");
+        }
+        status["run_status"] = "failed".into();
+        status["error"] = format!("{err:#}").into();
+        if let Err(e) = atomic_write(&path, &serde_json::to_vec_pretty(&status)?) {
+            error!("save failed status: {e:#}");
+        }
+    }
+    result
+}
+
+struct Run<'a> {
+    misc: &'a Path,
+    run_id: &'a str,
+    settings: Value,
+    resume: Option<&'a Checkpoint>,
+    deopt: Deopt,
+    observer: Observer,
+    monitor: MyInstrumentationMonitor,
+    executor: Executor,
+    storage: MiscStorage,
+    log: File,
+    inspector: OSSFuzzIntrospector,
+    progress: Progress,
+}
+
+impl<'a> Run<'a> {
+    fn open(
+        deopt: Deopt,
+        misc: &'a Path,
+        run_id: &'a str,
+        settings: Value,
+        resume: Option<&'a Checkpoint>,
+    ) -> Result<Self> {
+        crate::deopt::utils::get_library_headers(&deopt)?;
+        let storage = MiscStorage::new(misc.to_owned());
+        let (mut deopt, monitor, observer, mut progress) = if let Some(saved) = resume {
+            saved.restore_outputs(misc)?;
+            recover_pending(&misc.join(TASKS), run_id)?;
+            restore_driver_check_history(serde_json::from_slice(&fs::read(misc.join(HISTORY))?)?)?;
+            let (deopt, monitor, observer) = saved.restore(misc)?;
+            (
+                deopt,
+                monitor,
+                observer,
+                serde_json::from_slice(&fs::read(misc.join(PROGRESS))?)?,
+            )
+        } else {
+            let monitor = MyInstrumentationMonitor::try_new(
+                get_library_name(),
+                misc.to_owned(),
+                deopt.get_library_build_dir()?,
+            )?;
+            let observer = Observer::new(&deopt);
+            atomic_write(&misc.join(TASKS), b"[]")?;
+            (deopt, monitor, observer, Progress::default())
+        };
+        deopt.seed_id = scan_next_seed_id(&deopt.get_library_output_dir()?, deopt.seed_id)?;
+        if let Some(saved) = resume {
+            if deopt.seed_id > saved.next_seed_id {
+                progress
+                    .interrupted_ids
+                    .push(saved.next_seed_id..deopt.seed_id);
+            }
+        } else {
+            progress.baseline_kind = if deopt.seed_id > 0 {
+                "fresh_with_historical_artifacts_cumulative"
+            } else {
+                "fresh_cumulative"
+            }
+            .into();
+        }
+        let executor = Executor::new(&deopt)?;
+        let inspector = OSSFuzzIntrospector::new(get_library_name(), misc.to_owned())?;
+        let log = storage.open_llm_record_append()?;
+        Ok(Self {
+            misc,
+            run_id,
+            settings,
+            resume,
+            deopt,
+            observer,
+            monitor,
+            executor,
+            storage,
+            log,
+            inspector,
+            progress,
+        })
+    }
+
+    fn done(&self, stage: &str) -> bool {
+        self.resume.is_some_and(|c| c.has_completed(stage))
+    }
+
+    fn execute(&mut self, input: &Path) -> Result<()> {
+        if !self.done("initial") {
+            self.prepare(input)?;
+        }
+        let api = self.drivers(None)?;
+        if !self.done("api_collected") {
+            self.collect_generated(&api, true)?;
+        }
+        let mut queue = self.bottlenecks()?;
+        let refined = self.drivers(Some(&mut queue))?;
+        if !self.done("refined_collected") {
+            self.collect_generated(&refined, false)?;
+        }
+        self.finish(&refined, api.len())
+    }
+
+    fn checkpoint(&self, stage: &str) -> Result<()> {
+        atomic_write(
+            &self.misc.join(PROGRESS),
+            &serde_json::to_vec(&self.progress)?,
+        )?;
+        let history = get_driver_check_history().export_to_json_string()?;
+        atomic_write(&self.misc.join(HISTORY), history.as_bytes())?;
+        if stage == "api_collected" {
+            atomic_write(&self.misc.join(API_HISTORY), history.as_bytes())?;
+        }
+        commit_checkpoint(
+            stage,
+            self.run_id,
+            &self.settings,
+            &self.deopt,
+            &self.monitor,
+            &self.observer,
+        )
+        .wrap_err_with(|| format!("save {stage} checkpoint"))
+    }
+
+    fn timed(&mut self, name: &str, start: Instant) {
+        stage_end(name, start);
+        self.progress
+            .timings
+            .insert(name.into(), start.elapsed().as_secs());
+    }
+
+    fn prepare(&mut self, input: &Path) -> Result<()> {
+        let start = stage_begin("initial_driver_read");
+        let drivers = extract_drivers_from_dir(input, &mut self.deopt)?;
+        self.timed("initial_driver_read", start);
+        let mut programs = check_and_save_and_update_for_programs(
+            &drivers,
+            &mut self.deopt,
+            &mut self.observer,
+            &self.executor,
+        )?;
+        ensure!(
+            !programs.is_empty(),
+            "no usable drivers in {}",
+            input.display()
+        );
+        self.collect(
+            &mut programs,
+            get_normal_fuzz_timeout_secs(),
+            "initial_dynamic_collection",
+            "before_refine",
+        )?;
+        self.checkpoint("initial")
+    }
+
+    fn collect(
+        &mut self,
+        programs: &mut [Program],
+        timeout: u64,
+        timing: &str,
+        measurement: &str,
+    ) -> Result<()> {
+        let start = stage_begin(timing);
+        self.monitor.run_drivers_and_collect_dynamic_info(
+            programs,
+            &self.executor,
+            &self.deopt,
+            timeout,
+        )?;
+        for driver in programs {
+            update_observer_and_queue_and_its_quality(driver, &mut self.deopt, &mut self.observer)?;
+            self.progress.program_ids.insert(driver.id);
+        }
+        self.timed(timing, start);
+        let (covered, total) = self
+            .observer
+            .get_global_branches()
+            .compute_branch_coverage();
+        let ids = self
+            .progress
+            .program_ids
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        let result = compute_stage_coverage(
+            &self.deopt,
+            &self.executor,
+            &ids,
+            &self.progress.interrupted_ids,
+        );
+        self.progress.record(
+            measurement,
+            CoverageSnapshot::from_result(&result),
+            covered as u64,
+            total as u64,
+        );
+        Ok(())
+    }
+
+    fn collect_generated(&mut self, drivers: &[BottleneckAndDriver], api: bool) -> Result<()> {
+        let mut programs = drivers
+            .iter()
+            .map(|d| Program::load_from_path(&self.deopt.get_succ_seed_path_by_id(d.driver_id)?))
+            .collect::<Result<Vec<_>>>()?;
+        if api {
+            self.collect(
+                &mut programs,
+                get_normal_fuzz_timeout_secs(),
+                "api_based_dynamic_collection",
+                "after_api",
+            )?;
+            self.checkpoint("api_collected")
+        } else {
+            self.collect(
+                &mut programs,
+                get_new_driver_fuzz_timeout_secs(),
+                "refined_driver_run",
+                "after_refine",
+            )?;
+            self.checkpoint("refined_collected")
+        }
+    }
+
+    fn drivers(
+        &mut self,
+        queue: Option<&mut MinBinaryHeap<BottleneckFunction>>,
+    ) -> Result<Vec<BottleneckAndDriver>> {
+        let (stage, timing, path, dir) = if queue.is_none() {
+            (
+                "api_generated",
+                "api_based_driver_generation",
+                self.storage.api_based_driver_vec_path(),
+                config::API_BASED_NEW_DRIVERS_DIR_NAME,
+            )
+        } else {
+            (
+                "refined_generated",
+                "driver_generation",
+                self.storage.driver_vec_path(),
+                config::NEW_DRIVERS_DIR_NAME,
+            )
+        };
+        if self.done(stage) {
+            return Ok(serde_json::from_slice(&fs::read(path)?)?);
+        }
+        let start = stage_begin(timing);
+        let drivers = if let Some(queue) = queue.filter(|q| !q.is_empty()) {
+            generate_drivers_from_bottlenecks(
+                queue,
+                &mut self.deopt,
+                &self.monitor,
+                &self.executor,
+                &mut self.observer,
+                &mut self.log,
+            )?
+        } else {
+            let status = self.observer.get_api_covered_status();
+            let apis = status
+                .iter()
+                .filter(|(_, covered)| !**covered)
+                .map(|(api, _)| api)
+                .collect();
+            generate_drivers_from_uncovered_apis(
+                apis,
+                &mut self.deopt,
+                &self.monitor,
+                &self.executor,
+                &mut self.observer,
+                &mut self.log,
+            )?
+        };
+        atomic_write(&path, &serde_json::to_vec(&drivers)?)?;
+        persist_new_drivers(dir, &drivers, &self.deopt, self.misc)?;
+        self.timed(timing, start);
+        self.checkpoint(stage)?;
+        Ok(drivers)
+    }
+
+    fn bottlenecks(&mut self) -> Result<MinBinaryHeap<BottleneckFunction>> {
+        let path = self.storage.bottleneck_path();
+        if self.done("bottlenecks") {
+            return Ok(serde_json::from_slice(&fs::read(path)?)?);
+        }
+        let start = stage_begin("bottleneck_discovery");
+        let queue = find_bottleneck_functions(
+            &self.inspector,
+            &self.monitor,
+            BRANCH_DISTANCE_THRESHOLD,
+            get_useful_bottleneck_threshold(),
+            &mut self.log,
+        );
+        atomic_write(&path, &serde_json::to_vec(&queue)?)?;
+        self.timed("bottleneck_discovery", start);
+        self.checkpoint("bottlenecks")?;
+        Ok(queue)
+    }
+
+    fn finish(&mut self, new_drivers: &[BottleneckAndDriver], api_count: usize) -> Result<()> {
+        let instrumentation_monitor = &self.monitor;
+        let introspector = &self.inspector;
+        let _ = find_bottleneck_functions(
+            introspector,
+            instrumentation_monitor,
+            BRANCH_DISTANCE_THRESHOLD,
+            get_useful_bottleneck_threshold(),
+            &mut self.log,
+        );
+        // check if the bottleneck functions are covered by the new drivers
+        let mut covered_func_num: u64 = 0;
+        let mut unique_covered_func: HashSet<usize> = HashSet::new();
+        for bottleneck_and_driver in new_drivers.iter() {
+            let bottlneck_function: &BottleneckFunction =
+                &bottleneck_and_driver.bottleneck_function;
+            let is_covered = instrumentation_monitor
+                .check_if_a_function_covered(bottlneck_function.function.func_index);
+            if is_covered {
+                covered_func_num += 1;
+                unique_covered_func.insert(bottlneck_function.function.func_index);
+            }
+        }
+        // compute introspector uncovered coverage after refine
+        let oss_uncovered_functions = introspector.get_uncovered_function_info();
+        let total_oss_uncovered: u64 = oss_uncovered_functions.len() as u64;
+        let mut covered_oss_uncovered: u64 = 0;
+        {
+            let static_info = instrumentation_monitor
+                .static_info
+                .lock()
+                .map_err(|_| eyre::eyre!("monitor lock poisoned"))?;
+            for oss_func in oss_uncovered_functions.iter() {
+                for instr_func in static_info.funcs.iter() {
+                    if crate::dynamic_analysis_helper::is_same_function(instr_func, oss_func) {
+                        if instrumentation_monitor
+                            .check_if_a_function_covered(instr_func.func_index)
+                        {
+                            covered_oss_uncovered += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut summary = self.progress.summary(
+            self.run_id,
+            self.resume.map(|c| c.stage.as_str()),
+            read_records(&self.misc.join(TASKS))?,
+        )?;
+        summary["bottlenecks"] = json!({
+            "covered_count": covered_func_num,
+            "unique_covered_count": unique_covered_func.len(),
+            "new_drivers_count": new_drivers.len(),
+            "api_based_new_drivers_count": api_count,
+            "useful_bottleneck_threshold": get_useful_bottleneck_threshold()
+
+        });
+        summary["introspector_uncovered"] = json!({
+            "covered_count": covered_oss_uncovered,
+            "total_count": total_oss_uncovered
+
+        });
+        self.observer
+            .save_to_path(&Observer::final_snapshot_path(self.misc))?;
+        atomic_write(
+            &self.misc.join(SUMMARY),
+            &serde_json::to_vec_pretty(&summary)?,
+        )?;
+        self.checkpoint("complete")?;
+        get_driver_check_history().print_summary();
+        Ok(())
+    }
+}

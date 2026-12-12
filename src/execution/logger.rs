@@ -453,6 +453,8 @@ pub struct DriverCheckRecord {
 pub struct DriverCheckHistory {
     pub records: Vec<DriverCheckRecord>,
     pub statistics: DriverCheckStatistics,
+    #[serde(default)]
+    pub terminal_checks: std::collections::BTreeMap<usize, DriverCheckRecord>,
 }
 
 /// Statistics summary for driver checks
@@ -473,24 +475,42 @@ impl DriverCheckHistory {
         Self {
             records: Vec::new(),
             statistics: DriverCheckStatistics::default(),
+            terminal_checks: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn count_mut(&mut self, category: &DriverCheckCategory) -> &mut usize {
+        let stats = &mut self.statistics;
+        match category {
+            DriverCheckCategory::Success => &mut stats.success,
+            DriverCheckCategory::SyntaxError => &mut stats.syntax_error,
+            DriverCheckCategory::LinkError => &mut stats.link_error,
+            DriverCheckCategory::ExecutionError => &mut stats.execution_error,
+            DriverCheckCategory::FuzzError => &mut stats.fuzz_error,
+            DriverCheckCategory::CoverageCollectionError => &mut stats.coverage_collection_error,
+            DriverCheckCategory::CoverageNotIncreasedError => {
+                &mut stats.coverage_not_increased_error
+            }
         }
     }
 
     pub fn add_record(&mut self, record: DriverCheckRecord) {
-        self.statistics.total += 1;
-        match record.category {
-            DriverCheckCategory::Success => self.statistics.success += 1,
-            DriverCheckCategory::SyntaxError => self.statistics.syntax_error += 1,
-            DriverCheckCategory::LinkError => self.statistics.link_error += 1,
-            DriverCheckCategory::ExecutionError => self.statistics.execution_error += 1,
-            DriverCheckCategory::FuzzError => self.statistics.fuzz_error += 1,
-            DriverCheckCategory::CoverageCollectionError => {
-                self.statistics.coverage_collection_error += 1
-            }
-            DriverCheckCategory::CoverageNotIncreasedError => {
-                self.statistics.coverage_not_increased_error += 1
+        if self.terminal_checks.is_empty() && !self.records.is_empty() {
+            // Upgrade a legacy history once, before adding new events.
+            let events = std::mem::take(&mut self.records);
+            self.statistics = DriverCheckStatistics::default();
+            for event in events {
+                self.add_record(event);
             }
         }
+        if let Some(previous) = self
+            .terminal_checks
+            .insert(record.program_id, record.clone())
+        {
+            *self.count_mut(&previous.category) -= 1;
+        }
+        *self.count_mut(&record.category) += 1;
+        self.statistics.total = self.terminal_checks.len();
         self.records.push(record);
     }
 
@@ -531,6 +551,19 @@ pub fn add_driver_check_record(record: DriverCheckRecord) {
         let mut history = history.lock().unwrap();
         history.add_record(record);
     }
+}
+
+pub fn restore_driver_check_history(saved: DriverCheckHistory) -> Result<()> {
+    let mut history = DRIVER_CHECK_HISTORY
+        .get()
+        .ok_or_else(|| eyre::eyre!("history not initialized"))?
+        .lock()
+        .map_err(|_| eyre::eyre!("history lock poisoned"))?;
+    *history = DriverCheckHistory::new();
+    for event in saved.records {
+        history.add_record(event);
+    }
+    Ok(())
 }
 
 pub fn get_driver_check_history() -> DriverCheckHistory {

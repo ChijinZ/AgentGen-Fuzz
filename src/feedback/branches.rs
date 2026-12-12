@@ -97,7 +97,7 @@ impl BranchState {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FuncBranches {
     branches: Vec<BranchState>,
 }
@@ -128,7 +128,7 @@ impl FuncBranches {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct GlobalBranches {
     branches: HashMap<String, FuncBranches>,
 }
@@ -177,6 +177,10 @@ impl GlobalBranches {
     }
 
     pub fn has_new(&mut self, coverage: &CodeCoverage) -> HashMap<String, Vec<BranchState>> {
+        self.has_new_with_mode(coverage, get_config().exponent_branch)
+    }
+
+    pub fn has_new_with_mode(&mut self, coverage: &CodeCoverage, exponent_branch: bool) -> HashMap<String, Vec<BranchState>> {
         if self.is_empty() {
             self.init(coverage);
         }
@@ -209,7 +213,7 @@ impl GlobalBranches {
                 continue;
             }
 
-            let has_new = Self::check_branch_states(global_states, &func_states);
+            let has_new = Self::check_branch_states_with_mode(global_states, &func_states, exponent_branch);
             if !has_new.is_empty() {
                 new_branches.insert(func_name.to_string(), has_new);
             }
@@ -229,6 +233,10 @@ impl GlobalBranches {
         global_states: &FuncBranches,
         func_branches: &[BranchState],
     ) -> Vec<BranchState> {
+        Self::check_branch_states_with_mode(global_states, func_branches, get_config().exponent_branch)
+    }
+
+    fn check_branch_states_with_mode(global_states: &FuncBranches, func_branches: &[BranchState], exponent_branch: bool) -> Vec<BranchState> {
         let global_states = global_states.get_branches();
         assert_eq!(global_states.len(), func_branches.len());
 
@@ -237,7 +245,7 @@ impl GlobalBranches {
         for i in 0..branch_len {
             let global_state = &global_states[i];
             let func_state = &func_branches[i];
-            let has_new = global_state.check_new(func_state);
+            let has_new = if exponent_branch { global_state.check_exponential_new(func_state.bucket) } else { global_state.check_absolute_new(func_state.bucket) };
             if has_new {
                 new_branches.push(func_state.clone());
             }

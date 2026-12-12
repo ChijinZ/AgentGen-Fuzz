@@ -1,3 +1,4 @@
+pub mod process;
 pub mod ast;
 pub mod logger;
 pub mod pch;
@@ -34,7 +35,6 @@ use std::{
     time::Duration,
 };
 use sysinfo::System;
-use wait_timeout::ChildExt;
 
 use std::fmt::Write;
 
@@ -139,7 +139,7 @@ impl Executor {
 
         let output = cmd
             .output()
-            .expect("failed to execute the syntax check process");
+            .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
         let success = output.status.success();
         if !success {
             eyre::bail!(
@@ -183,7 +183,7 @@ impl Executor {
 
         let output = cmd
             .output()
-            .expect("failed to execute the syntax check process");
+            .map_err(|err| eyre::eyre!("cannot launch compiler {:?}: {err}", cmd.get_program()))?;
         let success = output.status.success();
         if !success {
             eyre::bail!(
@@ -194,7 +194,11 @@ impl Executor {
         Ok(())
     }
 
-    pub fn spawn<S: AsRef<OsStr> + Debug>(
+    pub fn spawn<S: AsRef<OsStr> + Debug>(&self, binary: &Path, extra_args: Vec<S>, extra_envs: Vec<(S, S)>, current_dir: Option<PathBuf>, stderr: Option<Stdio>, enough_timeout: bool) -> Child {
+        self.try_spawn(binary, extra_args, extra_envs, current_dir, stderr, enough_timeout).expect("unable to spawn the fuzzer")
+    }
+
+    pub fn try_spawn<S: AsRef<OsStr> + Debug>(
         &self,
         binary: &Path,
         extra_args: Vec<S>,
@@ -202,8 +206,10 @@ impl Executor {
         current_dir: Option<PathBuf>,
         stderr: Option<Stdio>,
         enough_timeout: bool,
-    ) -> Child {
+    ) -> Result<Child> {
         let mut exec = Command::new(binary);
+        use std::os::unix::process::CommandExt;
+        exec.process_group(0);
         for arg in &extra_args {
             exec.arg(arg);
         }
@@ -234,9 +240,8 @@ impl Executor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr)
-            .spawn()
-            .expect("unable to spawn the fuzzer");
-        child
+            .spawn()?;
+        Ok(child)
     }
 
     pub fn execute<S: AsRef<OsStr> + Debug>(
@@ -248,75 +253,30 @@ impl Executor {
         stderr: Option<Stdio>,
         enough_timeout: bool,
     ) -> Result<Option<ProgramError>> {
-        let mut child = self.spawn(
-            binary,
-            extra_args,
-            extra_envs,
-            current_dir,
-            stderr,
-            enough_timeout,
-        );
-
-        let timeout = if enough_timeout {
-            crate::config::SANITIZATION_TIMEOUT + 1
-        } else {
-            crate::config::EXECUTION_TIMEOUT + 1
-        };
-        let timeout = Duration::from_secs(timeout + 3);
-        let status_code = match child.wait_timeout(timeout)? {
-            Some(status) => status,
-            None => {
-                child.kill()?;
-                child.wait()?;
-                return Ok(Some(ProgramError::Hang(format!(
-                    "Execute hang!\n Cmd: {child:#?}"
-                ))));
-            }
-        };
-
-        if is_exit_normally(status_code.code()) {
-            return Ok(None);
+        let child = self.try_spawn(binary, extra_args, extra_envs, current_dir, stderr, enough_timeout)?;
+        let timeout = if enough_timeout { crate::config::SANITIZATION_TIMEOUT } else { crate::config::EXECUTION_TIMEOUT };
+        let result = process::wait_with_output_timeout(child, Duration::from_secs(timeout + 4))?;
+        let err_msg = String::from_utf8_lossy(&result.output.stderr).into_owned();
+        if result.timed_out || err_msg.contains("libFuzzer: timeout") {
+            return Ok(Some(ProgramError::Hang(format!("Execute hang: {}\n{}", binary.display(), err_msg))));
         }
-        let mut err_msg = String::new();
-        if let Some(childerr) = child.stderr.take() {
-            err_msg = get_child_err(childerr);
-        }
-        if err_msg.contains("libFuzzer: timeout") {
-            return Ok(Some(ProgramError::Hang(err_msg)));
-        }
+        if is_exit_normally(result.output.status.code()) { return Ok(None); }
         Ok(Some(ProgramError::Execute(err_msg)))
     }
 
-    pub fn execute_pool(&self, binary: &Path, corpus: &Path) -> Option<ProgramError> {
-        let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus).unwrap();
-        let binary = binary.to_path_buf();
-        let first_err: Mutex<Option<ProgramError>> = Mutex::new(None);
+    pub fn execute_pool(&self, binary: &Path, corpus: &Path) -> Result<Option<ProgramError>> {
+        use rayon::prelude::*;
+        let corpus_files = crate::deopt::utils::read_all_files_in_dir(corpus)?;
+        let first_err = Mutex::new(None);
         let stop = AtomicBool::new(false);
-        rayon::scope(|s| {
-            for corpus_file in &corpus_files {
-                let corpus_file = corpus_file.clone();
-                let executor = self.clone();
-                let binary = binary.clone();
-                let stop_ref = &stop;
-                let first_err_ref = &first_err;
-                s.spawn(move |_| {
-                    if stop_ref.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let args = vec![corpus_file.as_os_str()];
-                    let res = executor
-                        .execute(&binary, args, vec![], None, None, false)
-                        .unwrap();
-                    if let Some(err) = res {
-                        if !stop_ref.swap(true, Ordering::SeqCst) {
-                            let mut guard = first_err_ref.lock().unwrap();
-                            *guard = Some(err);
-                        }
-                    }
-                });
+        corpus_files.par_iter().try_for_each(|corpus_file| -> Result<()> {
+            if stop.load(Ordering::SeqCst) { return Ok(()); }
+            if let Some(err) = self.execute(binary, vec![corpus_file.as_os_str()], vec![], None, None, false)? {
+                if !stop.swap(true, Ordering::SeqCst) { *first_err.lock().unwrap() = Some(err); }
             }
-        });
-        first_err.into_inner().unwrap()
+            Ok(())
+        })?;
+        Ok(first_err.into_inner().unwrap())
     }
 
     pub fn execute_fuzzer(&self, fuzzer: &Path, corpus: Vec<&Path>, timeout: u64) -> Result<()> {
@@ -341,14 +301,14 @@ impl Executor {
         // extra_args.push(OsString::from(format!("-detect_leaks=0")));
         // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
-        let mut child = self.spawn(
+        let mut child = process::ReapedChild::new(self.try_spawn(
             fuzzer,
             extra_args,
             vec![],
             None,
             Some(std::fs::File::create(&log_file)?.into()),
             false,
-        );
+        )?);
 
         // let mut cost_time: u64 = 0;
 
@@ -401,7 +361,7 @@ impl Executor {
                         return Ok(());
                     }
                 }
-                Err(e) => eyre::bail!("error attempting to wait: {e}"),
+                Err(e) => return Err(e.into()),
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -438,14 +398,14 @@ impl Executor {
         // extra_args.push(OsString::from(format!("-detect_leaks=0")));
         // let extra_env = vec![(OsString::from("ASAN_OPTIONS"), OsString::from("detect_leaks=0"))];
 
-        let mut child = self.spawn(
+        let mut child = process::ReapedChild::new(self.try_spawn(
             fuzzer,
             extra_args,
             vec![],
             None,
             Some(std::fs::File::create(&log_file)?.into()),
             false,
-        );
+        )?);
 
         // let mut cost_time: u64 = 0;
 
@@ -498,7 +458,7 @@ impl Executor {
                         return Ok(());
                     }
                 }
-                Err(e) => eyre::bail!("error attempting to wait: {e}"),
+                Err(e) => return Err(e.into()),
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -545,22 +505,22 @@ impl Executor {
                 .append(true)
                 .open(&log_file)?;
 
-            let mut child = self.spawn(
+            let mut child = process::ReapedChild::new(self.try_spawn(
                 fuzzer,
                 base_args.clone(),
                 vec![],
                 None,
                 Some(stderr_file.into()),
                 false,
-            );
+            )?);
 
             // monitor this run until it exits or global timeout is reached
             loop {
                 let cost_time = start_time.elapsed().as_secs();
                 if cost_time >= timeout {
                     // time's up; stop this run and return
-                    child.kill().ok();
-                    child.wait().ok();
+                    let _ = child.kill();
+                    child.wait()?;
                     return Ok(());
                 }
 
@@ -572,10 +532,7 @@ impl Executor {
                                 fuzzer,
                                 status.code()
                             );
-                            if let Some(childerr) = child.stderr.take() {
-                                let err_msg = get_child_err(childerr);
-                                log::debug!("Error: {err_msg}");
-                            }
+                            eyre::bail!("fuzzer {} exited with {} (see {})", fuzzer.display(), status, log_file.display());
                         }
                         // break inner loop to restart if time remains
                         break;
@@ -584,9 +541,9 @@ impl Executor {
                         log::trace!("{:?} running.", fuzzer);
                     }
                     Err(e) => {
-                        log::warn!("error attempting to wait: {e}");
-                        // on error, break to restart
-                        break;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e.into());
                     }
                 }
 
@@ -606,22 +563,10 @@ impl Executor {
     ) -> Result<()> {
         let extra_envs = vec![(OsStr::new("LLVM_PROFILE_FILE"), profraw.as_os_str())];
         let extra_args = vec![OsStr::new("-runs=0"), corpus_dir.as_os_str()];
-        let mut child = self.spawn(fuzzer_binary, extra_args, extra_envs, None, None, false);
-        let timeout = std::time::Duration::from_secs(crate::config::EXECUTION_TIMEOUT);
-        let status = match child.wait_timeout(timeout).unwrap() {
-            Some(status) => status.code(),
-            None => {
-                child.kill().unwrap();
-                child.wait().unwrap().code()
-            }
-        };
-        if !is_exit_normally(status) {
-            log::warn!("execute fuzz_cov failed! {fuzzer_binary:?}, {corpus_dir:?}");
-            if let Some(err) = child.stderr.take() {
-                let err_msg = get_child_err(err);
-                log::error!("Error: {err_msg}");
-            }
-        }
+        let child = self.try_spawn(fuzzer_binary, extra_args, extra_envs, None, None, false)?;
+        let result = process::wait_with_output_timeout(child, Duration::from_secs(crate::config::EXECUTION_TIMEOUT))?;
+        eyre::ensure!(!result.timed_out && is_exit_normally(result.output.status.code()),
+            "coverage execution failed: {} (status {}, timeout {}): {}", fuzzer_binary.display(), result.output.status, result.timed_out, String::from_utf8_lossy(&result.output.stderr));
         Ok(())
     }
 
@@ -639,38 +584,15 @@ impl Executor {
         crate::deopt::utils::create_dir_if_nonexist(&profraw_dir)?;
         let corpus_files: Vec<Vec<PathBuf>> = corpus_dirs
             .iter()
-            .map(|dir| crate::deopt::utils::read_sort_dir(dir).expect("read dir should not fial"))
-            .collect();
+            .map(|dir| crate::deopt::utils::read_sort_dir(dir))
+            .collect::<Result<_>>()?;
         let corpus_files: Vec<PathBuf> = corpus_files.concat();
-        let len = corpus_files.len();
-        let binary = fuzzer_binary.to_path_buf();
-        rayon::scope(|s| {
-            for (id, corpus_file) in corpus_files.iter().cloned().enumerate() {
-                let executor = self.clone();
-                let profraw_dir = profraw_dir.clone();
-                let binary = binary.clone();
-                s.spawn(move |_| {
-                    let corpus_name = corpus_file
-                        .file_name()
-                        .expect("file name of corpus file should not be empty")
-                        .to_string_lossy()
-                        .to_string();
-                    let profraw_file: PathBuf = [
-                        PathBuf::from(&profraw_dir),
-                        format!("{corpus_name}.profraw").into(),
-                    ]
-                    .iter()
-                    .collect();
-                    if let Err(e) =
-                        executor.execute_cov_fuzzer(&binary, &corpus_file, &profraw_file)
-                    {
-                        log::error!("execute fuzz_cov failed for {}: {}", corpus_name, e);
-                    } else {
-                        log::trace!("execute fuzz_cov on corpus finished {}/{}", id + 1, len);
-                    }
-                });
-            }
-        });
+        use rayon::prelude::*;
+        corpus_files.par_iter().enumerate().try_for_each(|(index, corpus_file)| -> Result<()> {
+            let corpus_name = corpus_file.file_name().ok_or_else(|| eyre::eyre!("corpus has no file name"))?.to_string_lossy();
+            let profraw_file = profraw_dir.join(format!("{index}-{corpus_name}.profraw"));
+            self.execute_cov_fuzzer(fuzzer_binary, corpus_file, &profraw_file)
+        })?;
 
         let profraws = crate::deopt::utils::read_all_files_in_dir(&profraw_dir)?;
         Self::merge_profdata(&profraws, profdata)?;
@@ -1031,7 +953,7 @@ fn check_clang() -> Result<()> {
     let output = Command::new("clang++")
         .arg("-v")
         .output()
-        .expect("failed to execute the clang check process.");
+        .map_err(|err| eyre::eyre!("cannot launch clang++: {err}"))?;
     if !output.status.success() {
         eyre::bail!("clang does not exist in your environment!");
     }

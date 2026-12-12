@@ -83,7 +83,7 @@ impl Executor {
 
         // Execute the program on each corpus file and check error.
         let corpus = self.deopt.get_library_shared_corpus_dir()?;
-        let has_err = self.execute_pool(&binary_out, &corpus);
+        let has_err = self.execute_pool(&binary_out, &corpus)?;
         time_logger.log("execute")?;
         Ok(has_err)
     }
@@ -312,7 +312,7 @@ impl Executor {
         programs: &[PathBuf],
         _core: usize,
     ) -> Result<Vec<Option<ProgramError>>> {
-        let has_errs: Vec<Option<ProgramError>> = programs
+        let has_errs: Result<Vec<Option<ProgramError>>> = programs
             .par_iter()
             .map(|program| {
                 info!("checking program: {:?}", program);
@@ -356,15 +356,12 @@ impl Executor {
                     ok_result
                 } else {
                     error!("Failed to check program: {:?}, error: {:?}", program, res);
-                    Some(ProgramError::Syntax(
-                        "Something happened and raise error during check_program_is_correct"
-                            .to_string(),
-                    ))
+                    return Err(res.err().unwrap().wrap_err(format!("check program {:?}", program) ));
                 };
-                result_for_return
+                Ok(result_for_return)
             })
             .collect();
-        Ok(has_errs)
+        has_errs
     }
 
     ///Utilize multi-process to check the correctness of programs concurrently with tracking.
@@ -374,7 +371,7 @@ impl Executor {
         programs: &[Program],
         _core: usize,
     ) -> Result<Vec<Option<ProgramError>>> {
-        let has_errs: Vec<Option<ProgramError>> = program_paths
+        let has_errs: Result<Vec<Option<ProgramError>>> = program_paths
             .par_iter()
             .zip(programs.par_iter())
             .map(|(program_path, program)| {
@@ -419,15 +416,12 @@ impl Executor {
                     ok_result
                 } else {
                     error!("Failed to check program: {:?}, error: {:?}", program_path, res);
-                    Some(ProgramError::Syntax(
-                        "Something happened and raise error during check_program_is_correct"
-                            .to_string(),
-                    ))
+                    return Err(res.err().unwrap().wrap_err(format!("check program {}", program_path.display())));
                 };
-                result_for_return
+                Ok(result_for_return)
             })
             .collect();
-        Ok(has_errs)
+        has_errs
     }
 
     // Evolving the fuzzing corpus by finding the new coverage corpus files and merge them in shared corpus.
@@ -507,7 +501,7 @@ impl Executor {
             let corpus = self.deopt.get_library_shared_corpus_dir()?;
             let work_seed_path = self.deopt.get_work_seed_by_id(seed_id)?;
             let binary_out = work_seed_path.with_extension("out");
-            let has_err = self.execute_pool(&binary_out, &corpus);
+            let has_err = self.execute_pool(&binary_out, &corpus)?;
             if let Some(err_msg) = has_err {
                 log::warn!("seed: {} is rechecked as Error!", seed_id);
                 let seed = self.deopt.get_seed_path_by_id(seed_id)?;

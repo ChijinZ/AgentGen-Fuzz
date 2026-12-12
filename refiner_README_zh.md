@@ -19,8 +19,6 @@ cargo build --release
 ```
 export OPENAI_API_KEY="<your_openai_api_key>"
 export OPENAI_MODEL_NAME="gpt-5-mini"
-export https_proxy=TODO
-export http_proxy=TODO
 export RUST_BACKTRACE=1
 export PATH="/root/llvm-17/release/INSTALL/bin:$PATH"
 export INSTRUMENTATION_RUNTIME_LIB_PATH="/root/llm_solver/target/release/libinstrument_runtime.so"
@@ -45,11 +43,7 @@ bash build.sh
 
 #### 运行
 
-如果有上次的运行，可以删除 `output/lcms/` 来删除上次的运行产物。
-
-```
-rm -r output/lcms/
-```
+保留现有输出目录即可断点续跑。要从头开始，请先将旧输出目录移到其他位置。
 
 运行命令：
 
@@ -61,7 +55,7 @@ rm -r output/lcms/
 - `--refine-drivers-dir`：已有 drivers 的目录（每个 driver 内包含 `LLVMFuzzerTestOneInput`）。
 - `-c, --cores`：并发使用的 CPU 核数（如 `-c=122`，按机器资源调整）。
 
-一次完整运行通常约 6 小时。生成的所有东西在`output/lcms/`下。生成的待精炼 drivers 路径：`misc/new_driver_vec.json`；精炼前后覆盖率汇总：`misc/refiner_summary.json`。
+一次完整运行通常约 6 小时。生成的所有东西在`output/lcms/`下。生成的待精炼 drivers 路径：`misc/new_drivers_vec.json`；精炼前后覆盖率汇总：`misc/refiner_summary.json`。
 
 ### 技术细节
 
@@ -100,25 +94,34 @@ rm -r output/lcms/
 6) 汇总
    - 写入 `misc/refiner_summary.json`（各阶段计时、精炼前后覆盖、瓶颈覆盖数据）与 `misc/observer_final.json`。
 
-#### 可调控制项
+#### 运行时配置
 
-以下在 `src/dynamic_analysis_helper.rs` 中定义，修改后需重新构建：
+下列环境变量在启动时读取。时间单位为秒。使用 `-c` 设置 Rayon 线程数。
+`--query-budget` 仅适用于 fuzzer 入口，Refiner 没有按费用停止的机制。
 
-- `NORMAL_FUZZ_TIME_OUT`（默认 2 小时）：初始动态信息采集阶段的 fuzz 时长。
-- `NEW_DRIVER_FUZZ_TIME_OUT`（默认 2 小时）：新生成 driver 的运行时长。
-- `MAX_REFINE_ITERATION`（默认 10）：每个瓶颈函数的 LLM 精炼最大迭代次数。
-- `BRANCH_DISTANCE_THRESHOLD`（默认 3）：作为“接近可达”判定的分支距离阈值。
-- `USEFUL_BOTTLENECK_THRESHOLD`（默认 40）：认为值得追求的瓶颈函数数量阈值。
+| 环境变量 | 默认值 |
+| --- | ---: |
+| AGENTGEN_NORMAL_FUZZ_TIMEOUT_SECS | 7200 |
+| AGENTGEN_NEW_DRIVER_FUZZ_TIMEOUT_SECS | 21600 |
+| AGENTGEN_MAX_REFINE_ITERATION | 10 |
+| AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD | 40 |
+| AGENTGEN_MAX_NEW_DRIVER_FOR_UNCOVERED_APIS | 30 |
 
-#### 运行时选项
+### 检查点与恢复
 
-- `-c, --cores`：全局 Rayon 线程池并行度。
-- `OPENAI_*` 环境变量：最少需要 `OPENAI_API_KEY` 与 `OPENAI_MODEL_NAME`。
-- 代理：如需翻墙访问 OpenAI，可设置 `https_proxy`/`http_proxy`。
+同一输出目录同时只能有一个写入进程。每个阶段结束后，Refiner 原子发布
+`misc/refiner_checkpoint.json`。版本 2 记录输入指纹、配置、阶段、下一个程序编号和文件校验值。
+`misc/checkpoints/` 保存不可变快照，源文件和覆盖率文件按内容去重。请保留整个检查点目录。
 
-#### 注意事项
+- 使用相同的输入、目标、配置和模型重启。程序会校验已提交的文件，修复工作副本并跳过已完成的阶段。中断时留下的程序编号不会重用。
+- 最终阶段已经提交时，重启会直接恢复原有汇总，不连接模型服务。已提交的阶段耗时、覆盖率和检查历史保存在快照中。
+- 旧版快照仍可通过分析接口读取。版本 1 检查点和没有清单的历史运行缺少阶段信息，无法直接续跑。请保留原目录，在新的输出目录中开始新运行。
+- `refiner_tasks.json` 记录每次派发。任务从 `Pending` 转为 `Produced`、`NoResult`、`Failed` 或 `Cancelled`。恢复时，未收到结果的任务标为 `Cancelled`，重试单独计数。
+- `refiner_summary.json` 中的 `partial` 表示存在失败或取消的任务，或有指标缺失。缺失值为 `null`，实测零值为 `0`。运行出错时会尽可能写入 `failed` 和错误原因。
+- `observer_final.json` 使用 JSON。读取时兼容旧版 YAML 快照。检查历史保留所有事件，汇总按程序的最后一次检查计数。
 
-- 可通过降低 `NORMAL_FUZZ_TIME_OUT`、`NEW_DRIVER_FUZZ_TIME_OUT` 或 `MAX_REFINE_ITERATION` 来缩短总时长，但可能牺牲覆盖率。
-- 提高 `-c` 会增加并发与系统负载，请结合机器资源选择。
+离线回归测试使用临时目录和模拟数据，无需模型服务。
 
-
+~~~sh
+cargo test --locked --offline --test refiner
+~~~

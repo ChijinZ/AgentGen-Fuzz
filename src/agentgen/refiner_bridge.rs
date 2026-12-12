@@ -1,6 +1,6 @@
 use std::{io::Write, path::PathBuf};
 
-use log::{error, info, warn};
+use log::{info, warn};
 use serde::Deserialize;
 
 use crate::{
@@ -131,12 +131,12 @@ pub async fn evaluate_bottleneck_feasibility_with_opencode(
             .unwrap_or("(caller source unavailable)"),
     );
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}][opencode:pick_branch] request:\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         user_prompt
-    );
+    )?;
 
     let opts = OpenCodeOptions::agentic_readonly(
         "agentgen-pick-branch",
@@ -149,14 +149,14 @@ pub async fn evaluate_bottleneck_feasibility_with_opencode(
         .await
         .map_err(|e| RefineError::OpenAI(format!("OpenCode pick_branch failed: {}", e)))?;
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}][opencode:pick_branch] response (tools={:?}, {:.1}s):\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         resp.tool_calls,
         resp.elapsed_secs,
         resp.text
-    );
+    )?;
 
     let json_str = extract_json_payload(&resp.text).ok_or_else(|| {
         RefineError::Serde(format!(
@@ -302,13 +302,12 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
          then output ONLY the JSON object {\"driver\": \"...\", \"thought\": \"...\"}.",
     );
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}][opencode:driver_gen] request:\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         user_prompt
-    )
-    .map_err(|e| error!("fail to write opencode prompt to file: {:?}", e));
+    )?;
 
     let opts = OpenCodeOptions::agentic_readonly(
         "agentgen-driver-refiner",
@@ -322,15 +321,14 @@ pub async fn generate_driver_for_bottleneck_with_opencode(
         .await
         .map_err(|e| RefineError::OpenAI(format!("OpenCode driver generation failed: {}", e)))?;
 
-    let _ = writeln!(
+    writeln!(
         prompt_record_file,
         "[{}][opencode:driver_gen] response (tools={:?}, {:.1}s):\n{}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         resp.tool_calls,
         resp.elapsed_secs,
         resp.text
-    )
-    .map_err(|e| error!("fail to write opencode response to file: {:?}", e));
+    )?;
 
     info!(
         "OpenCode driver_gen completed for {} in {:.1}s (tool_calls={})",

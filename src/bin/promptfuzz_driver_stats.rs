@@ -8,7 +8,7 @@ use prompt_fuzz::{
 
 fn main() -> Result<()> {
     // Initialize config and logger
-    config::init_llm_env(); // Initialize based on PROVIDER env var
+    config::init_llm_env()?; // Initialize based on PROVIDER env var
     config::parse_config()?;
     init_logger()?;
 

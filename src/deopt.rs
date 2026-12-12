@@ -235,8 +235,9 @@ impl Deopt {
         has_new: bool,
     ) -> Result<()> {
         if has_new {
-            self.update_seed_unique_branches(coverage);
+            self.update_seed_unique_branches(coverage)?;
             self.save_program(&program)?;
+            self.seed_queue.retain(|seed| seed.id != program.id);
             self.seed_queue.push_back(program);
         } else {
             self.save_succ_program(&program)?;
@@ -245,15 +246,16 @@ impl Deopt {
     }
 
     // Update the quality (especially the unique branches) of seeds in prompt queue according the incoming new code coverage.
-    pub fn update_seed_unique_branches(&mut self, coverage: &CodeCoverage) {
+    pub fn update_seed_unique_branches(&mut self, coverage: &CodeCoverage) -> Result<()> {
         log::debug!("Update prompt queue according the incoming code coverage");
         let coming_branches = Observer::get_program_branches(coverage, self);
         for seed in self.seed_queue.iter_mut() {
             seed.update_unique_branches(&coming_branches);
         }
         for seed in self.seed_queue.iter() {
-            self.save_program(seed).unwrap();
+            self.save_program(seed)?;
         }
+        Ok(())
     }
 
     pub fn get_deopt_serialize_path(&self) -> Result<PathBuf> {
@@ -1061,7 +1063,7 @@ mod tests {
         // load the second seed
         let seed_id_1 = 55;
         let coverage = deopt.get_seed_coverage(seed_id_1)?;
-        deopt.update_seed_unique_branches(&coverage);
+        deopt.update_seed_unique_branches(&coverage)?;
         Ok(())
     }
 }

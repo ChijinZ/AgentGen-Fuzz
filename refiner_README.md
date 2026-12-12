@@ -21,8 +21,6 @@ Run the following commands (Docker paths shown):
 ```
 export OPENAI_API_KEY="<your_openai_api_key>"
 export OPENAI_MODEL_NAME="gpt-5-mini"
-export https_proxy=TODO
-export http_proxy=TODO
 export RUST_BACKTRACE=1
 export PATH="/root/llvm-17/release/INSTALL/bin:$PATH"
 export INSTRUMENTATION_RUNTIME_LIB_PATH="/root/llm_solver/target/release/libinstrument_runtime.so"
@@ -49,11 +47,7 @@ After that, the built target will appear under `output/build`. In the provided D
 
 #### Run
 
-To reset from a previous run, remove the target's output directory:
-
-```
-rm -r output/lcms/
-```
+Keep the output directory to resume a run. Move it aside before starting a fresh run.
 
 Run from the repo root:
 
@@ -66,7 +60,7 @@ Run from the repo root:
 - `-c, --cores`: number of CPU cores to utilize (e.g., `-c=122`). Tune per your machine.
 
 Typical end-to-end runtime is about 6 hours. All artifacts are written under `output/lcms/`.
-Key results: `misc/new_driver_vec.json` (newly generated drivers and their bottlenecks) and
+Key results: `misc/new_drivers_vec.json` (newly generated drivers and their bottlenecks) and
 `misc/refiner_summary.json` (coverage before/after and timings).
 
 #### What refiner produces
@@ -75,7 +69,7 @@ All per-target outputs are placed under `output/<target>/misc` and adjacent per-
 
 - `misc/llm_record.txt`: prompts and responses used during refined driver generation.
 - `misc/bottleneck_functions.json`: the prioritized queue of uncovered “bottleneck” functions.
-- `misc/new_driver_vec.json`: the set of newly generated drivers and their associated bottlenecks.
+- `misc/new_drivers_vec.json`: the set of newly generated drivers and their associated bottlenecks.
 - `misc/refiner_summary.json`: timing and coverage summary of the run.
 - `misc/observer_final.json`: final coverage observer snapshot.
 - `seeds/succ/*` and `seeds/err/*`: saved drivers that compiled/executed successfully or failed, respectively.
@@ -120,40 +114,66 @@ The process is resumable: if monitor/state files exist, refiner loads them and s
 6) Summarize
    - Writes `refiner_summary.json` with per-phase timings, before/after coverage, and bottleneck coverage statistics; writes `observer_final.json`.
 
-#### Tuning knobs and controls
+#### Runtime configuration
 
-Most time/iteration limits are compile-time constants defined in `src/dynamic_analysis_helper.rs`. Modify and rebuild to change them:
+Refiner reads these environment variables at startup. Timeouts are in seconds.
+Use `-c` to set the number of Rayon threads.
 
-- `NORMAL_FUZZ_TIME_OUT` (default: 2h)
-  - Duration of the initial fuzz run per usable driver during dynamic info collection.
+| Variable | Default |
+| --- | ---: |
+| AGENTGEN_NORMAL_FUZZ_TIMEOUT_SECS | 7200 |
+| AGENTGEN_NEW_DRIVER_FUZZ_TIMEOUT_SECS | 21600 |
+| AGENTGEN_MAX_REFINE_ITERATION | 10 |
+| AGENTGEN_USEFUL_BOTTLENECK_THRESHOLD | 40 |
+| AGENTGEN_MAX_NEW_DRIVER_FOR_UNCOVERED_APIS | 30 |
 
-- `NEW_DRIVER_FUZZ_TIME_OUT` (default: 2h)
-  - Duration for running newly generated refined drivers to consolidate their coverage.
+## Checkpoints, snapshots and reporting
 
-- `MAX_REFINE_ITERATION` (default: 10)
-  - Maximum LLM refinement iterations per bottleneck function.
+Refiner publishes `misc/refiner_checkpoint.json` atomically after each committed
+stage. The manifest records a run ID, stage, next seed ID, input/configuration
+fingerprints and checksummed artifacts in immutable `misc/checkpoints/`
+generations. Resume validates the whole generation and scans existing output
+files and work directories before allocating IDs, including files left by an
+interrupted, uncommitted stage. Configuration/input mismatches and incomplete or
+corrupt generations are errors. Only one writer can own the output directory.
 
-- `BRANCH_DISTANCE_THRESHOLD` (default: 3)
-  - How close a function must be (in uncovered jumps) to be considered reachable.
+Version 2 stores stage measurements, timings, check history, the task journal,
+and cached input data. Program sources and profiles share content-addressed
+copies. Keep the entire `misc/checkpoints/` directory. Restart with the same
+inputs, settings, and model to restore the working copies and skip committed
+stages. Once the final stage is committed, restarting restores the original
+summary without contacting the provider. Analysis readers still accept older
+snapshots. Version 1 and manifest-free runs lack stage history and require a
+fresh output directory for a new run.
 
-- `USEFUL_BOTTLENECK_THRESHOLD` (default: 40)
-  - Minimum number of unique bottleneck functions considered worthwhile to pursue.
+Instrumentation uses an owned `/dev/shm/my_instrumentation_<project>_<pid>_*`
+directory and passes each file through `MY_DYNAMIC_INFO_FILE`. Loading a snapshot
+does not take ownership of its stored shm path. Cleanup removes only the owning
+monitor's temporary directory.
 
-#### Runtime options
+New `observer_final.json` files contain JSON; `.yaml` files contain YAML. Readers
+also accept legacy YAML stored under a `.json` name, `misc/observer`,
+`misc/observer.yaml`, and `adgs/observer.yaml`. Invalid and empty files are
+reported separately from missing snapshots. AgentGen queries prefer a validated
+checkpoint so Monitor and Observer describe the same committed stage.
 
-- `-c, --cores` (CLI)
-  - Sets the global Rayon thread pool size used across phases.
+`refiner_summary.json` schema 2 retains the existing coverage keys. Missing or
+failed library metrics are `null`, while measured zero remains `0`.
+`coverage_snapshots` records the status, reason, source, and counts for each
+stage. Coverage is cumulative over historical seeds, successful drivers, and
+current profiles; `coverage_baseline` identifies fresh and resumed baselines.
+Each task is recorded as `Pending` before dispatch. Recovery marks unfinished submissions as `Cancelled` and counts retries separately. Terminal states are `Produced`, `NoResult`, `Failed`, and `Cancelled`.
+Failed or cancelled tasks and missing or failed metrics produce `run_status: "partial"`.
+`refiner_tasks.json` retains task outcomes across resume attempts for the same
+run ID. Driver history retains all events in `records`, while `terminal_checks`
+and `statistics` count each program once. Check history spans committed stages. When a run fails, Refiner attempts to write the error and a failed status to the summary.
 
-- `OPENAI_*` env vars
-  - `OPENAI_API_KEY` and `OPENAI_MODEL_NAME` are required; others are optional.
+`--query-budget` applies to the fuzzer entry point; Refiner uses the existing
+`AGENTGEN_*` stage, iteration and timeout limits and does not impose a provider
+spending cap. See `llvm-plugin/README.md` for the executor's compiler selection.
 
-- Proxies
-  - Use `https_proxy`/`http_proxy` or `OPENAI_PROXY_BASE` if needed.
+The offline regression suite uses temporary directories and fixtures.
 
-#### Notes
-
-- Typical 6-hour runs can be shortened by reducing `NORMAL_FUZZ_TIME_OUT`, `NEW_DRIVER_FUZZ_TIME_OUT`, or `MAX_REFINE_ITERATION`, at the cost of lower coverage.
-- Increasing `-c` speeds parallel work but increases system load.
-
-
-
+~~~sh
+cargo test --locked --offline --test refiner
+~~~
