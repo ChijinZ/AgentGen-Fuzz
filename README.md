@@ -23,9 +23,23 @@ AgentGen-Fuzz operates in two tightly coupled stages:
 
 ## Quick Start
 
-The [LLVM 20 Docker image](docker/README.md) bundles the tools below and a Little CMS example you can test offline.
+### Build with Docker
 
-### 1. Build the LLVM Pass Plugin
+With Docker and Buildx installed, run these commands from the repository root
+to build the LLVM 20 image and run the bundled Little CMS example offline.
+
+```sh
+bash docker/build-image.sh
+docker run --rm --network none agentgen-fuzz:llvm20
+```
+
+See the [Docker guide](docker/README.md) for image contents and tool commands.
+
+### Build from source
+
+Use a matching LLVM 17 or 20 installation with Clang and LLD for the native build.
+
+#### 1. Build the LLVM pass plugin
 
 ```bash
 export MY_LLVM_BIN=/path/to/llvm/bin
@@ -40,7 +54,7 @@ cmake --build llvm-plugin/build --parallel
 
 For other LLVM installations or plugin locations, see the [LLVM plugin guide](llvm-plugin/README.md).
 
-### 2. Build the CLI tools and instrumentation runtime
+#### 2. Build the CLI tools and instrumentation runtime
 
 ```bash
 cargo build --locked --release --lib --bin refiner --bin agentgen_tool
@@ -48,13 +62,13 @@ cargo build --locked --release --lib --bin refiner --bin agentgen_tool
 
 This builds the instrumentation runtime alongside the tools in `target/release/`. AgentGen-Fuzz finds it there automatically.
 
-### 3. Build a Target Library (e.g., `lcms`)
+#### 3. Build a target library (e.g., `lcms`)
 
 ```bash
 (cd data/lcms && bash build.sh)
 ```
 
-### 4. Run Refinement
+#### 4. Run refinement
 
 Put your existing LCMS drivers in `drivers_to_be_refined/lcms/` or pass their directory to `--refine-drivers-dir`.
 
@@ -82,7 +96,7 @@ export OPENAI_MODEL_NAME="gpt-5-mini"
 
 Outputs are written under `output/<target>/` (notably `misc/refiner_summary.json`, `misc/new_drivers_vec.json`, and `seeds/succ/`).
 
-### Standalone CLI / MCP Inspection
+## Standalone CLI / MCP Inspection
 
 ```bash
 # Inspect coverage summary and top bottleneck frontiers

@@ -7,7 +7,7 @@ design, see [AgentGen-Fuzz technical design](technique_details.md).
 
 ## Use OpenCode with Refiner
 
-Follow the [Quick Start](../README.md#quick-start) to build the tools,
+Follow the [native build instructions](../README.md#build-from-source) to build the tools,
 prepare the library, and pass your existing drivers to Refiner.
 Set `PROVIDER=opencode` to select OpenCode. Refiner looks for
 `agentgen_tool` next to its own binary.
