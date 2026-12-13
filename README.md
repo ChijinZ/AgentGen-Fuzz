@@ -2,6 +2,8 @@
 
 **AgentGen-Fuzz** takes a C or C++ library and a set of existing fuzz drivers. Its path-aware analysis combines whole-program LLVM analysis with runtime coverage to identify code that the existing drivers miss. It then generates and tests new drivers aimed at reaching that code.
 
+The `main` branch contains the latest version of AgentGen-Fuzz. The code accompanying our TOSEM paper is available on the [tosem-source branch](https://github.com/ChijinZ/AgentGen-Fuzz/tree/tosem-source).
+
 ## Architecture
 
 ![AgentGen-Fuzz Architecture](docs/assets/overview.png)
