@@ -5,8 +5,10 @@ RUN apt-get update \
 WORKDIR /opt/agentgen
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
-RUN CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
-    cargo build --locked --release --bin refiner --bin agentgen_tool
+COPY runtime/ runtime/
+RUN export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
+    && cargo build --locked --release --bin refiner --bin agentgen_tool \
+    && cargo build --locked --release --package instrument_runtime --lib
 
 FROM ubuntu:24.04 AS llvm
 RUN apt-get update \
@@ -46,10 +48,8 @@ COPY docker/lcms/build-library.sh /build-lcms.sh
 RUN --network=none bash /build-lcms.sh /opt/agentgen/lcms-source /opt/agentgen/output/build/lcms
 
 FROM llvm AS agentgen
-ARG AGENTGEN_RUNTIME_SHA256
 LABEL org.opencontainers.image.source="https://github.com/ChijinZ/AgentGen-Fuzz" \
-      org.opencontainers.image.description="AgentGen-Fuzz with LLVM 20 and OpenCode" \
-      org.agentgen.instrumentation-runtime.sha256="${AGENTGEN_RUNTIME_SHA256}"
+      org.opencontainers.image.description="AgentGen-Fuzz with LLVM 20 and OpenCode"
 ENV MY_LLVM_BIN=/usr/lib/llvm-20/bin \
     AGENTGEN_INSTRUMENTATION_MODE=lto_plugin \
     AGENTGEN_LLVM_PLUGIN_PATH=/opt/agentgen/lib/libAgentGenInstrumentation.so \
@@ -57,7 +57,7 @@ ENV MY_LLVM_BIN=/usr/lib/llvm-20/bin \
 WORKDIR /opt/agentgen
 COPY --from=rust-build /opt/agentgen/target/release/refiner /opt/agentgen/target/release/agentgen_tool /usr/local/bin/
 COPY --from=plugin-build /build/pass-build/libAgentGenInstrumentation.so lib/
-COPY --from=instrumentation-runtime /libinstrument_runtime.so lib/
+COPY --from=rust-build /opt/agentgen/target/release/libinstrument_runtime.so lib/
 COPY --from=downloads /download/opencode /usr/local/bin/
 COPY --from=lcms-build /opt/agentgen/lcms-source/src/ lcms-source/src/
 COPY --from=lcms-build /opt/agentgen/lcms-source/include/ lcms-source/include/
@@ -69,8 +69,7 @@ COPY data/lcms/config.yaml data/lcms/
 COPY docker/lcms/check.sh docker/lcms/driver.cc docker/lcms/main.cc docker/lcms/
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES/ LICENSES/
-RUN printf '%s  %s\n' "$AGENTGEN_RUNTIME_SHA256" lib/libinstrument_runtime.so | sha256sum -c - \
-    && chmod 0755 docker/lcms/check.sh \
+RUN chmod 0755 docker/lcms/check.sh \
     && ln -s /opt/agentgen/docker/lcms/check.sh /usr/local/bin/agentgen-smoke \
     && useradd --create-home --shell /bin/bash agentgen \
     && install -d -o agentgen -g agentgen output

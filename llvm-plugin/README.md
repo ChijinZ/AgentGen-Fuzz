@@ -1,8 +1,8 @@
 # AgentGen LLVM pass plugin
 
 AgentGen builds as an out-of-tree New Pass Manager plugin for LLVM 17 and 20.
-Build one plugin per LLVM installation. Both versions use the same AgentGen
-runtime ABI and can share a compatible `libinstrument_runtime.so`.
+Build one plugin per LLVM installation. Both versions use the same
+[AgentGen runtime](../runtime/Cargo.toml).
 
 ![Dual Compilation & Instrumentation Pipeline](../docs/assets/compilation_pipeline.png)
 
@@ -19,7 +19,14 @@ cmake -S llvm-plugin -B "$build_dir" \
 cmake --build "$build_dir" --parallel
 ```
 
-The output is `$build_dir/libAgentGenInstrumentation.so`.
+The output is `$build_dir/libAgentGenInstrumentation.so`. From the repository
+root, build the runtime for Linux:
+
+```sh
+cargo build --locked --release --package instrument_runtime
+```
+
+The runtime is written to `target/release/libinstrument_runtime.so`.
 
 ## Compile with instrumentation
 
@@ -28,7 +35,7 @@ export AGENTGEN_INSTRUMENTATION_MODE=lto_plugin
 export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/$build_dir/libAgentGenInstrumentation.so"
 export AGENTGEN_REAL_CLANG="$MY_LLVM_BIN/clang"
 export AGENTGEN_REAL_CLANGXX="$MY_LLVM_BIN/clang++"
-export INSTRUMENTATION_RUNTIME_LIB_PATH=/path/to/libinstrument_runtime.so
+export INSTRUMENTATION_RUNTIME_LIB_PATH="$PWD/target/release/libinstrument_runtime.so"
 
 tools/agentgen-clang++ -g driver.cc -o ./out/fuzzer
 ```

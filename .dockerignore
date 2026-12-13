@@ -8,6 +8,10 @@
 !LICENSES/**
 !src/
 !src/**
+!runtime/
+!runtime/Cargo.toml
+!runtime/src/
+!runtime/src/**
 !llvm-plugin/
 !llvm-plugin/CMakeLists.txt
 !llvm-plugin/include/

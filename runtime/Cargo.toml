@@ -1,0 +1,11 @@
+[package]
+name = "instrument_runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib", "cdylib"]
+
+[dependencies]
+memmap = "0.7"

@@ -40,10 +40,11 @@ cmake --build llvm-plugin/build --parallel
 
 See [llvm-plugin/README.md](llvm-plugin/README.md) for runtime library setup (`INSTRUMENTATION_RUNTIME_LIB_PATH`) and LLVM 17/20 details.
 
-### 2. Build `refiner` and `agentgen_tool`
+### 2. Build the CLI tools and instrumentation runtime
 
 ```bash
-cargo build --release --bin refiner --bin agentgen_tool
+cargo build --locked --release --bin refiner --bin agentgen_tool
+cargo build --locked --release --package instrument_runtime
 ```
 
 ### 3. Build a Target Library (e.g., `lcms`)
@@ -63,7 +64,7 @@ export PROVIDER=opencode
 export OPENCODE_MODEL="deepseek/deepseek-chat"   # optional; defaults to OpenCode config
 export AGENTGEN_INSTRUMENTATION_MODE=lto_plugin
 export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/llvm-plugin/build/libAgentGenInstrumentation.so"
-export INSTRUMENTATION_RUNTIME_LIB_PATH=/path/to/libinstrument_runtime.so
+export INSTRUMENTATION_RUNTIME_LIB_PATH="$PWD/target/release/libinstrument_runtime.so"
 export AGENTGEN_REFINE_ROUNDS=2                  # optional; default 1
 
 ./target/release/refiner lcms \
@@ -105,6 +106,7 @@ src/
 ├── execution/      # Compilation, fuzzing, LLVM coverage, instrumentation calibration
 └── bin/            # Binaries: refiner, agentgen_tool
 llvm-plugin/        # Standalone LLVM 17/20 pass plugin & protocol tests
+runtime/            # Shared-memory instrumentation runtime
 docker/             # LLVM 20 container build and Little CMS example
 data/               # Target library build scripts and configurations
 docs/               # Architecture assets and deep-dive guides

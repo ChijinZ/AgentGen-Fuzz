@@ -6,21 +6,15 @@ the LLVM 20 pass plugin, and its instrumentation runtime.
 
 ## Build
 
-Use Docker with Buildx and a Linux x86-64 build of
-`libinstrument_runtime.so` that supports the AgentGen pass ABI and switch
-records. The runtime comes from a separate project. The
-[LLVM plugin guide](../llvm-plugin/README.md) describes its build and ABI
-requirements.
-
-From the repository root, run:
+With Docker and Buildx, run this from the repository root:
 
 ```sh
-bash docker/build-image.sh /path/to/libinstrument_runtime.so
+bash docker/build-image.sh
 ```
 
-The script loads `agentgen-fuzz:llvm20` into the local Docker image store.
-It copies the supplied runtime into the image and records its SHA-256 in
-the image metadata. Pass a second argument to set a different image tag.
+The Dockerfile builds the LLVM plugin and instrumentation runtime from the
+checked-out source. The script loads `agentgen-fuzz:llvm20` into the local
+Docker image store. Pass an image tag as the first argument to override it.
 
 ## Run the example
 
