@@ -178,6 +178,15 @@ impl CustomBuild {
 mod tests {
     use super::*;
 
+    fn test_plugin_path() -> PathBuf {
+        std::env::var_os("AGENTGEN_TEST_PASS_PLUGIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("llvm-plugin/build/libAgentGenInstrumentation.so")
+            })
+    }
+
     #[test]
     fn plugin_activation_rejects_stale_missing_and_wrong_protocol_outputs() {
         let root = tempfile::tempdir().unwrap();
@@ -228,15 +237,22 @@ mod tests {
         std::fs::write(&metadata, serde_json::to_vec(&info).unwrap()).unwrap();
         assert!(build.finish(&Executor::default(), None).is_err());
         info.build_id = build.build_id.clone();
+        for version in ["17.0.6", "20.1.2"] {
+            info.llvm_version = version.into();
+            std::fs::write(&metadata, serde_json::to_vec(&info).unwrap()).unwrap();
+            build.finish(&Executor::default(), None).unwrap();
+        }
+        info.llvm_version = "19.1.7".into();
         std::fs::write(&metadata, serde_json::to_vec(&info).unwrap()).unwrap();
-        build.finish(&Executor::default(), None).unwrap();
+        assert!(build.finish(&Executor::default(), None).is_err());
+        info.llvm_version = "20.1.2".into();
         info.runtime_abi_version = 99;
         std::fs::write(&metadata, serde_json::to_vec(&info).unwrap()).unwrap();
         assert!(build.finish(&Executor::default(), None).is_err());
     }
 
     #[test]
-    fn executor_lto_plugin_on_installed_llvm17_has_one_entry_callback() {
+    fn executor_lto_plugin_has_one_entry_callback() {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
@@ -249,10 +265,9 @@ mod tests {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("../llm_solver/target/release/libinstrument_runtime.so")
             });
-        let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("llvm-plugin/build/libAgentGenInstrumentation.so");
+        let plugin = test_plugin_path();
         if !llvm.join("clang++").is_file() || !runtime.is_file() || !plugin.is_file() {
-            eprintln!("SKIP Executor LTO regression: LLVM17, runtime and built plugin required");
+            eprintln!("SKIP Executor LTO regression: LLVM, runtime and built plugin required");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -345,10 +360,9 @@ int main() { unsigned char data = 7; LLVMFuzzerTestOneInput(&data, 1); return 0;
         let llvm = std::env::var_os("AGENTGEN_TEST_LLVM_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("llvm/llvm-17/release/INSTALL/bin"));
-        let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("llvm-plugin/build/libAgentGenInstrumentation.so");
+        let plugin = test_plugin_path();
         if !llvm.join("clang++").is_file() || !plugin.is_file() || !runtime.is_file() {
-            eprintln!("SKIP explicit_opt regression: LLVM17, runtime and built plugin required");
+            eprintln!("SKIP explicit_opt regression: LLVM, runtime and built plugin required");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -403,5 +417,67 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char *d, size_t n) { return
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(bitmap.is_file());
+    }
+
+    #[test]
+    fn llvm_profile_and_coverage_roundtrip() -> Result<()> {
+        let Some(llvm) = std::env::var_os("AGENTGEN_TEST_LLVM_BIN").map(PathBuf::from) else {
+            return Ok(());
+        };
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("coverage.cc");
+        let binary = root.path().join("coverage");
+        let profile = root.path().join("coverage.profraw");
+        let merged = root.path().join("coverage.profdata");
+        std::fs::write(
+            &source,
+            r#"
+#include <stddef.h>
+volatile int result;
+extern "C" int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    if (size && data[0] == 7) result = 1;
+    else result = 0;
+    return 0;
+}
+"#,
+        )?;
+        let compiled = Command::new(llvm.join("clang++"))
+            .args(config::COVERAGE_FLAGS)
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()?;
+        eyre::ensure!(
+            compiled.status.success(),
+            "coverage compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let input = root.path().join("input");
+        std::fs::write(&input, [7u8])?;
+        let executed = Command::new(&binary)
+            .arg("-runs=1")
+            .arg(input)
+            .env("LLVM_PROFILE_FILE", &profile)
+            .output()?;
+        eyre::ensure!(
+            executed.status.success(),
+            "coverage fixture failed: {}",
+            String::from_utf8_lossy(&executed.stderr)
+        );
+        Executor::merge_profdata(&vec![profile], &merged)?;
+        let exported = Command::new(llvm.join("llvm-cov"))
+            .arg("export")
+            .arg(&binary)
+            .arg("-instr-profile")
+            .arg(merged)
+            .output()?;
+        eyre::ensure!(
+            exported.status.success(),
+            "coverage export failed: {}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let coverage = crate::feedback::clang_coverage::CodeCoverage::from_slice(&exported.stdout)?;
+        assert!(coverage.get_total_summary().count_covered_branches() > 0);
+        Ok(())
     }
 }

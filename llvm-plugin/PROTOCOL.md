@@ -115,9 +115,11 @@ at 352, and total observations is u64 at 360 (committed last). Width-aware
 integer signed extrema are i64 at 16/24; those offsets are type-specific.
 
 The ICmp callback signature is unchanged. The low 32 bits of each type argument
-remain the LLVM 17 TypeID (integer 13, pointer 15); the new plugin additionally
-packs integer width into its high 32 bits. Old callbacks with width 0 are still
-accepted. Rust interprets ranges using static operand width and predicate or
+are fixed ABI 1 tags (integer 13, pointer 15, unsupported 0). The integer and
+pointer tags preserve the values used by legacy LLVM 17 artifacts. The pass
+assigns tags by type, so changes to LLVM's enum numbering cannot change the
+runtime protocol. The high 32 bits carry integer width. Old callbacks with
+width 0 are still accepted. Rust interprets ranges using static operand width and predicate or
 explicit signedness; equality alone does not imply signedness. Legacy signed
 extrema that cannot be reconstructed from a truncated value set stay unknown.
 Boolean-combination callbacks with predicate=-1 never produce ICmp summaries.

@@ -8,7 +8,11 @@
 #include "llvm/ADT/UniqueVector.h"
 #include "llvm/Analysis/CallGraph.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#if LLVM_VERSION_MAJOR >= 20
+#include "llvm/IR/DebugProgramInstruction.h"
+#endif
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -51,7 +55,7 @@ static bool EnableMyInstrumentationFlag = false;
 static bool EnableDebugInfoFlag = false;
 
 bool isIntrinsicFuncName(StringRef FuncName) {
-  return FuncName.startswith("llvm.") || FuncName.starts_with("sancov.") ||
+  return FuncName.starts_with("llvm.") || FuncName.starts_with("sancov.") ||
          FuncName.starts_with("asan.") || FuncName.starts_with("msan.") ||
          FuncName.starts_with("tsan.") || FuncName.starts_with("ubsan.") ||
          FuncName.starts_with("dfsan.") || FuncName.starts_with("scudo.") ||
@@ -817,8 +821,7 @@ private:
               if (!Unwind->getSinglePredecessor()) {
                 SmallVector<BasicBlock *, 2> NewBlocks;
                 SplitLandingPadPredecessors(Unwind, {Invoke->getParent()},
-                                            ".api_exit", ".other", NewBlocks,
-                                            static_cast<DominatorTree *>(nullptr));
+                                            ".api_exit", ".other", NewBlocks);
                 Unwind = Invoke->getUnwindDest();
               }
               // A landingpad must remain the first non-PHI instruction.
@@ -828,7 +831,11 @@ private:
             } else {
               // Windows EH uses funclets rather than Itanium landingpads.
               BasicBlock *Cleanup = ehAwareSplitEdge(Invoke->getParent(), Unwind);
+#if LLVM_VERSION_MAJOR >= 20
+              auto *Pad = cast<CleanupPadInst>(&*Cleanup->getFirstNonPHIIt());
+#else
               auto *Pad = cast<CleanupPadInst>(Cleanup->getFirstNonPHI());
+#endif
               IRBuilder<> UnwindBuilder(Pad->getNextNode());
               UnwindBuilder.CreateCall(APIInvocationExitCallBack,
                   {UnwindBuilder.getInt64(CalleeID)},
@@ -891,9 +898,18 @@ private:
 
   DILocalVariable *argumentDebug(Argument *A) {
     for (BasicBlock &BB : *A->getParent())
-      for (Instruction &I : BB)
+      for (Instruction &I : BB) {
         if (auto *D = dyn_cast<DbgVariableIntrinsic>(&I))
           if (D->getVariable()->getArg() == A->getArgNo() + 1) return D->getVariable();
+#if LLVM_VERSION_MAJOR >= 20
+        for (DbgRecord &Record : I.getDbgRecordRange()) {
+          auto *VariableRecord = dyn_cast<DbgVariableRecord>(&Record);
+          if (VariableRecord &&
+              VariableRecord->getVariable()->getArg() == A->getArgNo() + 1)
+            return VariableRecord->getVariable();
+        }
+#endif
+      }
     return nullptr;
   }
 
@@ -1182,6 +1198,18 @@ private:
     }
   }
 
+  // ABI 1 uses fixed operand tags derived from LLVM 17's type IDs. The
+  // numeric values in LLVM's internal TypeID enum can change across releases.
+  static uint64_t encodeICmpOperandType(Type *Ty) {
+    constexpr uint64_t IntegerTag = 13;
+    constexpr uint64_t PointerTag = 15;
+    if (Ty->isIntegerTy())
+      return IntegerTag | (uint64_t(Ty->getIntegerBitWidth()) << 32);
+    if (Ty->isPointerTy())
+      return PointerTag;
+    return 0; // Unsupported type. The runtime skips the operand summary.
+  }
+
   void instrumentBranchCondition(IRBuilder<> &IRB, Value *Condition,
                                  unsigned BranchID) {
     // Cast the condition to i8
@@ -1214,8 +1242,8 @@ private:
       IRB.CreateCall(ICmpCallBack,
                      {IRB.getInt64(BranchID), IRB.getInt64(BO->getOpcode()),
                       IRB.getInt64(-1), Op1Value, Op2Value,
-                      IRB.getInt64(Op1Type->getTypeID()),
-                      IRB.getInt64(Op2Type->getTypeID()), TrueOrFalse});
+                      IRB.getInt64(encodeICmpOperandType(Op1Type)),
+                      IRB.getInt64(encodeICmpOperandType(Op2Type)), TrueOrFalse});
       // instrumentBranchCondition(IRB, Op2, BranchID);
     } else if (CmpInst *Cond = dyn_cast<CmpInst>(Condition)) {
       unsigned Predicate = Cond->getPredicate();
@@ -1246,10 +1274,8 @@ private:
         IRB.CreateCall(ICmpCallBack,
                        {IRB.getInt64(BranchID), IRB.getInt64(ICI->getOpcode()),
                         IRB.getInt64(Predicate), Op1Value, Op2Value,
-                        IRB.getInt64(uint64_t(Op1Type->getTypeID()) |
-                          (Op1Type->isIntegerTy() ? uint64_t(Op1Type->getIntegerBitWidth()) << 32 : 0)),
-                        IRB.getInt64(uint64_t(Op2Type->getTypeID()) |
-                          (Op2Type->isIntegerTy() ? uint64_t(Op2Type->getIntegerBitWidth()) << 32 : 0)), TrueOrFalse});
+                        IRB.getInt64(encodeICmpOperandType(Op1Type)),
+                        IRB.getInt64(encodeICmpOperandType(Op2Type)), TrueOrFalse});
       } else if (FCmpInst *FCI = dyn_cast<FCmpInst>(Condition)) {
         // get operands
         Value *Op1 = FCI->getOperand(0);

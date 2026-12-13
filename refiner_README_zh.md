@@ -14,14 +14,16 @@ cargo build --release
 
 #### 先决条件与环境
 
-先执行以下命令（Docker 环境中的真实路径）：
+按 [LLVM 插件配置说明](llvm-plugin/README.md) 为 LLVM 17 或 20 构建独立插件，
+设置 `AGENTGEN_LLVM_PLUGIN_PATH` 和 `INSTRUMENTATION_RUNTIME_LIB_PATH`。
+构建目标库和运行 Refiner 时，将同一套 LLVM 的 `bin` 目录放在 `PATH` 最前面。
+
+启动前配置模型服务。以 OpenAI 为例：
 
 ```
 export OPENAI_API_KEY="<your_openai_api_key>"
 export OPENAI_MODEL_NAME="gpt-5-mini"
 export RUST_BACKTRACE=1
-export PATH="/root/llvm-17/release/INSTALL/bin:$PATH"
-export INSTRUMENTATION_RUNTIME_LIB_PATH="/root/llm_solver/target/release/libinstrument_runtime.so"
 ```
 
 变量说明：
@@ -29,8 +31,6 @@ export INSTRUMENTATION_RUNTIME_LIB_PATH="/root/llm_solver/target/release/libinst
 - OPENAI_API_KEY / OPENAI_MODEL_NAME：用于 LLM 请求的鉴权与模型选择。
 - https_proxy / http_proxy：在 Docker 中访问 OpenAI 的可选代理。
 - RUST_BACKTRACE：出错时开启 Rust 回溯信息便于排查。
-- PATH：确保使用带自定义插桩的 LLVM 工具链（clang/clang++）。Docker 中为 `/root/llvm-17/release/INSTALL/bin`。
-- INSTRUMENTATION_RUNTIME_LIB_PATH：插桩运行时 .so 的绝对路径，工具会以链接器参数注入。Docker 中为 `/root/llm_solver/target/release/libinstrument_runtime.so`。
 
 #### 准备目标（以 lcms 为例）
 
@@ -39,7 +39,7 @@ cd data/lcms
 bash build.sh
 ```
 
-完成后生成产物在 `output/build` 下。Docker 镜像中已预编译，可跳过此步。
+编译产物位于 `output/build` 下。切换 LLVM 版本后，请重新构建目标库并在新的输出目录中启动 Refiner。
 
 #### 运行
 

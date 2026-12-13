@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(AgentGenInstrumentation LANGUAGES C CXX)
 
-find_package(LLVM 17 REQUIRED CONFIG)
-if(NOT LLVM_VERSION_MAJOR EQUAL 17)
-  message(FATAL_ERROR "AgentGen instrumentation requires LLVM 17")
+find_package(LLVM REQUIRED CONFIG)
+if(NOT (LLVM_VERSION_MAJOR EQUAL 17 OR LLVM_VERSION_MAJOR EQUAL 20))
+  message(FATAL_ERROR "AgentGen instrumentation supports LLVM 17 and 20 (found ${LLVM_PACKAGE_VERSION})")
 endif()
 message(STATUS "Building AgentGen pass with LLVM ${LLVM_PACKAGE_VERSION}")
 

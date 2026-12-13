@@ -3110,10 +3110,16 @@ impl StaticInfoFromInstrumentation {
             self.runtime_abi_version
         );
         eyre::ensure!(
-            !self.pass_version.is_empty()
-                && !self.build_id.is_empty()
-                && self.llvm_version.starts_with("17."),
-            "incomplete or incompatible instrumentation metadata"
+            !self.pass_version.is_empty() && !self.build_id.is_empty(),
+            "incomplete instrumentation metadata"
+        );
+        eyre::ensure!(
+            self.llvm_version
+                .split_once('.')
+                .is_some_and(|(major, version)| matches!(major, "17" | "20")
+                    && version.as_bytes().first().is_some_and(u8::is_ascii_digit)),
+            "unsupported instrumentation LLVM version {:?}; expected LLVM 17 or 20",
+            self.llvm_version
         );
         for required in [
             "function_hits",

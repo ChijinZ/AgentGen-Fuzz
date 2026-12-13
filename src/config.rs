@@ -94,29 +94,27 @@ pub const TIME_FOR_CHECKING_PROGRAM_FUZZING_CORRECT: u64 = 60;
 pub const MAX_CONTEXT_APIS: usize = 100;
 
 // recover the report of UBSan, or we can use UBSAN_OPTIONS=symbolize=1:print_stacktrace=1:halt_on_error=1 instead.
-pub const SANITIZER_FLAGS: [&str; 8] = [
+pub const SANITIZER_FLAGS: [&str; 7] = [
     "-fsanitize=fuzzer",
     "-g",
     "-O1",
     "-fsanitize=address,undefined",
     "-ftrivial-auto-var-init=zero",
-    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
     "-fsanitize-trap=undefined",
     "-fno-sanitize-recover=undefined",
 ];
 
-pub const FUZZER_FLAGS: [&str; 6] = [
+pub const FUZZER_FLAGS: [&str; 5] = [
     "-fsanitize=fuzzer",
     "-O1",
     "-g",
     "-fsanitize=address,undefined",
     "-ftrivial-auto-var-init=zero",
-    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
 // -fno-exceptions is added per compilation in execution, after checking the
 // sources. A global flag would break drivers that explicitly handle exceptions.
-pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
+pub static CUSTOM_FLAGS: Lazy<[&str; 7]> = Lazy::new(|| {
     let runtime_lib_path = std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
         "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
     );
@@ -129,7 +127,6 @@ pub static CUSTOM_FLAGS: Lazy<[&str; 8]> = Lazy::new(|| {
         "-g",
         // "-fsanitize=address,undefined",
         "-ftrivial-auto-var-init=zero",
-        "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
         "-flto",
         "-fuse-ld=lld",
         runtime_lib_str,
@@ -234,7 +231,7 @@ pub fn custom_can_disable_exceptions(programs: &[&std::path::Path]) -> bool {
 //     )
 // });
 
-pub const COVERAGE_FLAGS: [&str; 10] = [
+pub const COVERAGE_FLAGS: [&str; 9] = [
     "-g",
     "-fsanitize=fuzzer",
     "-fprofile-instr-generate",
@@ -244,7 +241,6 @@ pub const COVERAGE_FLAGS: [&str; 10] = [
     "-Wl,-lm",
     "-Wno-unused-command-line-argument",
     "-ftrivial-auto-var-init=zero",
-    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",
 ];
 
 pub const ASAN_OPTIONS: [&str; 3] = ["exitcode=168", "alloc_dealloc_mismatch=0", "detect_leaks=0"];

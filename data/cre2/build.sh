@@ -228,7 +228,7 @@ ABSL_LIBS=(
 )
 
 # 构建链接命令
-LINK_CMD="clang++ \$@ -fsanitize=fuzzer -O1 -g -fsanitize=address,undefined -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -I$WORK_DIR/include -I/root/modified_prompt_fuzz_new/src/extern -g -o \${@: -1}.out"
+LINK_CMD="clang++ \$@ -fsanitize=fuzzer -O1 -g -fsanitize=address,undefined -ftrivial-auto-var-init=zero -I$WORK_DIR/include -I/root/modified_prompt_fuzz_new/src/extern -g -o \${@: -1}.out"
 
 # 添加 cre2 fuzzer 库
 LINK_CMD="$LINK_CMD $WORK_DIR/lib/libcre2_fuzzer.a"

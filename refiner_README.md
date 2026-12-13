@@ -16,14 +16,17 @@ This produces `./target/release/refiner`.
 
 #### Prerequisites and environment
 
-Run the following commands (Docker paths shown):
+Build the standalone pass for LLVM 17 or 20 and set
+`AGENTGEN_LLVM_PLUGIN_PATH` and `INSTRUMENTATION_RUNTIME_LIB_PATH` as described
+in the [LLVM plugin setup](llvm-plugin/README.md). Put that LLVM installation's
+`bin` directory first in `PATH` before building the target and running Refiner.
+
+Set the model provider environment before starting Refiner. For OpenAI:
 
 ```
 export OPENAI_API_KEY="<your_openai_api_key>"
 export OPENAI_MODEL_NAME="gpt-5-mini"
 export RUST_BACKTRACE=1
-export PATH="/root/llvm-17/release/INSTALL/bin:$PATH"
-export INSTRUMENTATION_RUNTIME_LIB_PATH="/root/llm_solver/target/release/libinstrument_runtime.so"
 ```
 
 These variables are used for:
@@ -31,8 +34,6 @@ These variables are used for:
 - OPENAI_API_KEY / OPENAI_MODEL_NAME: authenticate and select the LLM used for driver generation.
 - https_proxy / http_proxy: optional proxies to reach OpenAI from inside Docker.
 - RUST_BACKTRACE: enable Rust backtraces for debugging on errors.
-- PATH: ensure instrumented LLVM toolchain (clang/clang++) is used during builds. In the provided Docker image, the path is `/root/llvm-17/release/INSTALL/bin`.
-- INSTRUMENTATION_RUNTIME_LIB_PATH: absolute path to the instrumentation runtime .so; the tool injects it as a linker arg. In the provided Docker image, the path is `/root/llm_solver/target/release/libinstrument_runtime.so`.
 
 #### Prepare a target (example: lcms)
 
@@ -43,7 +44,8 @@ cd data/lcms
 bash build.sh
 ```
 
-After that, the built target will appear under `output/build`. In the provided Docker image, it has already been built, so you can skip this step.
+The built target appears under `output/build`. If you switch LLVM versions,
+rebuild the target and start a new output directory before running Refiner.
 
 #### Run
 

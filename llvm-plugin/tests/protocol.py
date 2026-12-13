@@ -15,6 +15,11 @@ parser.add_argument("--llvm-bin", type=Path, required=True)
 parser.add_argument("--plugin", type=Path, required=True)
 parser.add_argument("--runtime", type=Path, required=True)
 args = parser.parse_args()
+llvm_version = subprocess.check_output(
+    [args.llvm_bin / "llvm-config", "--version"], text=True
+).strip()
+if llvm_version.split(".", 1)[0] not in {"17", "20"}:
+    parser.error(f"expected LLVM 17 or 20, found {llvm_version}")
 
 
 class InstrumentationProtocol(unittest.TestCase):
@@ -133,10 +138,7 @@ __attribute__((noinline)) int sw2(int x) { switch(x) {case -2: return leaf(x); d
             switches = [next(j for j in static["Jumps"] if j.get("func_index") == funcs[f] and j["type"] == "switch") for f in ("sw1", "sw2")]
             self.assertNotEqual(switches[0]["jump_fingerprint"], switches[1]["jump_fingerprint"])
 
-    def test_lto_plugin_versioned_protocol_and_zero_duplicates_on_llvm17(self):
-        version = subprocess.run([args.llvm_bin / "clang", "--version"],
-                                 check=True, capture_output=True, text=True).stdout
-        self.assertIn("version 17.", version)
+    def test_lto_plugin_versioned_protocol_and_zero_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, binary = root / "fixture.c", root / "fixture"
@@ -171,7 +173,7 @@ int main(void) {
             self.assertEqual(static["schema_version"], 1)
             self.assertEqual(static["runtime_abi_version"], 1)
             self.assertEqual(static["pass_version"], "1.2.0")
-            self.assertTrue(static["llvm_version"].startswith("17."))
+            self.assertEqual(static["llvm_version"], llvm_version)
             self.assertEqual(static["build_id"], "protocol-lto-test")
             self.assertTrue({"invoke_apis", "ir_condition", "branch_directions"}
                             .issubset(static["capabilities"]))
@@ -206,23 +208,21 @@ int main(void) {
             self.assertEqual(repeated_ir.count("call void @__my_instr_"),
                              ir.count("call void @__my_instr_"))
             self.assertEqual(metadata.read_bytes(), original_metadata)
-            # Old builtin-instrumented bitcode has no module marker: the entry
-            # callback guard must still prevent a second pass.
-            legacy = root / "legacy"
-            subprocess.run([args.llvm_bin / "clang", "-O0", "-g", "-flto", "-fuse-ld=lld",
-                            source, args.runtime, "-o", legacy],
-                           env=dict(env, ENABLE_MY_INSTRUMENTATION="true", AGENTGEN_PLUGIN_ENABLE="0",
-                                    MY_OUTPUT_FILE_NAME=str(legacy)), check=True, capture_output=True)
-            old_bc = Path(str(legacy) + ".after_instr.bc")
-            old_ir = subprocess.run([args.llvm_bin / "llvm-dis", old_bc, "-o", "-"],
-                                    check=True, capture_output=True, text=True).stdout
+            # Legacy bitcode has entry callbacks without the module marker.
+            # Exercise that guard with ordinary upstream LLVM installations.
+            legacy = root / "markerless.ll"
+            markerless_ir, removed = re.subn(
+                r"^!agentgen\.instrumented = .*\n", "", ir, flags=re.MULTILINE
+            )
+            self.assertEqual(removed, 1)
+            legacy.write_text(markerless_ir)
             guarded = root / "legacy-guarded.bc"
-            self.instrument(old_bc, guarded, dict(env, ENABLE_MY_INSTRUMENTATION="false",
+            self.instrument(legacy, guarded, dict(env, ENABLE_MY_INSTRUMENTATION="false",
                                                   AGENTGEN_PLUGIN_ENABLE="1"))
             guarded_ir = subprocess.run([args.llvm_bin / "llvm-dis", guarded, "-o", "-"],
                                        check=True, capture_output=True, text=True).stdout
             self.assertEqual(guarded_ir.count("call void @__my_instr_"),
-                             old_ir.count("call void @__my_instr_"))
+                             ir.count("call void @__my_instr_"))
 
     def read_switch_extension(self, path):
         with path.open("rb") as data:

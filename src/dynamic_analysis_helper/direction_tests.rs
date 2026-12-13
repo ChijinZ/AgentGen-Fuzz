@@ -1,4 +1,4 @@
-//! Compile C using the installed LLVM-17 pass, write counters through the real
+//! Compile C with the configured LLVM pass, write counters through the real
 //! Rust runtime, and decode them using the production reader. No LLM required.
 use super::*;
 use std::process::Command;
@@ -15,7 +15,7 @@ fn checked(cmd: &mut Command) -> std::process::Output {
 }
 
 #[test]
-fn installed_llvm17_branch_direction_calibration_end_to_end() {
+fn branch_direction_calibration_end_to_end() {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -114,7 +114,8 @@ int main(int argc, char **argv) {{ unsigned char d = argc-1; return LLVMFuzzerTe
                     .arg(&before)
                     .arg("-o")
                     .arg(&after)
-                    .env("ENABLE_MY_INSTRUMENTATION", "true")
+                    .env("ENABLE_MY_INSTRUMENTATION", "false")
+                    .env("AGENTGEN_PLUGIN_ENABLE", "1")
                     .env("MY_OUTPUT_FILE_NAME", &binary),
             );
             checked(
@@ -141,6 +142,12 @@ int main(int argc, char **argv) {{ unsigned char d = argc-1; return LLVMFuzzerTe
             &std::fs::read(binary.with_extension("staticinfo.json")).unwrap(),
         )
         .unwrap();
+        local.validate_protocol().unwrap();
+        let direction_confidence = if local.capabilities.iter().any(|c| c == "structured_branches") {
+            "ir_exact"
+        } else {
+            "ir_raw"
+        };
         assert!(
             !local.jumps.is_empty(),
             "installed LLVM must have the pass enabled"
@@ -280,7 +287,7 @@ int main(int argc, char **argv) {{ unsigned char d = argc-1; return LLVMFuzzerTe
                     &target, &baseline,
                 ) {
                     assert_eq!(condition.source_direction, None);
-                    assert_eq!(condition.direction_confidence, "ir_raw");
+                    assert_eq!(condition.direction_confidence, direction_confidence);
                     assert!(!condition
                         .observed_directions
                         .contains(&condition.raw_direction));
