@@ -33,7 +33,11 @@ experiment_results*
 venv
 
 /drivers_to_be_refined*
-.env.sh 
+.env.sh
+.env
+.env.local
+*.profdata
+*.profraw
 env.sh
 **/log
 *.log

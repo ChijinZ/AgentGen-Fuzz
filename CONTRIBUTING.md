@@ -1,5 +1,7 @@
-Welcome any contributions for improving robustness, fixing bugs and supporting new features.
+# Contributing to AgentGen
 
-There are some requirements before you summit your merge request:
-1. make sure your code is correct and write unit tests for it.
-2. run `cargo clippy` with no warnings
+Before opening a pull request, run `bash scripts/tosem/check.sh` from the
+repository root. Explain what changed and how you checked it. Add a test for
+a bug fix when the bug can be reproduced with a small input file.
+
+Keep API keys, local configuration, and experiment results out of commits.

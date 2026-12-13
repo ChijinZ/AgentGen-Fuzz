@@ -60,4 +60,3 @@ int main(int argc, char *argv[])
     //}
 
 }
-// clang++ -fsyntax-only -Xclang -ast-dump=json -Xclang -ast-dump-filter=main -I/data/home/loydlv/vbd/llm_fuzz/output/build/cjson/include test_dfa.cc > test_dfa.json

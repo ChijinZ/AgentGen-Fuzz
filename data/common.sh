@@ -5,13 +5,16 @@ NC='\033[0m' # No Color
 set -Eeo pipefail
 set -x
 
-#export MY_LLVM_BIN="/home/jin/disk/llvm/llvm-17/release/INSTALL/bin"
-#export AFLPP_PATH="/home/jin/disk/workspace/llm_fuzz/AFLplusplus-4.21c"
-
-
-export MY_LLVM_BIN="/root/llvm-17/release/INSTALL/bin/"
+if [[ -z "${MY_LLVM_BIN:-}" ]]; then
+    clang_path=$(command -v clang) || {
+        echo "Set MY_LLVM_BIN to the directory containing Clang." >&2
+        exit 1
+    }
+    MY_LLVM_BIN=$(dirname -- "$clang_path")
+fi
+export MY_LLVM_BIN
 export AFLPP_PATH=""
-export PATH="$MY_LLVM_BIN:$AFLPP_PATH:$PATH"
+export PATH="$MY_LLVM_BIN:$PATH"
 
 function blue_echo() {
     echo -e "${BLUE}$1.${NC}"

@@ -19,19 +19,10 @@ function download() {
     fi
 
     cd $SRC
-    if [ -x "$(command -v coscli)" ]; then
-        coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/${PROJECT_NAME}.tar.gz ${PROJECT_NAME}.tar.gz
-        tar -xvf ${PROJECT_NAME}.tar.gz && rm ${PROJECT_NAME}.tar.gz
-        coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/re2.tar.gz re2.tar.gz
-        tar -xvf re2.tar.gz && rm re2.tar.gz
-        coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/abseil-cpp.tar.gz abseil-cpp.tar.gz
-        tar -xvf abseil-cpp.tar.gz && rm abseil-cpp.tar.gz
-    else
-        mkdir ${PROJECT_NAME}
-        git clone --depth 1 https://github.com/PromptFuzz/cre2
-        git clone --depth 1 https://github.com/google/re2.git
-        git clone --depth=1 https://github.com/abseil/abseil-cpp
-    fi
+    mkdir ${PROJECT_NAME}
+    git clone --depth 1 https://github.com/PromptFuzz/cre2
+    git clone --depth 1 https://github.com/google/re2.git
+    git clone --depth=1 https://github.com/abseil/abseil-cpp
 }
 
 function build_absl() {
@@ -228,7 +219,7 @@ ABSL_LIBS=(
 )
 
 # 构建链接命令
-LINK_CMD="clang++ \$@ -fsanitize=fuzzer -O1 -g -fsanitize=address,undefined -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -I$WORK_DIR/include -I/root/modified_prompt_fuzz_new/src/extern -g -o \${@: -1}.out"
+LINK_CMD="clang++ \$@ -fsanitize=fuzzer -O1 -g -fsanitize=address,undefined -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -I$WORK_DIR/include -I\"$DIR/../../src/extern\" -g -o \${@: -1}.out"
 
 # 添加 cre2 fuzzer 库
 LINK_CMD="$LINK_CMD $WORK_DIR/lib/libcre2_fuzzer.a"
@@ -273,12 +264,12 @@ function copy_include() {
 }
 
 function build_corpus() {
-    # add seed corpus.
-    cp $DIR/corpus.tar.gz $LIB_BUILD/corpus.tar.gz
-    cd $LIB_BUILD
-    tar -xvf corpus.tar.gz
-    rm corpus.tar.gz
-    pwd
+    # The source distribution does not include the experiment corpus.
+    if [[ -f "$DIR/corpus.tar.gz" ]]; then
+        tar -xf "$DIR/corpus.tar.gz" -C "$LIB_BUILD"
+    else
+        mkdir -p "$LIB_BUILD/corpus"
+    fi
 }
 
 function build_dict() {

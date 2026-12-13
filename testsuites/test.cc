@@ -37,4 +37,3 @@ exit:
 	printf("%s", buf);
 	return 1;
 }
-// clang -fsyntax-only -Xclang -ast-dump=json -Xclang -ast-dump-filter=main -I/data/home/loydlv/vbd/llm_fuzz/data/cJSON/include test.c > test_ast.json

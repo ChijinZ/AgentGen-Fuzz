@@ -65,22 +65,4 @@ function copy_include() {
     cp "$SRC/$PROJECT_NAME/build/llhttp.h" "$LIB_BUILD/include/llhttp.h"
 }
 
-function install_monitor_clang_compat() {
-    local wrapper=/root/.local/bin/clang
-    mkdir -p "$(dirname "$wrapper")"
-    cat > "$wrapper" <<'EOF'
-#!/usr/bin/env bash
-for arg in "$@"; do
-    case "$arg" in
-        /root/modified_prompt_fuzz/output/llhttp/misc/monitor_normal_fuzz/*/*.c)
-            exec /root/llvm-17/release/INSTALL/bin/clang++ "$@"
-            ;;
-    esac
-done
-exec /root/llvm-17/release/INSTALL/bin/clang "$@"
-EOF
-    chmod 755 "$wrapper"
-}
-
 build_all
-install_monitor_clang_compat

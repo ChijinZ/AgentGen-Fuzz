@@ -57,4 +57,3 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     free(json_data);
     cJSON_Delete(root);
 }
-// clang -fsyntax-only -Xclang -ast-dump=json -Xclang -ast-dump-filter=main -I/data/home/loydlv/vbd/llm_fuzz/data/cJSON/include test.c > test_ast.json

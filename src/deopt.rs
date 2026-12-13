@@ -528,16 +528,18 @@ impl Deopt {
 
     pub fn add_extra_c_flags(&self, cmd: &mut Command) -> Result<()> {
         if let Some(flags) = &self.config.extra_c_flags {
-            let ld_path: PathBuf = [self.get_library_build_dir()?, "work".into(), "lib".into()]
-                .iter()
-                .collect();
-            cmd.arg(format!("-L{}", ld_path.to_str().unwrap()));
-            let ld_path: PathBuf = [self.get_library_build_dir()?, "work".into(), "lib64".into()]
-                .iter()
-                .collect();
-            cmd.arg(format!("-L{}", ld_path.to_str().unwrap()));
+            let build_dir = self.get_library_build_dir()?;
+            for subdir in ["work/lib", "work/lib64"] {
+                let mut search_path = std::ffi::OsString::from("-L");
+                search_path.push(build_dir.join(subdir));
+                cmd.arg(search_path);
+            }
             for flag in flags {
-                cmd.arg(flag);
+                if let Some(path) = flag.strip_prefix("${BUILD_DIR}/") {
+                    cmd.arg(build_dir.join(path));
+                } else {
+                    cmd.arg(flag);
+                }
             }
             log::debug!("{cmd:?}");
         }

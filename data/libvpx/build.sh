@@ -14,15 +14,10 @@ function download() {
     fi
 
     cd $SRC
-    if [ -x "$(command -v coscli)" ]; then
-        coscli cp cos://sbd-testing-1251316161/bench_archive/LLM_FUZZ/archives/${PROJECT_NAME}.tar.gz ${PROJECT_NAME}.tar.gz
-        tar -xvf ${PROJECT_NAME}.tar.gz && rm ${PROJECT_NAME}.tar.gz
-    else
-        git clone  https://chromium.googlesource.com/webm/libvpx
+    git clone  https://chromium.googlesource.com/webm/libvpx
 	pushd libvpx
-        git checkout v1.13.1
-        popd
-    fi
+    git checkout v1.13.1
+    popd
 }
 
 function build_lib() {
