@@ -23,6 +23,8 @@ AgentGen-Fuzz operates in two tightly coupled stages:
 
 ## Quick Start
 
+The [LLVM 20 Docker image](docker/README.md) bundles the tools below and a Little CMS example you can test offline.
+
 ### 1. Build the LLVM Pass Plugin
 
 ```bash
@@ -109,6 +111,7 @@ docs/               # Architecture assets and deep-dive guides
 
 | Document | Description |
 | --- | --- |
+| [docker/README.md](docker/README.md) | LLVM 20 Docker image and offline smoke test |
 | [docs/opencode-integration.md](docs/opencode-integration.md) | OpenCode × MCP architecture, sandbox permissions, CLI/MCP tools, and refinement options |
 | [refiner_README.md](refiner_README.md) ([中文](refiner_README_zh.md)) | End-to-end `refiner` workflow, outputs, resume semantics, and runtime configuration |
 | [llvm-plugin/README.md](llvm-plugin/README.md) | Building and using the standalone LLVM 17/20 pass plugin and `Compile::CUSTOM` modes |
