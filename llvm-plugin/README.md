@@ -4,6 +4,8 @@ AgentGen builds as an out-of-tree New Pass Manager plugin for LLVM 17 and 20.
 Build one plugin per LLVM installation. Both versions use the same AgentGen
 runtime ABI and can share a compatible `libinstrument_runtime.so`.
 
+![Dual Compilation & Instrumentation Pipeline](../docs/assets/compilation_pipeline.png)
+
 ## Build
 
 ```sh

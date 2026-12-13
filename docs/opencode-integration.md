@@ -96,8 +96,8 @@ export OPENCODE_ALLOW_MCP_VERIFY=true          # 可选，是否允许 Agent 在
 ## Optimization Pass 1
 
 函数间候选通过筛选后不足阈值时，refiner 会补充已覆盖函数中的单次翻转 frontier：
-仅一个方向执行过的布尔分支。合并所有 driver/API 的方向观测后再判断，排除系统头文件、
-`FDSan.h`、fuzzer 入口及 switch 分支。排序继续使用入口距离、剩余跳转数、预估新增行数。
+仅部分方向/分支执行过的布尔分支与 `switch` arm。合并所有 driver/API 的方向观测后再判断，排除系统头文件、
+`FDSan.h` 与 fuzzer 入口。排序继续使用入口距离、剩余跳转数、预估新增行数（及分支独占下游收益）。
 同一函数可以有多个分支目标，旧瓶颈与 checkpoint 文件仍可加载。
 
 `identify-bottlenecks` 和 `find-nearest-path` 的 JSON 包含 `target_kind`、原始条件行、

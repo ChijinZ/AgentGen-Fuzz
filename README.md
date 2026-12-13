@@ -1,0 +1,124 @@
+# AgentGen-Fuzz
+
+**AgentGen-Fuzz** is a path-aware, agentic fuzz driver generation and refinement framework for C/C++ libraries. It combines whole-program LLVM static/dynamic bottleneck analysis with coding agents (**OpenCode** + **MCP**) or pure LLM backends to systematically uncover untested code.
+
+## Architecture
+
+![AgentGen-Fuzz Architecture](docs/assets/overview.png)
+
+AgentGen-Fuzz operates in two tightly coupled stages:
+
+1. **Stage 1 — Compilation & Path-Aware Profiling**: An out-of-tree LLVM pass plugin (`llvm-plugin`) instruments target libraries at Full LTO link time and emits versioned static metadata (call graph, branch/switch predicates, exclusive per-arm downstream gain, parameter/struct-field origins, and indirect-call candidates). Running existing fuzz drivers collects dynamic coverage, hit frequencies, input provenance, and optional runtime operand summaries into shared memory.
+2. **Stage 2 — Agentic Driver Generation & Refinement**: `refiner` ranks high-value uncovered frontiers (inter-procedural bottlenecks, intra-procedural 1-flip branches, and `switch` arms) and drives an **OpenCode** agent equipped with read-only source access and the local **`agentgen_tool` MCP server** (or falls back to pure-LLM `openai`/`dmx` backends). Candidate drivers are verified, compiled, fuzzed, and fed back into subsequent refinement rounds.
+
+## Key Capabilities
+
+- **Standalone LLVM 17 / 20 Pass Plugin (`lto_plugin`)**: Out-of-tree New Pass Manager plugin loaded via LLD (`-flto=full -fuse-ld=lld --load-pass-plugin`) with anti-double-instrumentation and versioned metadata validation.
+- **Rich Path-Aware Context**: Tracks boolean branches and full `switch` arms, exclusive `BasicBlockEdge`-dominated downstream gain, structured IR predicates, callsite control dependencies, bounded parameter/struct-field origins, and layered indirect-call resolution.
+- **OpenCode × MCP Integration**: Runs OpenCode under a least-privilege sandbox (`read`/`grep`/`glob`/`list` + `agentgen_*` MCP tools) with session continuity and fast `compile_only` pre-flight checks.
+- **Multi-Round Frontier Expansion & ROI Budgeting**: Iteratively expands coverage over `AGENTGEN_REFINE_ROUNDS` using updated dynamic snapshots, with independent API / inter-procedural / intra-procedural ROI ledgers and `AGENTGEN_BUDGET_POLICY` (`fixed` | `roi_adaptive`).
+- **Pluggable Providers**: Switch between `PROVIDER=opencode` and pure-LLM baselines (`PROVIDER=openai`, `PROVIDER=dmx`) without changing target builds or analysis pipelines.
+
+## Quick Start
+
+### 1. Build the LLVM Pass Plugin
+
+```bash
+export MY_LLVM_BIN=/path/to/llvm/bin
+export PATH="$MY_LLVM_BIN:$PATH"
+
+cmake -S llvm-plugin -B llvm-plugin/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_DIR="$("$MY_LLVM_BIN/llvm-config" --cmakedir)" \
+  -DCMAKE_CXX_COMPILER="$MY_LLVM_BIN/clang++"
+cmake --build llvm-plugin/build --parallel
+```
+
+See [llvm-plugin/README.md](llvm-plugin/README.md) for runtime library setup (`INSTRUMENTATION_RUNTIME_LIB_PATH`) and LLVM 17/20 details.
+
+### 2. Build `refiner` and `agentgen_tool`
+
+```bash
+cargo build --release --bin refiner --bin agentgen_tool
+```
+
+### 3. Build a Target Library (e.g., `lcms`)
+
+```bash
+(cd data/lcms && bash build.sh)
+```
+
+### 4. Run Refinement
+
+**With OpenCode + MCP (recommended):**
+
+```bash
+export PROVIDER=opencode
+export OPENCODE_MODEL="deepseek/deepseek-chat"   # optional; defaults to OpenCode config
+export AGENTGEN_INSTRUMENTATION_MODE=lto_plugin
+export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/llvm-plugin/build/libAgentGenInstrumentation.so"
+export INSTRUMENTATION_RUNTIME_LIB_PATH=/path/to/libinstrument_runtime.so
+export AGENTGEN_REFINE_ROUNDS=2                  # optional; default 1
+
+./target/release/refiner lcms \
+  --refine-drivers-dir="./examples/lcms/fuzzer_1/fuzzers/" \
+  -c=16
+```
+
+**With pure LLM baselines (`openai` or `dmx`):**
+
+```bash
+export PROVIDER=openai
+export OPENAI_API_KEY="<your-key>"
+export OPENAI_MODEL_NAME="gpt-5-mini"
+
+./target/release/refiner lcms --refine-drivers-dir="./examples/lcms/fuzzer_1/fuzzers/" -c=16
+```
+
+Outputs are written under `output/<target>/` (notably `misc/refiner_summary.json`, `misc/new_drivers_vec.json`, and `seeds/succ/`).
+
+### Standalone CLI / MCP Inspection
+
+```bash
+# Inspect coverage summary and top bottleneck frontiers
+./target/release/agentgen_tool coverage-summary --target lcms
+./target/release/agentgen_tool identify-bottlenecks --target lcms --limit 10
+./target/release/agentgen_tool find-nearest-path --target lcms --query "cmsDoTransform"
+
+# Start the stdio MCP server for OpenCode or any MCP client
+./target/release/agentgen_tool mcp --target lcms --allow-verify
+```
+
+## Repository Layout
+
+```text
+src/
+├── refiner/        # Multi-round refinement pipeline, bottleneck ranking, ROI ledger
+├── agentgen/       # Path-aware analysis queries, MCP server, OpenCode bridge, verifier
+├── request/        # Provider backends (opencode, openai, dmx)
+├── execution/      # Compilation, fuzzing, LLVM coverage, instrumentation calibration
+└── bin/            # Binaries: refiner, agentgen_tool
+llvm-plugin/        # Standalone LLVM 17/20 pass plugin & protocol tests
+data/               # Target library build scripts and configurations
+docs/               # Architecture assets and deep-dive guides
+```
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [docs/opencode-integration.md](docs/opencode-integration.md) | OpenCode × MCP architecture, sandbox permissions, CLI/MCP tools, and refinement options |
+| [refiner_README.md](refiner_README.md) ([中文](refiner_README_zh.md)) | End-to-end `refiner` workflow, outputs, resume semantics, and runtime configuration |
+| [llvm-plugin/README.md](llvm-plugin/README.md) | Building and using the standalone LLVM 17/20 pass plugin and `Compile::CUSTOM` modes |
+| [llvm-plugin/PROTOCOL.md](llvm-plugin/PROTOCOL.md) | Versioned static metadata schema, runtime ABI, switch-arm & operand-summary protocol |
+| [docs/coverage-metrics-fixes.md](docs/coverage-metrics-fixes.md) | Coverage accounting fixes and metric definitions |
+
+## Testing
+
+```bash
+# Rust unit and integration tests
+cargo test
+
+# Standalone LLVM pass plugin protocol regression suite
+bash llvm-plugin/tests/check-toolchain.sh
+```
