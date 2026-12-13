@@ -31,7 +31,7 @@ Also, here are the functions you need implement for each library:
 
 After, a `build_all` is required to call those above processes.
 
-You can refer to the [build.sh](data/cJSON/build.sh) to implement the above functions.
+You can refer to the [cJSON build script](cJSON/build.sh) to implement the above functions.
 
 ## 2. Write a project configuration
 The config file is `config.yaml`, you could write few customization for you project.

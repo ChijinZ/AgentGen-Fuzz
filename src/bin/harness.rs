@@ -407,7 +407,6 @@ fn main() -> ExitCode {
         // usage example:
         // ... (after build the c-ares)
         // mkdir output/c-ares/exploit_fuzzers
-        // cp -r examples/c-ares/fuzzer_0/fuzzers/ output/c-ares/exploit_fuzzers/fuzzer_0
         // cargo run --bin harness -- c-ares fuse-fuzzer2
         // cargo run --bin harness -- c-ares fuzzer-run
         Commands::FuseFuzzer2 { seed_dir } => {

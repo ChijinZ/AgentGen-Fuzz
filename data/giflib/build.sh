@@ -34,9 +34,8 @@ function build_lib() {
 }
 
 function build_oss_fuzz() {
-    local fuzzer_dir="$DIR/../../examples/giflib/fuzzer_1/fuzzers"
     "$CXX" $CXXFLAGS -std=c++11 -I "$SRC/giflib-code" \
-        "$fuzzer_dir/dgif_target.cc" \
+        "$DIR/dgif_target.cc" \
         -o "$OUT/dgif_target" $LIB_FUZZING_ENGINE "$LIB_STORE_DIR/$STALIB_NAME"
 }
 

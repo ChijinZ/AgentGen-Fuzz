@@ -22,7 +22,7 @@ function download() {
     git -C "$PROJECT_NAME" checkout "$LIBARCHIVE_REV"
 
     git_clone_retry "$SRC/libxml2" --depth=1 https://gitlab.gnome.org/GNOME/libxml2.git
-    cp "$DIR/../../examples/libarchive/fuzzer_1/fuzzers/libarchive_fuzzer.cc" \
+    cp "$DIR/libarchive_fuzzer.cc" \
         "$SRC/libarchive_fuzzer.cc"
 }
 

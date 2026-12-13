@@ -20,7 +20,7 @@ function download() {
     cd "$SRC/$PROJECT_NAME"
     git checkout "$LIBYAML_REVISION"
 
-    cp "$DIR/../../examples/libyaml/fuzzer_1/fuzzers/libyaml_loader_fuzzer.cc" \
+    cp "$DIR/libyaml_loader_fuzzer.cc" \
         "$SRC/libyaml_loader_fuzzer.c"
     curl_retry -fsSL "https://raw.githubusercontent.com/google/oss-fuzz/$OSS_FUZZ_REVISION/projects/libyaml/yaml.dict" \
         -o "$SRC/yaml.dict"

@@ -54,6 +54,8 @@ cargo build --release --bin refiner --bin agentgen_tool
 
 ### 4. Run Refinement
 
+Put your existing LCMS drivers in `drivers_to_be_refined/lcms/` or pass their directory to `--refine-drivers-dir`.
+
 **With OpenCode + MCP (recommended):**
 
 ```bash
@@ -65,7 +67,7 @@ export INSTRUMENTATION_RUNTIME_LIB_PATH=/path/to/libinstrument_runtime.so
 export AGENTGEN_REFINE_ROUNDS=2                  # optional; default 1
 
 ./target/release/refiner lcms \
-  --refine-drivers-dir="./examples/lcms/fuzzer_1/fuzzers/" \
+  --refine-drivers-dir="./drivers_to_be_refined/lcms/" \
   -c=16
 ```
 
@@ -76,7 +78,7 @@ export PROVIDER=openai
 export OPENAI_API_KEY="<your-key>"
 export OPENAI_MODEL_NAME="gpt-5-mini"
 
-./target/release/refiner lcms --refine-drivers-dir="./examples/lcms/fuzzer_1/fuzzers/" -c=16
+./target/release/refiner lcms --refine-drivers-dir="./drivers_to_be_refined/lcms/" -c=16
 ```
 
 Outputs are written under `output/<target>/` (notably `misc/refiner_summary.json`, `misc/new_drivers_vec.json`, and `seeds/succ/`).
@@ -103,6 +105,7 @@ src/
 ├── execution/      # Compilation, fuzzing, LLVM coverage, instrumentation calibration
 └── bin/            # Binaries: refiner, agentgen_tool
 llvm-plugin/        # Standalone LLVM 17/20 pass plugin & protocol tests
+docker/             # LLVM 20 container build and Little CMS example
 data/               # Target library build scripts and configurations
 docs/               # Architecture assets and deep-dive guides
 ```
@@ -125,7 +128,7 @@ docs/               # Architecture assets and deep-dive guides
 cargo test
 
 # Standalone LLVM pass plugin protocol regression suite
-bash llvm-plugin/tests/check-toolchain.sh
+bash llvm-plugin/tests/check-toolchain.sh "$MY_LLVM_BIN" "$INSTRUMENTATION_RUNTIME_LIB_PATH"
 ```
 
 ## Acknowledgments

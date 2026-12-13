@@ -31,6 +31,8 @@ cargo build --release --bin refiner --bin agentgen_tool
 
 ## 3. 模式一：混合编排模式（`PROVIDER=opencode` 运行 `refiner`）
 
+将已有 LCMS driver 放到 `drivers_to_be_refined/lcms/`，或用 `--refine-drivers-dir` 指向其目录。
+
 ```bash
 export PROVIDER=opencode
 export OPENCODE_BIN="opencode"                 # 可选，默认 "opencode"
@@ -40,7 +42,7 @@ export OPENCODE_MAX_STEPS=12                   # 可选，单次 Agent 最大步
 export OPENCODE_TIMEOUT_SECS=300               # 可选，单次调用超时（默认 300s）
 export OPENCODE_ALLOW_MCP_VERIFY=true          # 可选，是否允许 Agent 在输出前调用 verify_driver_usability
 
-./target/release/refiner lcms --refine-drivers-dir="./examples/lcms/fuzzer_1/fuzzers/" -c=16
+./target/release/refiner lcms --refine-drivers-dir="./drivers_to_be_refined/lcms/" -c=16
 ```
 
 切换回纯 LLM 基线进行消融实验只需修改 `PROVIDER`：

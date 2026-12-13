@@ -33,7 +33,8 @@ experiment_results*
 venv
 
 /drivers_to_be_refined*
-.env.sh 
+/.env
+/.env.sh
 env.sh
 **/log
 *.log
