@@ -122,3 +122,16 @@ cargo test
 # Standalone LLVM pass plugin protocol regression suite
 bash llvm-plugin/tests/check-toolchain.sh
 ```
+
+## Acknowledgments
+
+AgentGen-Fuzz is built on top of [PromptFuzz](https://github.com/FuzzAnything/PromptFuzz).
+We thank Yunlong Lyu, Yuxuan Xie, Peng Chen, and Hao Chen for developing PromptFuzz
+and sharing its source code. Their paper is
+[*Prompt Fuzzing for Fuzz Driver Generation*](https://doi.org/10.1145/3658644.3670396) (ACM CCS 2024).
+
+## License
+
+Original AgentGen-Fuzz contributions are available under the [MIT License](LICENSE).
+Code from other projects remains subject to its own terms. See
+[Third-party notices](THIRD_PARTY_NOTICES.md) for details.
