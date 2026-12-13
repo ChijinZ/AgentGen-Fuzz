@@ -1,6 +1,6 @@
 # AgentGen-Fuzz
 
-**AgentGen-Fuzz** is a path-aware, agentic fuzz driver generation and refinement framework for C/C++ libraries. It combines whole-program LLVM static/dynamic bottleneck analysis with coding agents (**OpenCode** + **MCP**) or pure LLM backends to systematically uncover untested code.
+**AgentGen-Fuzz** takes a C or C++ library and a set of existing fuzz drivers. Its path-aware analysis combines whole-program LLVM analysis with runtime coverage to identify code that the existing drivers miss. It then generates and tests new drivers aimed at reaching that code.
 
 ## Architecture
 
