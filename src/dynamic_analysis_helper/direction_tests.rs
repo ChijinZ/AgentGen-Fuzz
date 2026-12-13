@@ -40,14 +40,12 @@ fn branch_direction_calibration_end_to_end() {
             })
         })
         .unwrap_or_default();
-    let runtime = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../llm_solver/target/release/libinstrument_runtime.so")
-        });
-    if !llvm.join("clang").exists() || !runtime.exists() {
-        eprintln!("SKIP LLVM direction calibration: set AGENTGEN_TEST_LLVM_BIN and INSTRUMENTATION_RUNTIME_LIB_PATH");
+    let Ok(runtime) = crate::config::instrumentation_runtime_path() else {
+        eprintln!("SKIP: build the instrumentation runtime");
+        return;
+    };
+    if !llvm.join("clang").exists() {
+        eprintln!("SKIP LLVM direction calibration: set AGENTGEN_TEST_LLVM_BIN");
         return;
     }
     let root = tempfile::tempdir().unwrap();

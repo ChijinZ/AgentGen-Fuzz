@@ -280,11 +280,12 @@ fn batch3_runtime_operand_reader_roundtrip_with_api_resolution() -> eyre::Result
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join("llvm/llvm-17/release/INSTALL/bin")
         });
-    let runtime = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("../llm_solver/target/release/libinstrument_runtime.so"));
-    if !llvm.join("clang").exists() || !runtime.exists() {
-        eprintln!("SKIP runtime e2e: LLVM/runtime unavailable");
+    let Ok(runtime) = crate::config::instrumentation_runtime_path() else {
+        eprintln!("SKIP: build the instrumentation runtime");
+        return Ok(());
+    };
+    if !llvm.join("clang").exists() {
+        eprintln!("SKIP runtime e2e: LLVM unavailable");
         return Ok(());
     }
     let dir = tempfile::tempdir()?;

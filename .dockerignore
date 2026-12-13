@@ -21,6 +21,7 @@
 !tools/
 !tools/agentgen-clang
 !tools/agentgen-clang++
+!tools/agentgen-runtime-path
 !data/
 !data/lcms/
 !data/lcms/config.yaml

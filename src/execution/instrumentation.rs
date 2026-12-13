@@ -9,19 +9,27 @@ pub(super) struct CustomBuild {
     build_id: String,
     output: PathBuf,
     compiler: OsString,
+    runtime: PathBuf,
     opt_scratch: Option<tempfile::TempDir>,
 }
 
 impl CustomBuild {
     pub fn prepare(cmd: &mut Command, out: &Path) -> Result<Self> {
-        Self::prepare_with_config(cmd, out, InstrumentationConfig::from_env()?)
+        Self::prepare_with_config(
+            cmd,
+            out,
+            InstrumentationConfig::from_env()?,
+            config::instrumentation_runtime_path()?,
+        )
     }
 
     fn prepare_with_config(
         cmd: &mut Command,
         out: &Path,
         config: InstrumentationConfig,
+        runtime: PathBuf,
     ) -> Result<Self> {
+        cmd.arg("-Xlinker").arg(&runtime);
         let prefix = cmd
             .get_envs()
             .find_map(|(key, value)| {
@@ -94,6 +102,7 @@ impl CustomBuild {
             build_id,
             output: out.to_path_buf(),
             compiler: cmd.get_program().to_owned(),
+            runtime,
             opt_scratch,
         })
     }
@@ -147,7 +156,9 @@ impl CustomBuild {
             run(&mut opt)?;
             let mut link = Command::new(&self.compiler);
             link.arg(after)
-                .args(config::CUSTOM_FLAGS.iter().copied())
+                .args(config::CUSTOM_FLAGS)
+                .arg("-Xlinker")
+                .arg(&self.runtime)
                 .arg("-o")
                 .arg(&self.output)
                 .env("ENABLE_MY_INSTRUMENTATION", "false")
@@ -199,7 +210,10 @@ mod tests {
             mode: InstrumentationMode::LtoPlugin,
             plugin_path: Some(PathBuf::from("/absolute/plugin.so")),
         };
-        let build = CustomBuild::prepare_with_config(&mut cmd, &out, config).unwrap();
+        let runtime = root.path().join("libinstrument_runtime.so");
+        let build =
+            CustomBuild::prepare_with_config(&mut cmd, &out, config, runtime.clone()).unwrap();
+        assert!(cmd.get_args().any(|arg| arg == runtime.as_os_str()));
         assert!(!metadata.exists());
         let env: HashMap<_, _> = cmd.get_envs().collect();
         assert_eq!(
@@ -259,12 +273,10 @@ mod tests {
         let llvm = std::env::var_os("AGENTGEN_TEST_LLVM_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("llvm/llvm-17/release/INSTALL/bin"));
-        let runtime = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../llm_solver/target/release/libinstrument_runtime.so")
-            });
+        let Ok(runtime) = config::instrumentation_runtime_path() else {
+            eprintln!("SKIP Executor LTO regression: build the instrumentation runtime");
+            return;
+        };
         let plugin = test_plugin_path();
         if !llvm.join("clang++").is_file() || !runtime.is_file() || !plugin.is_file() {
             eprintln!("SKIP Executor LTO regression: LLVM, runtime and built plugin required");
@@ -282,7 +294,6 @@ int main() { unsigned char data = 7; LLVMFuzzerTestOneInput(&data, 1); return 0;
         let mut cmd = Command::new(llvm.join("clang++"));
         cmd.args(["-O0", "-g", "-flto", "-fuse-ld=lld"])
             .arg(&source)
-            .arg(&runtime)
             .arg("-o")
             .arg(&out)
             .env("ENABLE_MY_INSTRUMENTATION", "true");
@@ -293,6 +304,7 @@ int main() { unsigned char data = 7; LLVMFuzzerTestOneInput(&data, 1); return 0;
                 mode: InstrumentationMode::LtoPlugin,
                 plugin_path: Some(plugin.canonicalize().unwrap()),
             },
+            runtime,
         )
         .unwrap();
         let output = cmd.output().unwrap();
@@ -349,9 +361,8 @@ int main() { unsigned char data = 7; LLVMFuzzerTestOneInput(&data, 1); return 0;
     }
     #[test]
     fn explicit_opt_links_and_validates_versioned_metadata() {
-        let Some(runtime) = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH").map(PathBuf::from)
-        else {
-            eprintln!("SKIP explicit_opt regression: set INSTRUMENTATION_RUNTIME_LIB_PATH");
+        let Ok(runtime) = config::instrumentation_runtime_path() else {
+            eprintln!("SKIP explicit_opt regression: build the instrumentation runtime");
             return;
         };
         let home = std::env::var_os("HOME")
@@ -390,6 +401,7 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char *d, size_t n) { return
                 mode: InstrumentationMode::ExplicitOpt,
                 plugin_path: Some(plugin.canonicalize().unwrap()),
             },
+            runtime,
         )
         .unwrap();
         let output = cmd.output().unwrap();

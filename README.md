@@ -38,14 +38,15 @@ cmake -S llvm-plugin -B llvm-plugin/build \
 cmake --build llvm-plugin/build --parallel
 ```
 
-See [llvm-plugin/README.md](llvm-plugin/README.md) for runtime library setup (`INSTRUMENTATION_RUNTIME_LIB_PATH`) and LLVM 17/20 details.
+For other LLVM installations or plugin locations, see the [LLVM plugin guide](llvm-plugin/README.md).
 
 ### 2. Build the CLI tools and instrumentation runtime
 
 ```bash
-cargo build --locked --release --bin refiner --bin agentgen_tool
-cargo build --locked --release --package instrument_runtime
+cargo build --locked --release --lib --bin refiner --bin agentgen_tool
 ```
+
+This builds the instrumentation runtime alongside the tools in `target/release/`. AgentGen-Fuzz finds it there automatically.
 
 ### 3. Build a Target Library (e.g., `lcms`)
 
@@ -62,9 +63,6 @@ Put your existing LCMS drivers in `drivers_to_be_refined/lcms/` or pass their di
 ```bash
 export PROVIDER=opencode
 export OPENCODE_MODEL="deepseek/deepseek-chat"   # optional; defaults to OpenCode config
-export AGENTGEN_INSTRUMENTATION_MODE=lto_plugin
-export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/llvm-plugin/build/libAgentGenInstrumentation.so"
-export INSTRUMENTATION_RUNTIME_LIB_PATH="$PWD/target/release/libinstrument_runtime.so"
 export AGENTGEN_REFINE_ROUNDS=2                  # optional; default 1
 
 ./target/release/refiner lcms \
@@ -118,10 +116,9 @@ docs/               # Architecture assets and deep-dive guides
 | --- | --- |
 | [docker/README.md](docker/README.md) | LLVM 20 Docker image and offline smoke test |
 | [docs/opencode-integration.md](docs/opencode-integration.md) | OpenCode × MCP architecture, sandbox permissions, CLI/MCP tools, and refinement options |
-| [refiner_README.md](refiner_README.md) ([中文](refiner_README_zh.md)) | End-to-end `refiner` workflow, outputs, resume semantics, and runtime configuration |
+| [Technical design](docs/technique_details.md) | How AgentGen-Fuzz measures coverage, selects targets, and checks new drivers |
 | [llvm-plugin/README.md](llvm-plugin/README.md) | Building and using the standalone LLVM 17/20 pass plugin and `Compile::CUSTOM` modes |
 | [llvm-plugin/PROTOCOL.md](llvm-plugin/PROTOCOL.md) | Versioned static metadata schema, runtime ABI, switch-arm & operand-summary protocol |
-| [docs/coverage-metrics-fixes.md](docs/coverage-metrics-fixes.md) | Coverage accounting fixes and metric definitions |
 
 ## Testing
 
@@ -130,7 +127,7 @@ docs/               # Architecture assets and deep-dive guides
 cargo test
 
 # Standalone LLVM pass plugin protocol regression suite
-bash llvm-plugin/tests/check-toolchain.sh "$MY_LLVM_BIN" "$INSTRUMENTATION_RUNTIME_LIB_PATH"
+bash llvm-plugin/tests/check-toolchain.sh "$MY_LLVM_BIN" "$PWD/target/release/libinstrument_runtime.so"
 ```
 
 ## Acknowledgments

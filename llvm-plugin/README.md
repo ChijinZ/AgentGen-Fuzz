@@ -20,13 +20,13 @@ cmake --build "$build_dir" --parallel
 ```
 
 The output is `$build_dir/libAgentGenInstrumentation.so`. From the repository
-root, build the runtime for Linux:
+root, build the CLI tools and runtime together:
 
 ```sh
-cargo build --locked --release --package instrument_runtime
+cargo build --locked --release --lib --bin refiner --bin agentgen_tool
 ```
 
-The runtime is written to `target/release/libinstrument_runtime.so`.
+The runtime is written alongside the tools as `target/release/libinstrument_runtime.so`.
 
 ## Compile with instrumentation
 
@@ -35,7 +35,6 @@ export AGENTGEN_INSTRUMENTATION_MODE=lto_plugin
 export AGENTGEN_LLVM_PLUGIN_PATH="$PWD/$build_dir/libAgentGenInstrumentation.so"
 export AGENTGEN_REAL_CLANG="$MY_LLVM_BIN/clang"
 export AGENTGEN_REAL_CLANGXX="$MY_LLVM_BIN/clang++"
-export INSTRUMENTATION_RUNTIME_LIB_PATH="$PWD/target/release/libinstrument_runtime.so"
 
 tools/agentgen-clang++ -g driver.cc -o ./out/fuzzer
 ```
@@ -64,8 +63,12 @@ The plugin uses LLVM's C++ API and must be built against the same LLVM version a
 Set `AGENTGEN_LLVM_PLUGIN_PATH` to select a plugin; the historical wrapper
 variable `AGENTGEN_PASS_PLUGIN` remains supported. `clang`/`clang++` and LLD
 continue to come from `PATH`, along with `llvm-profdata` and `llvm-cov`. Keep
-those tools on the same LLVM installation. Set `INSTRUMENTATION_RUNTIME_LIB_PATH`
-to the matching AgentGen runtime library.
+those tools on the same LLVM installation.
+
+The CLI tools find `libinstrument_runtime.so` beside the executable. The
+checkout's compiler wrappers and target build scripts look in `target/release`
+and `target/debug`, using `CARGO_TARGET_DIR` when set. Set
+`INSTRUMENTATION_RUNTIME_LIB_PATH` to override the location.
 The standalone modes override the legacy pass switch to `false`, enable only
 `AGENTGEN_PLUGIN_ENABLE=1`, and reject missing/stale metadata after linking.
 The plugin also recognizes already-instrumented modules and skips a second pass.
@@ -99,8 +102,8 @@ protocol tests, then verifies Rust executor linking, decoding and LLVM coverage.
 The Clang installation needs the compiler-rt fuzzer and profile libraries.
 
 ```sh
-bash llvm-plugin/tests/check-toolchain.sh /path/to/llvm-17/bin /path/to/libinstrument_runtime.so
-bash llvm-plugin/tests/check-toolchain.sh /path/to/llvm-20/bin /path/to/libinstrument_runtime.so
+bash llvm-plugin/tests/check-toolchain.sh /path/to/llvm-17/bin "$PWD/target/release/libinstrument_runtime.so"
+bash llvm-plugin/tests/check-toolchain.sh /path/to/llvm-20/bin "$PWD/target/release/libinstrument_runtime.so"
 ```
 
 To run only the Python protocol tests against an existing build:

@@ -132,10 +132,6 @@ pub fn measure_target(
     };
     let mut dynamic = DynamicInfoForAnalysis::default();
     let result = (|| -> eyre::Result<()> {
-        eyre::ensure!(
-            std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH").is_some(),
-            "target measurement: INSTRUMENTATION_RUNTIME_LIB_PATH is missing"
-        );
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let root = deopt.get_library_misc_dir()?.join("target_checks");
         std::fs::create_dir_all(&root)?;

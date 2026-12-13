@@ -265,13 +265,14 @@ fn batch2_switch_real_runtime_reader_end_to_end() {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join("llvm/llvm-17/release/INSTALL/bin")
         });
-    let runtime = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root_dir.join("../llm_solver/target/release/libinstrument_runtime.so"));
+    let Ok(runtime) = crate::config::instrumentation_runtime_path() else {
+        eprintln!("SKIP: build the instrumentation runtime");
+        return;
+    };
     let plugin = std::env::var_os("AGENTGEN_TEST_PASS_PLUGIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| root_dir.join("llvm-plugin/build/libAgentGenInstrumentation.so"));
-    if !llvm.join("clang").exists() || !runtime.exists() || !plugin.exists() {
+    if !llvm.join("clang").exists() || !plugin.exists() {
         eprintln!("SKIP switch e2e: build llvm-plugin/runtime and set AGENTGEN_TEST_LLVM_BIN");
         return;
     }

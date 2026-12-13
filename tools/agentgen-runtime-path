@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+runtime=${INSTRUMENTATION_RUNTIME_LIB_PATH:-}
+if [[ -n $runtime ]]; then
+    if [[ ! -f $runtime || ! -r $runtime ]]; then
+        echo "INSTRUMENTATION_RUNTIME_LIB_PATH does not point to a readable file: $runtime" >&2
+        exit 2
+    fi
+    realpath -- "$runtime"
+    exit
+fi
+
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(dirname -- "$tools_dir")
+target_dir=${CARGO_TARGET_DIR:-"$repo/target"}
+if [[ $target_dir != /* ]]; then
+    target_dir="$repo/$target_dir"
+fi
+
+for directory in "$tools_dir" "$target_dir/release" "$target_dir/debug"; do
+    runtime="$directory/libinstrument_runtime.so"
+    if [[ -f $runtime && -r $runtime ]]; then
+        realpath -- "$runtime"
+        exit
+    fi
+done
+
+echo 'libinstrument_runtime.so is missing. Run cargo build --release from the repository root or set INSTRUMENTATION_RUNTIME_LIB_PATH.' >&2
+exit 2

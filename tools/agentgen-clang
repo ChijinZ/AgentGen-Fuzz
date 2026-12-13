@@ -8,13 +8,26 @@ else
   compiler=${AGENTGEN_REAL_CLANG:-clang}
 fi
 
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 plugin=${AGENTGEN_LLVM_PLUGIN_PATH:-${AGENTGEN_PASS_PLUGIN:-}}
-runtime=${INSTRUMENTATION_RUNTIME_LIB_PATH:-}
+if [[ -z $plugin ]]; then
+  for candidate in "$tools_dir/../llvm-plugin/build/libAgentGenInstrumentation.so" \
+                   "$tools_dir/../build/llvm-plugin/libAgentGenInstrumentation.so"; do
+    if [[ -f $candidate ]]; then
+      plugin=$candidate
+      break
+    fi
+  done
+fi
 if [[ -z $plugin || ! -r $plugin ]]; then
-  echo "agentgen compiler wrapper: set AGENTGEN_PASS_PLUGIN to the built plugin .so" >&2
+  echo "agentgen compiler wrapper: build the LLVM plugin or set AGENTGEN_LLVM_PLUGIN_PATH" >&2
   exit 2
 fi
-if [[ -z $runtime || ! -r $runtime ]]; then
+runtime=${INSTRUMENTATION_RUNTIME_LIB_PATH:-}
+if [[ -z $runtime ]]; then
+  runtime=$("$tools_dir/agentgen-runtime-path")
+fi
+if [[ ! -f $runtime || ! -r $runtime ]]; then
   echo "agentgen compiler wrapper: set INSTRUMENTATION_RUNTIME_LIB_PATH to libinstrument_runtime.so" >&2
   exit 2
 fi
@@ -39,4 +52,4 @@ if [[ -n $output ]]; then
 fi
 
 exec "$compiler" "$@" -flto=full -fuse-ld=lld \
-  "-Wl,--load-pass-plugin=$plugin" "-Wl,$runtime"
+  "-Wl,--load-pass-plugin=$plugin" -Xlinker "$runtime"

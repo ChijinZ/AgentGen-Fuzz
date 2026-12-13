@@ -7,8 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY runtime/ runtime/
 RUN export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
-    && cargo build --locked --release --bin refiner --bin agentgen_tool \
-    && cargo build --locked --release --package instrument_runtime --lib
+    && cargo build --locked --release --lib --bin refiner --bin agentgen_tool
 
 FROM ubuntu:24.04 AS llvm
 RUN apt-get update \
@@ -62,7 +61,7 @@ COPY --from=downloads /download/opencode /usr/local/bin/
 COPY --from=lcms-build /opt/agentgen/lcms-source/src/ lcms-source/src/
 COPY --from=lcms-build /opt/agentgen/lcms-source/include/ lcms-source/include/
 COPY --from=lcms-build /opt/agentgen/output/build/lcms/ output/build/lcms/
-COPY --chmod=0755 tools/agentgen-clang tools/agentgen-clang++ /usr/local/bin/
+COPY --chmod=0755 tools/agentgen-clang tools/agentgen-clang++ tools/agentgen-runtime-path /usr/local/bin/
 COPY src/extern/*.h src/extern/
 COPY ban_all.txt ./
 COPY data/lcms/config.yaml data/lcms/

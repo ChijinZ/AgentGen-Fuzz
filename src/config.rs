@@ -114,24 +114,49 @@ pub const FUZZER_FLAGS: [&str; 5] = [
 
 // -fno-exceptions is added per compilation in execution, after checking the
 // sources. A global flag would break drivers that explicitly handle exceptions.
-pub static CUSTOM_FLAGS: Lazy<[&str; 7]> = Lazy::new(|| {
-    let runtime_lib_path = std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
-        "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
-    );
+pub const CUSTOM_FLAGS: [&str; 6] = [
+    "-fsanitize=fuzzer",
+    "-Wno-unused-command-line-argument",
+    "-g",
+    "-ftrivial-auto-var-init=zero",
+    "-flto",
+    "-fuse-ld=lld",
+];
 
-    let runtime_lib_str = Box::leak(format!("-Wl,{}", runtime_lib_path).into_boxed_str());
+pub fn instrumentation_runtime_path() -> eyre::Result<PathBuf> {
+    const LIBRARY: &str = "libinstrument_runtime.so";
+    if let Some(path) = std::env::var_os("INSTRUMENTATION_RUNTIME_LIB_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        eyre::ensure!(
+            path.is_file(),
+            "INSTRUMENTATION_RUNTIME_LIB_PATH does not point to a file: {}",
+            path.display()
+        );
+        return Ok(std::path::absolute(path)?);
+    }
 
-    [
-        "-fsanitize=fuzzer",
-        "-Wno-unused-command-line-argument",
-        "-g",
-        // "-fsanitize=address,undefined",
-        "-ftrivial-auto-var-init=zero",
-        "-flto",
-        "-fuse-ld=lld",
-        runtime_lib_str,
-    ]
-});
+    let executable = std::env::current_exe()?;
+    let directory = executable
+        .parent()
+        .ok_or_else(|| eyre::eyre!("current executable has no parent directory"))?;
+    let profile_directory = if directory.ends_with("deps") {
+        directory.parent()
+    } else {
+        None
+    };
+    std::iter::once(directory)
+        .chain(profile_directory)
+        .map(|dir| dir.join(LIBRARY))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "{LIBRARY} is missing beside {}. Build AgentGen-Fuzz with `cargo build --release` or set INSTRUMENTATION_RUNTIME_LIB_PATH.",
+                executable.display()
+            )
+        })
+}
 
 /// CUSTOM instrumentation is selected independently of the LLM provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,12 +249,6 @@ pub fn custom_can_disable_exceptions(programs: &[&std::path::Path]) -> bool {
                 .unwrap_or(false)
         })
 }
-
-// pub static RUNTIME_SO_PATH: Lazy<String> = Lazy::new(|| {
-//     std::env::var("INSTRUMENTATION_RUNTIME_LIB_PATH").expect(
-//         "INSTRUMENTATION_RUNTIME_LIB_PATH should be set to the path of the runtime .so file",
-//     )
-// });
 
 pub const COVERAGE_FLAGS: [&str; 9] = [
     "-g",

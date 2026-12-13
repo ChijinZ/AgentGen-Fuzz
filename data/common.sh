@@ -238,8 +238,6 @@ function build_custom_fuzzer() {
     unset SANITIZER_FLAGS
     libfuzzer_env
 
-    echo $INSTRUMENTATION_RUNTIME_LIB_PATH
-
     local agentgen_plugin=${AGENTGEN_LLVM_PLUGIN_PATH:-${AGENTGEN_PASS_PLUGIN:-}}
     local agentgen_repo=$AGENTGEN_BUILD_REPO
     local agentgen_candidate
@@ -256,7 +254,10 @@ function build_custom_fuzzer() {
     if [[ -z "$agentgen_mode" ]]; then
         if [[ -n "$agentgen_plugin" ]]; then agentgen_mode=lto_plugin; else agentgen_mode=legacy_builtin; fi
     fi
-    export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld -Wl,$INSTRUMENTATION_RUNTIME_LIB_PATH"
+    export CUSTOM_FLAGS="-g -Wno-unused-command-line-argument -flto -fuse-ld=lld"
+    if [[ "$agentgen_mode" != lto_plugin ]]; then
+        CUSTOM_FLAGS+=" -Wl,$INSTRUMENTATION_RUNTIME_LIB_PATH"
+    fi
     case "$agentgen_mode" in
         lto_plugin)
             [[ -f "$agentgen_plugin" ]] || { echo "Missing AGENTGEN_LLVM_PLUGIN_PATH: $agentgen_plugin" >&2; return 1; }
@@ -354,6 +355,9 @@ function load_flags() {
 }
 
 function build_all() {
+    local agentgen_runtime
+    agentgen_runtime=$("$AGENTGEN_BUILD_REPO/tools/agentgen-runtime-path")
+    local -x INSTRUMENTATION_RUNTIME_LIB_PATH="$agentgen_runtime"
     init
     download
     build_fuzzer
