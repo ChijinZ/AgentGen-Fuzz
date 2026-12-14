@@ -1,5 +1,9 @@
 # AgentGen-Fuzz
 
+[![MIT license](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
+[![LLVM 17 and 20](https://img.shields.io/badge/LLVM-17%20%7C%2020-6f42c1)](llvm-plugin/README.md)
+[![Docker LLVM 20](https://img.shields.io/badge/Docker-LLVM%2020-2496ed?logo=docker&logoColor=white)](#build-with-docker)
+
 **AgentGen-Fuzz** takes a C or C++ library and a set of existing fuzz drivers. Its path-aware analysis combines whole-program LLVM analysis with runtime coverage to identify code that the existing drivers miss. It then generates and tests new drivers aimed at reaching that code.
 
 The `main` branch contains the latest version of AgentGen-Fuzz. The code accompanying our TOSEM paper is available on the [tosem-source branch](https://github.com/ChijinZ/AgentGen-Fuzz/tree/tosem-source).
